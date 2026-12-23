@@ -19,7 +19,13 @@ const YM_HEADERS = {
 };
 
 const VK_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0';
-const VK_API = 'https://api.vk.ru/method/';
+// Kate Mobile's own UA: tokens issued to client 2685278 only unlock the audio
+// methods when the request looks like that client (same profile vk-musik-client uses).
+const VK_KATE_UA = 'KateMobileAndroid/56 lite-460 (Android 4.4.2; SDK 19; x86; unknown Android SDK built for x86; en)';
+const VK_WEB_API = 'https://api.vk.ru/method/';
+const VK_KATE_API = 'https://api.vk.com/method/';
+const VK_LEGACY_API = 'https://api.vk.com/method/';
+const VK_KATE_VERSION = '5.131';
 
 const CORS_HEADERS = {
   'access-control-allow-origin': '*',
@@ -272,23 +278,90 @@ async function handleYmApi(request, url) {
   });
 }
 
-async function handleVk(request, url) {
-  const legacy = url.pathname.startsWith('/vklegacy/');
-  const method = url.pathname.replace(/^\/vklegacy\//, '').replace(/^\/vk\//, '').replace(/[^a-zA-Z0-9._]/g, '');
-  if (!method) return fail('missing method', 400);
-  // Everything after /vk/method is a query string with API params (including access_token).
-  const qs = url.search.startsWith('?') ? url.search : '';
-  const target = `${legacy ? 'https://api.vk.com/method/' : VK_API}${method}${qs}`;
-  const headers = { 'user-agent': VK_WEB_UA, accept: 'application/json' };
-  let body;
-  if (request.method !== 'GET' && request.method !== 'HEAD') {
-    body = await readBodyText(request);
-    if (body) headers['content-type'] = request.headers.get('content-type') || 'application/x-www-form-urlencoded';
+function vkErrorCode(text) {
+  try {
+    const data = JSON.parse(text);
+    return (data && data.error && Number(data.error.error_code)) || 0;
+  } catch {
+    return -1; // non-JSON reply: VK outage / captcha HTML, try the next profile
   }
-  const res = await fetchWithTimeout(target, { method: request.method, headers, body }, 25000);
-  const text = await res.text();
-  return new Response(text, {
-    status: res.status,
+}
+
+async function handleVk(request, url) {
+  const kateFirst = url.pathname.startsWith('/vkkate/');
+  const legacyFirst = url.pathname.startsWith('/vklegacy/');
+  const method = url.pathname
+    .replace(/^\/vklegacy\//, '')
+    .replace(/^\/vkkate\//, '')
+    .replace(/^\/vk\//, '')
+    .replace(/[^a-zA-Z0-9._]/g, '');
+  if (!method) return fail('missing method', 400);
+
+  const search = url.search.startsWith('?') ? url.search : '';
+  const rawBody = request.method === 'GET' || request.method === 'HEAD' ? '' : await readBodyText(request);
+  const contentType = request.headers.get('content-type') || '';
+  // Web/legacy profiles keep the caller's query + body untouched (desktop app shape).
+  // Kate profile folds everything into a form body on api.vk.com, pins v=5.131 and
+  // drops client_id (the way vk-musik-client calls the official Kate client API).
+  const order = kateFirst
+    ? ['kate', 'web', 'legacy']
+    : legacyFirst
+      ? ['legacy', 'web', 'kate']
+      : ['web', 'kate', 'legacy'];
+  let firstResult = null;
+
+  for (const profile of order) {
+    const headers = { accept: 'application/json' };
+    let target;
+    let body;
+    if (profile === 'kate') {
+      const params = new URLSearchParams(search.slice(1));
+      if (rawBody && (contentType.toLowerCase().includes('application/x-www-form-urlencoded') || !contentType)) {
+        for (const [k, v] of new URLSearchParams(rawBody)) params.append(k, v);
+      }
+      params.set('v', VK_KATE_VERSION);
+      params.delete('client_id');
+      target = `${VK_KATE_API}${method}`;
+      headers['user-agent'] = VK_KATE_UA;
+      headers['content-type'] = 'application/x-www-form-urlencoded';
+      body = params.toString();
+    } else {
+      target = `${profile === 'legacy' ? VK_LEGACY_API : VK_WEB_API}${method}${search}`;
+      headers['user-agent'] = VK_WEB_UA;
+      if (rawBody) {
+        body = rawBody;
+        headers['content-type'] = contentType || 'application/x-www-form-urlencoded';
+      }
+    }
+
+    let status = 502;
+    let text = '';
+    try {
+      const res = await fetchWithTimeout(target, { method: 'POST', headers, body }, 25000);
+      status = res.status;
+      text = await res.text();
+    } catch (e) {
+      text = JSON.stringify({ error: e && e.message ? e.message : String(e) });
+    }
+    const code = status >= 200 && status < 300 ? vkErrorCode(text) : -1;
+    if (status >= 200 && status < 300 && code === 0) {
+      return new Response(text, {
+        status,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'x-vk-profile': profile,
+          ...CORS_HEADERS,
+        },
+      });
+    }
+    if (!firstResult) firstResult = { status, text };
+    // Captcha / rate limit / flood are account-level; another profile only repeats them.
+    if (code === 6 || code === 9 || code === 14) break;
+  }
+
+  const out = firstResult || { status: 502, text: JSON.stringify({ error: 'VK proxy: no profile available' }) };
+  return new Response(out.text, {
+    status: out.status,
     headers: { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS },
   });
 }
@@ -305,7 +378,9 @@ export async function handle(request, env = {}) {
     if (url.pathname === '/ym/device' && request.method === 'POST') return await handleYmDevice();
     if (url.pathname === '/ym/token' && request.method === 'POST') return await handleYmToken(request);
     if (url.pathname.startsWith('/ym/api/')) return await handleYmApi(request, url);
-    if (url.pathname.startsWith('/vk/') || url.pathname.startsWith('/vklegacy/')) return await handleVk(request, url);
+    if (url.pathname.startsWith('/vk/') || url.pathname.startsWith('/vklegacy/') || url.pathname.startsWith('/vkkate/')) {
+      return await handleVk(request, url);
+    }
     return fail('not found', 404);
   } catch (e) {
     return fail(e && e.message ? e.message : e, 502);

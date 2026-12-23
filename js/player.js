@@ -12,20 +12,41 @@ export class Player {
       typeof this.audio.canPlayType === 'function' && !!this.audio.canPlayType('application/vnd.apple.mpegurl');
     this._wantPlay = false;
     this._currentUrl = '';
+    this._lastPositionAt = 0;
 
     const emit = (name, ...args) => {
       const fn = this.handlers[name];
       if (typeof fn === 'function') fn(...args);
     };
 
-    this.audio.addEventListener('play', () => emit('onPlay'));
-    this.audio.addEventListener('pause', () => emit('onPause'));
+    this.audio.addEventListener('play', () => {
+      this._setPlaybackState('playing');
+      emit('onPlay');
+    });
+    this.audio.addEventListener('pause', () => {
+      this._setPlaybackState('paused');
+      emit('onPause');
+    });
     this.audio.addEventListener('waiting', () => emit('onWaiting', true));
     this.audio.addEventListener('playing', () => emit('onWaiting', false));
     this.audio.addEventListener('canplay', () => emit('onWaiting', false));
-    this.audio.addEventListener('loadedmetadata', () => emit('onDuration', this.audio.duration));
-    this.audio.addEventListener('durationchange', () => emit('onDuration', this.audio.duration));
-    this.audio.addEventListener('timeupdate', () => emit('onTime', this.audio.currentTime, this.audio.duration));
+    this.audio.addEventListener('loadedmetadata', () => {
+      emit('onDuration', this.audio.duration);
+      this.updatePositionState();
+    });
+    this.audio.addEventListener('durationchange', () => {
+      emit('onDuration', this.audio.duration);
+      this.updatePositionState();
+    });
+    this.audio.addEventListener('timeupdate', () => {
+      emit('onTime', this.audio.currentTime, this.audio.duration);
+      const now = Date.now();
+      if (now - this._lastPositionAt >= 900) {
+        this._lastPositionAt = now;
+        this.updatePositionState();
+      }
+    });
+    this.audio.addEventListener('seeked', () => this.updatePositionState());
     this.audio.addEventListener('ended', () => emit('onEnded'));
     this.audio.addEventListener('error', () => {
       if (!this.audio.src && !this.hls) return;
@@ -87,6 +108,31 @@ export class Player {
     }
   }
 
+  _setPlaybackState(state) {
+    if (!('mediaSession' in navigator)) return;
+    try {
+      navigator.mediaSession.playbackState = state;
+    } catch {
+      // mediaSession exists but playbackState is not writable.
+    }
+  }
+
+  updatePositionState() {
+    if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
+    const dur = Number.isFinite(this.audio.duration) ? this.audio.duration : 0;
+    if (!(dur > 0)) return;
+    const pos = Math.min(Math.max(0, Number(this.audio.currentTime) || 0), dur);
+    try {
+      navigator.mediaSession.setPositionState({
+        duration: dur,
+        playbackRate: this.audio.playbackRate || 1,
+        position: pos,
+      });
+    } catch {
+      // Browsers without PositionState support throw here; the lock screen simply keeps its own timeline.
+    }
+  }
+
   setupMediaSession() {
     if (!('mediaSession' in navigator)) return;
     const h = this.handlers;
@@ -104,8 +150,8 @@ export class Player {
     safe('seekto', (d) => {
       if (d && Number.isFinite(d.seekTime)) this.seek(d.seekTime);
     });
-    safe('seekforward', () => this.seek(this.currentTime + 10));
-    safe('seekbackward', () => this.seek(Math.max(0, this.currentTime - 10)));
+    // Do not register seekforward/seekbackward: on iOS the lock screen shows
+    // ±10s buttons instead of previous/next track while those handlers exist.
   }
 
   /**
@@ -178,6 +224,7 @@ export class Player {
     const target = Math.max(0, dur ? Math.min(sec, dur) : sec);
     try {
       this.audio.currentTime = target;
+      this.updatePositionState();
     } catch {
       // not seekable yet
     }

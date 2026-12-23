@@ -1,14 +1,17 @@
 import assert from 'node:assert/strict';
 import { vkAuthUrl, parseVkTokenInput, VK_CLIENT_ID, VK_REDIRECT_URI } from '../js/vk.js';
 
-// Auth URL keeps the desktop client id and the only redirect URI VK allows for it
+// Auth URL uses Kate Mobile: implicit tokens of the web client 6287487 are rejected by VK
 {
   const u = new URL(vkAuthUrl());
   assert.equal(u.origin + u.pathname, 'https://oauth.vk.com/authorize');
-  assert.equal(u.searchParams.get('client_id'), VK_CLIENT_ID);
+  assert.equal(u.searchParams.get('client_id'), '2685278');
+  assert.equal(VK_CLIENT_ID, '2685278');
   assert.equal(u.searchParams.get('redirect_uri'), VK_REDIRECT_URI);
   assert.equal(u.searchParams.get('response_type'), 'token');
   assert.equal(u.searchParams.get('scope'), 'audio,offline');
+  assert.equal(u.searchParams.get('v'), '5.131');
+  assert.equal(u.searchParams.get('revoke'), '1');
 }
 
 // Full blank.html URL pasted from the address bar

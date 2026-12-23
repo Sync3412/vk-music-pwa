@@ -83,18 +83,35 @@
 
         <div class="card">
           <h2>VK</h2>
-          <p class="hint">Импорт плейлистов, «Моей музыки» и недавних треков (только метаданные). Вход — через OAuth VK.</p>
+          <p class="hint">Импорт плейлистов, «Моей музыки» и недавних треков (только метаданные). Вход — по токену VK.</p>
           <div id="vkStatus" class="status">Не подключён</div>
           <div class="row wrap">
-            <a id="vkLoginLink" class="btn primary" href="#" target="_blank" rel="noopener">Войти через VK</a>
+            <a id="vkLoginLink" class="btn" href="#" target="_blank" rel="noopener">Войти через VK (старый способ)</a>
             <button id="vkImportBtn" class="btn" hidden>Импортировать заново</button>
             <button id="vkLogoutBtn" class="btn ghost" hidden>Выйти</button>
           </div>
+          <details class="guide" open>
+            <summary>Как получить токен через web_token (с ПК)</summary>
+            <p class="hint">Если после «Войти через VK» или вставки адреса появляется <code>invalid access_token</code>, токен из браузерной ссылки не подходит. Рабочий токен для PWA получается один раз на компьютере:</p>
+            <ol>
+              <li>Открой в Chrome на компьютере <code>https://vk.com</code> и войди в свой аккаунт VK.</li>
+              <li>Нажми <b>F12</b> (DevTools) → вкладка <b>Application</b> (в русском Chrome — «Приложение») → слева <b>Storage → Cookies → https://vk.com</b>.</li>
+              <li>Найди cookies <code>p</code> и <code>remixsid</code> и скопируй их значения из колонки <b>Value</b> целиком. Если в списке для vk.com их нет, проверь также домен <code>https://vk.ru</code> — VK хранит сессию и там. Совсем нет строк — обнови вкладку и открой DevTools заново. Из консоли браузера эти cookies не читаются: они HttpOnly.</li>
+              <li>Открой <b>PowerShell</b> (Win+R → <code>powershell</code> → Enter), подставь скопированные значения в первые две строки и выполни блок целиком:
+<pre class="cmd"><code>$p = "ВСТАВЬ_СЮДА_ЗНАЧЕНИЕ_p"
+$remixsid = "ВСТАВЬ_СЮДА_ЗНАЧЕНИЕ_remixsid"
+curl.exe -s "https://login.vk.ru/?act=web_token" -H "Cookie: p=$p; remixsid=$remixsid" -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0" -H "Origin: https://vk.ru" -H "Referer: https://vk.ru/" --data "version=1&amp;app_id=6287487"</code></pre>
+              </li>
+              <li>В ответе будет JSON. Нужно значение <code>data.access_token</code> — строка, начинающаяся с <code>vk1.a.</code>. Если вместо него <code>"type":"error"</code>, cookies устарели или скопированы не полностью: обнови vk.com и повтори шаги 2–3.</li>
+              <li>Скопируй <code>access_token</code>, вставь его в поле ниже и нажми <b>«Подключить»</b>.</li>
+            </ol>
+            <p class="hint">Токен долгоживущий — повторять с ПК приходится редко. Никому его не показывай.</p>
+          </details>
           <div id="vkCodeBox" class="code-box">
-            <div class="hint">1. Нажми «Войти через VK», войди и разреши доступ.<br>2. Откроется пустая страница — скопируй её адрес из строки браузера (в адресе будет <code>#access_token=…</code>).<br>3. Вставь адрес сюда:</div>
-            <textarea id="vkTokenInput" rows="2" placeholder="https://oauth.vk.com/blank.html#access_token=… или сам токен" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+            <div class="hint">Вставь полученный <code>access_token</code> (или адрес с <code>#access_token=…</code>) сюда:</div>
+            <textarea id="vkTokenInput" rows="2" placeholder="vk1.a.… или https://oauth.vk.com/blank.html#access_token=…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
             <div class="row wrap">
-              <button id="vkTokenApplyBtn" class="btn">Подключить</button>
+              <button id="vkTokenApplyBtn" class="btn primary">Подключить</button>
             </div>
           </div>
           <pre id="vkLog" class="log" hidden></pre>
@@ -111,11 +128,38 @@
       </section>
     </main>
 
+    <section id="npSheet" class="np-sheet" role="dialog" aria-modal="true" aria-labelledby="npTitle" hidden>
+      <div id="npBackdrop" class="np-backdrop"></div>
+      <div class="np-panel">
+        <div class="np-head">
+          <div class="np-kicker">Сейчас играет</div>
+          <button id="npClose" class="icon-btn np-close" type="button" aria-label="Закрыть">&#x2715;</button>
+        </div>
+        <div id="npCover" class="np-cover"></div>
+        <div class="np-meta">
+          <div id="npTitle" class="np-title">Ничего не играет</div>
+          <div id="npArtist" class="np-artist">Выбери трек</div>
+        </div>
+        <div class="np-seek">
+          <input id="npSeek" class="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Перемотка трека" />
+          <div class="np-times"><span id="npTimeCur">0:00</span><span id="npTimeDur">0:00</span></div>
+        </div>
+        <div class="np-controls">
+          <button id="npPrev" class="np-btn" type="button" aria-label="Предыдущий трек">&#x23EE;</button>
+          <button id="npPlay" class="np-btn play" type="button" aria-label="Играть">&#x25B6;</button>
+          <button id="npNext" class="np-btn" type="button" aria-label="Следующий трек">&#x23ED;</button>
+        </div>
+        <div class="np-actions">
+          <button id="npFav" class="np-action" type="button" aria-pressed="false">&#x2661; В избранное</button>
+        </div>
+      </div>
+    </section>
+
     <div id="playerBar" class="player-bar">
       <input id="pSeek" class="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Перемотка" />
       <div class="player-row">
         <div id="pCover" class="p-cover"></div>
-        <div class="p-meta">
+        <div class="p-meta" title="Открыть плеер">
           <div id="pTitle" class="p-title">Ничего не играет</div>
           <div id="pArtist" class="p-artist">Выбери трек</div>
         </div>

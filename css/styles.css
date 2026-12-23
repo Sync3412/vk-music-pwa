@@ -172,6 +172,26 @@ a { color: var(--accent); }
   background: #0a0a0f; border-radius: 10px; font-size: 11px; color: var(--muted);
   white-space: pre-wrap; word-break: break-word;
 }
+.guide {
+  margin: 10px 0 4px; padding: 10px 12px;
+  background: var(--bg3); border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 12px;
+}
+.guide summary { cursor: pointer; font-weight: 700; font-size: 14px; outline: none; }
+.guide[open] summary { margin-bottom: 8px; }
+.guide ol { margin: 8px 0; padding-left: 20px; }
+.guide li { margin-bottom: 8px; font-size: 13px; }
+.guide code {
+  font-size: 12px; padding: 1px 4px; border-radius: 4px;
+  background: rgba(255,255,255,0.08); word-break: break-word;
+}
+.guide pre.cmd {
+  margin: 8px 0; padding: 10px; background: #0a0a0f; border-radius: 10px;
+  color: var(--muted); font-size: 11px; line-height: 1.5;
+  white-space: pre-wrap; word-break: break-all; overflow-x: auto;
+  user-select: all; -webkit-user-select: all;
+}
+.guide pre.cmd code { padding: 0; background: none; font-size: 11px; }
 
 /* Player bar */
 .player-bar {
@@ -202,7 +222,8 @@ a { color: var(--accent); }
   width: 44px; height: 44px; flex: 0 0 44px; border-radius: 8px;
   background: var(--bg3) center/cover no-repeat;
 }
-.p-meta { flex: 1; min-width: 0; }
+.p-meta { flex: 1; min-width: 0; cursor: pointer; }
+.p-cover { cursor: pointer; }
 .p-title { font-weight: 600; font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .p-artist { color: var(--muted); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .p-controls { display: flex; align-items: center; gap: 4px; }
@@ -214,6 +235,66 @@ a { color: var(--accent); }
   background: #fff; color: #0d0d12; width: 40px; height: 40px; border-radius: 50%;
   display: flex; align-items: center; justify-content: center; font-size: 15px;
 }
+
+/* Now Playing sheet */
+body.np-open { overflow: hidden; }
+.np-sheet {
+  position: fixed; inset: 0; z-index: 80;
+  display: flex; align-items: flex-end; justify-content: center;
+}
+.np-backdrop {
+  position: absolute; inset: 0;
+  background: rgba(6, 6, 10, 0.72);
+  backdrop-filter: blur(8px); -webkit-backdrop-filter: blur(8px);
+}
+.np-panel {
+  position: relative; width: 100%; max-width: 560px;
+  max-height: 100dvh; overflow-y: auto; overscroll-behavior: contain;
+  display: flex; flex-direction: column;
+  padding: calc(14px + var(--sat)) 20px calc(22px + var(--sab));
+  background:
+    radial-gradient(130% 100% at 50% 0%, rgba(122, 92, 255, 0.32), transparent 55%),
+    var(--bg2);
+  border-top: 1px solid rgba(255,255,255,0.1);
+  border-radius: 24px 24px 0 0;
+  box-shadow: 0 -20px 60px rgba(0,0,0,0.5);
+  animation: npUp 0.22s ease-out;
+}
+@keyframes npUp {
+  from { transform: translateY(24px); opacity: 0; }
+  to { transform: translateY(0); opacity: 1; }
+}
+.np-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 8px; }
+.np-kicker { color: var(--muted); font-size: 11px; letter-spacing: 0.12em; text-transform: uppercase; font-weight: 600; }
+.np-close { font-size: 18px; color: var(--muted); }
+.np-cover {
+  width: min(70vw, 300px); aspect-ratio: 1; align-self: center;
+  border-radius: 18px; background: var(--bg3) center/cover no-repeat;
+  box-shadow: 0 18px 50px rgba(0,0,0,0.45);
+  margin: 6px 0 18px; flex: 0 0 auto;
+}
+.np-meta { text-align: center; margin-bottom: 10px; }
+.np-title { font-size: 20px; font-weight: 800; line-height: 1.25; overflow-wrap: anywhere; }
+.np-artist { color: var(--muted); font-size: 14px; margin-top: 4px; }
+.np-seek { margin: 8px 0 4px; }
+.np-times { display: flex; justify-content: space-between; color: var(--muted); font-size: 11px; margin-top: 2px; }
+.np-controls { display: flex; align-items: center; justify-content: center; gap: 28px; margin: 10px 0 6px; }
+.np-btn {
+  background: transparent; border: 0; color: var(--text);
+  font-size: 26px; padding: 10px; cursor: pointer; line-height: 1;
+}
+.np-btn.play {
+  background: #fff; color: #0d0d12; width: 62px; height: 62px; border-radius: 50%;
+  display: flex; align-items: center; justify-content: center; font-size: 22px;
+}
+.np-btn:active { transform: scale(0.96); }
+.np-actions { display: flex; justify-content: center; margin-top: 6px; }
+.np-action {
+  background: var(--bg3); border: 1px solid rgba(255,255,255,0.08);
+  border-radius: 999px; color: var(--text); padding: 10px 18px;
+  font-size: 13px; font-weight: 600; cursor: pointer;
+}
+.np-action.on { color: var(--accent); border-color: rgba(255,90,110,0.45); background: rgba(255,90,110,0.1); }
 
 /* Tab bar */
 .tabbar {

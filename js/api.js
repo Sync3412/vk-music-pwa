@@ -10,7 +10,7 @@ async function parseResponse(res) {
   }
   if (!res.ok) {
     const msg =
-      (data && (data.error_description || (typeof data.error === 'string' && data.error) || data.error?.message || data.message)) ||
+      (data && (data.error_description || (typeof data.error === 'string' && data.error) || data.error?.message)) ||
       `HTTP ${res.status}`;
     const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
     err.status = res.status;
@@ -22,6 +22,9 @@ async function parseResponse(res) {
         ? data.error
         : data.error.error_msg || data.error.message || JSON.stringify(data.error);
     const err = new Error(msg);
+    if (data.error && typeof data.error === 'object' && data.error.error_code !== undefined) {
+      err.code = Number(data.error.error_code);
+    }
     throw err;
   }
   return data;
@@ -94,8 +97,8 @@ export class Api {
     return data;
   }
 
-  async vkCall(token, method, params = {}, version = '5.282') {
-    return this._vk('vk', token, method, params, version);
+  async vkCall(token, method, params = {}, version = '5.131') {
+    return this._vk('vkkate', token, method, params, version);
   }
 
   async vkLegacyCall(method, token, params = {}, version = '5.131') {
@@ -106,7 +109,7 @@ export class Api {
     const qs = new URLSearchParams();
     qs.set('v', version);
     qs.set('access_token', token);
-    qs.set('client_id', '6287487');
+    qs.set('client_id', prefix === 'vklegacy' ? '6287487' : '2685278');
     qs.set('lang', 'ru');
     qs.set('https', '1');
     for (const [k, v] of Object.entries(params)) {

@@ -1,13 +1,15 @@
 // VK import: playlists and likes metadata only; VK stream URLs are discarded.
-// Ported from the desktop app. The browser cannot read VK session cookies, so the
-// token comes from the OAuth implicit flow (client 6287487, same app the desktop API
-// calls use): after "Allow" VK lands on oauth.vk.com/blank.html#access_token=... and
-// the user pastes that URL back. parseVkTokenInput() accepts the full URL, a raw
-// token, or the web_token string.
+// The browser cannot read VK session cookies, so the token comes from the OAuth
+// implicit flow of the Kate Mobile app (client 2685278). Implicit tokens of the
+// web app 6287487 are rejected by VK (invalid access_token), while Kate Mobile
+// tokens still unlock audio/catalog methods. The API side is adaptated in the
+// proxy: it retries /vkkate/* and /vk/* with the matching User-Agent and
+// version. parseVkTokenInput() accepts the full URL, a raw token or a web_token.
 
-export const VK_CLIENT_ID = '6287487';
+export const VK_CLIENT_ID = '2685278'; // Kate Mobile
 export const VK_REDIRECT_URI = 'https://oauth.vk.com/blank.html';
 export const VK_SCOPE = 'audio,offline';
+export const VK_API_VERSION = '5.131';
 
 export function vkAuthUrl() {
   const qs = new URLSearchParams({
@@ -16,7 +18,8 @@ export function vkAuthUrl() {
     redirect_uri: VK_REDIRECT_URI,
     response_type: 'token',
     display: 'page',
-    v: '5.282',
+    revoke: '1',
+    v: VK_API_VERSION,
   });
   return `https://oauth.vk.com/authorize?${qs.toString()}`;
 }
@@ -151,6 +154,29 @@ async function fetchAudios(api, token, params, { pageSize = 200, maxItems = 6000
   return all;
 }
 
+async function fetchUserPlaylists(api, token, uid) {
+  const all = [];
+  const seen = new Set();
+  let offset = 0;
+  for (let page = 0; page < 5 && offset < 200; page++) {
+    const resp = await api.vkCall(token, 'audio.getPlaylists', { owner_id: uid, count: 100, offset });
+    const items = Array.isArray(resp) ? resp : (resp && resp.items) || [];
+    if (!items.length) break;
+    for (const p of items) {
+      if (!p || p.id === undefined || p.owner_id === undefined) continue;
+      const key = `${p.owner_id}:${p.id}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      all.push(p);
+    }
+    const total = resp && typeof resp.count === 'number' ? resp.count : null;
+    if (all.length >= 200 || items.length < 100 || (total !== null && all.length >= total)) break;
+    offset += items.length;
+    await sleep(80);
+  }
+  return all;
+}
+
 async function fetchPlaylistAudios(api, token, playlist) {
   const base = { owner_id: playlist.owner_id, access_key: playlist.access_key || '' };
   const variants = [
@@ -194,6 +220,7 @@ export async function importVk(api, token, log = () => {}) {
   };
 
   let catalogResp = null;
+  let catalogPlaylistsAdded = 0;
   try {
     const tCat = Date.now();
     catalogResp = await api.vkCall(token, 'catalog.getAudio', { need_blocks: '1' });
@@ -218,6 +245,7 @@ export async function importVk(api, token, log = () => {}) {
         const tracks = await fetchPlaylistAudios(api, token, p);
         if (!tracks.length) continue;
         processed++;
+        catalogPlaylistsAdded++;
         log(`VK плейлист «${p.title || p.id}»: ${tracks.length} треков за ${Date.now() - tPl} мс`);
         const cover = pickCover(p) || tracks.find((t) => t.cover)?.cover || '';
         addPlaylist(`vk:pl:${p.owner_id}:${p.id}`, `VK — ${p.title || 'Плейлист'}`, tracks, cover, {
@@ -228,6 +256,38 @@ export async function importVk(api, token, log = () => {}) {
       } catch (e) {
         log(`VK плейлист «${p.title || p.id}»: ${e.message} (${Date.now() - tPl} мс)`);
       }
+    }
+  }
+
+  if (!catalogPlaylistsAdded) {
+    // New music catalog is unavailable or returned no playlists for this token/profile —
+    // pull the user's playlists directly via the classic audio method.
+    try {
+      const tPl = Date.now();
+      const ownPlaylists = await fetchUserPlaylists(api, token, uid);
+      log(`VK audio.getPlaylists: ${ownPlaylists.length} плейлистов за ${Date.now() - tPl} мс`);
+      let processed = 0;
+      for (const p of ownPlaylists) {
+        if (processed >= 60) break;
+        if (Number(p.id) === 0 || Number(p.count || 0) === 0) continue;
+        const tOne = Date.now();
+        try {
+          const tracks = await fetchPlaylistAudios(api, token, p);
+          if (!tracks.length) continue;
+          processed++;
+          const cover = pickCover(p) || tracks.find((t) => t.cover)?.cover || '';
+          addPlaylist(`vk:pl:${p.owner_id}:${p.id}`, `VK — ${p.title || 'Плейлист'}`, tracks, cover, {
+            plays: Number(p.plays) || 0,
+            followers: Number(p.followers) || 0,
+            likes: Number(p.likes) || 0,
+          });
+          log(`VK плейлист «${p.title || p.id}»: ${tracks.length} треков за ${Date.now() - tOne} мс`);
+        } catch (e) {
+          log(`VK плейлист «${p.title || p.id}»: ${e.message} (${Date.now() - tOne} мс)`);
+        }
+      }
+    } catch (e) {
+      log(`VK audio.getPlaylists: ${e.message}`);
     }
   }
 

@@ -72,22 +72,76 @@ const player = new Player({
 });
 
 function syncPlayBtn() {
-  const btn = $('pPlay');
-  if (loading) btn.textContent = '\u2026';
-  else btn.textContent = player.paused ? '\u25B6' : '\u23F8';
+  const glyph = loading ? '\u2026' : player.paused ? '\u25B6' : '\u23F8';
+  $('pPlay').textContent = glyph;
+  const npPlay = $('npPlay');
+  if (npPlay) npPlay.textContent = glyph;
 }
 
-function setSeekPct(pct) {
-  $('pSeek').style.setProperty('--seek-pct', `${Math.max(0, Math.min(100, pct))}%`);
+function setRangePct(el, pct) {
+  if (el) el.style.setProperty('--seek-pct', `${Math.max(0, Math.min(100, pct))}%`);
 }
 
 let seekDragging = false;
+let npSeekDragging = false;
 function onTimeUpdate(time, dur) {
-  if (seekDragging) return;
   const total = Number(dur) || (currentTrack ? (currentTrack.durationMs || 0) / 1000 : 0);
   const ratio = total > 0 ? Math.min(1, Math.max(0, time / total)) : 0;
-  $('pSeek').value = String(Math.round(ratio * 1000));
-  setSeekPct(ratio * 100);
+  if (!seekDragging) {
+    $('pSeek').value = String(Math.round(ratio * 1000));
+    setRangePct($('pSeek'), ratio * 100);
+  }
+  const npSeek = $('npSeek');
+  if (npSeek && !npSeekDragging) {
+    npSeek.value = String(Math.round(ratio * 1000));
+    setRangePct(npSeek, ratio * 100);
+  }
+  if (!npSeekDragging) $('npTimeCur').textContent = fmtTime(time);
+  $('npTimeDur').textContent = fmtTime(total);
+}
+
+function updateNowPlayingUI() {
+  if (!currentTrack) {
+    if (!$('npSheet').hidden) closeNowPlaying();
+    return;
+  }
+  $('npCover').style.backgroundImage = currentTrack.cover
+    ? `url("${String(currentTrack.cover).replace(/"/g, '%22')}")`
+    : '';
+  $('npTitle').textContent = currentTrack.title || 'Без названия';
+  $('npArtist').textContent = loading ? 'Загрузка…' : currentTrack.artist || '';
+  const fav = Store.isFavorite(state, currentTrack.id);
+  const favBtn = $('npFav');
+  favBtn.classList.toggle('on', fav);
+  favBtn.setAttribute('aria-pressed', fav ? 'true' : 'false');
+  favBtn.textContent = fav ? '\u2665 В избранном' : '\u2661 В избранное';
+}
+
+function openNowPlaying() {
+  if (!currentTrack) {
+    toast('Сначала выбери трек');
+    return;
+  }
+  $('npSheet').hidden = false;
+  document.body.classList.add('np-open');
+  npSeekDragging = false;
+  updateNowPlayingUI();
+  onTimeUpdate(player.currentTime, player.duration || (currentTrack.durationMs || 0) / 1000);
+}
+
+function closeNowPlaying() {
+  $('npSheet').hidden = true;
+  document.body.classList.remove('np-open');
+  npSeekDragging = false;
+}
+
+function togglePlayback() {
+  if (!currentTrack) {
+    toast('Сначала выбери трек');
+    return;
+  }
+  player.unlock();
+  player.toggle();
 }
 
 function updatePlayerBar(track, { isLoading = false } = {}) {
@@ -97,8 +151,13 @@ function updatePlayerBar(track, { isLoading = false } = {}) {
   $('pArtist').textContent = isLoading ? 'Загрузка…' : track.artist || '';
   $('pCover').style.backgroundImage = track.cover ? `url("${String(track.cover).replace(/"/g, '%22')}")` : '';
   $('pSeek').value = '0';
-  setSeekPct(0);
+  setRangePct($('pSeek'), 0);
+  $('npSeek').value = '0';
+  setRangePct($('npSeek'), 0);
+  $('npTimeCur').textContent = '0:00';
+  $('npTimeDur').textContent = fmtTime((track.durationMs || 0) / 1000);
   syncPlayBtn();
+  updateNowPlayingUI();
   highlightCurrent();
 }
 
@@ -196,6 +255,7 @@ async function playQueue(index, { userGesture = false } = {}) {
     loading = false;
     syncPlayBtn();
     $('pArtist').textContent = 'Не удалось запустить';
+    $('npArtist').textContent = 'Не удалось запустить';
     toast('Не удалось запустить: ' + e.message, 4200);
   }
 }
@@ -236,6 +296,7 @@ async function advance(delta, fromEnded) {
       $('pTitle').textContent = 'Очередь закончилась';
       $('pArtist').textContent = 'Выбери трек';
       syncPlayBtn();
+      updateNowPlayingUI();
       return;
     }
   }
@@ -543,6 +604,7 @@ function toggleFavTrack(track) {
   renderCatalog();
   renderWave();
   if (queue.kind !== 'wave') buildWavePreview();
+  if (currentTrack) updateNowPlayingUI();
 }
 
 /* ------------------------------------------------------------------ */
@@ -711,8 +773,7 @@ function renderVkUI() {
     ? `Подключён${state.config.vkName ? ': ' + state.config.vkName : ''}${expired ? ' · токен истёк, войди заново' : ''}`
     : 'Не подключён';
   $('vkStatus').className = 'status' + (logged && alive ? ' ok' : expired ? ' err' : '');
-  $('vkLoginLink').textContent = logged ? 'Войти заново' : 'Войти через VK';
-  $('vkLoginLink').classList.toggle('primary', !logged);
+  $('vkLoginLink').textContent = logged ? 'Войти заново (старый способ)' : 'Войти через VK (старый способ)';
   $('vkImportBtn').hidden = !logged;
   $('vkLogoutBtn').hidden = !logged;
   $('vkCodeBox').hidden = logged && alive;
@@ -743,7 +804,11 @@ async function applyVkToken() {
     renderVkUI();
     await runVkImport();
   } catch (e) {
-    $('vkStatus').textContent = 'Токен не подошёл: ' + e.message;
+    const hint =
+      e.code === 5 || /invalid access_token/i.test(e.message)
+        ? ' Токен не принят VK. Получи новый через web_token (инструкция выше) и вставь именно data.access_token.'
+        : '';
+    $('vkStatus').textContent = 'Токен не подошёл: ' + e.message + hint;
     $('vkStatus').className = 'status err';
   } finally {
     $('vkTokenApplyBtn').disabled = false;
@@ -908,25 +973,50 @@ function wireEvents() {
   });
 
   // player
-  $('pPlay').addEventListener('click', () => {
-    if (!currentTrack) {
-      toast('Сначала выбери трек');
-      return;
-    }
-    player.unlock();
-    player.toggle();
-  });
+  $('pPlay').addEventListener('click', togglePlayback);
   $('pNext').addEventListener('click', manualNext);
   $('pPrev').addEventListener('click', manualPrev);
+  $('playerBar').addEventListener('click', (e) => {
+    if (e.target.closest('button, input, a')) return;
+    openNowPlaying();
+  });
   const seek = $('pSeek');
   seek.addEventListener('input', () => {
     seekDragging = true;
-    setSeekPct(Number(seek.value) / 10);
+    setRangePct(seek, Number(seek.value) / 10);
   });
   seek.addEventListener('change', () => {
     seekDragging = false;
     const dur = player.duration || (currentTrack ? (currentTrack.durationMs || 0) / 1000 : 0);
     player.seek((Number(seek.value) / 1000) * dur);
+    onTimeUpdate(player.currentTime, dur);
+  });
+
+  // now playing sheet
+  $('npClose').addEventListener('click', closeNowPlaying);
+  $('npBackdrop').addEventListener('click', closeNowPlaying);
+  $('npPlay').addEventListener('click', togglePlayback);
+  $('npNext').addEventListener('click', manualNext);
+  $('npPrev').addEventListener('click', manualPrev);
+  const npSeek = $('npSeek');
+  npSeek.addEventListener('input', () => {
+    npSeekDragging = true;
+    setRangePct(npSeek, Number(npSeek.value) / 10);
+    const dur = player.duration || (currentTrack ? (currentTrack.durationMs || 0) / 1000 : 0);
+    $('npTimeCur').textContent = fmtTime((Number(npSeek.value) / 1000) * dur);
+  });
+  npSeek.addEventListener('change', () => {
+    npSeekDragging = false;
+    const dur = player.duration || (currentTrack ? (currentTrack.durationMs || 0) / 1000 : 0);
+    player.seek((Number(npSeek.value) / 1000) * dur);
+    onTimeUpdate(player.currentTime, dur);
+  });
+  $('npFav').addEventListener('click', () => {
+    if (!currentTrack) return;
+    toggleFavTrack(currentTrack);
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && !$('npSheet').hidden) closeNowPlaying();
   });
 
   // settings

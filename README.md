@@ -11,7 +11,7 @@ iOS-версия (и любая другая) приложения VK Music Unce
 ## Онлайн
 
 - Приложение: https://sync3412.github.io/vk-music-pwa/
-- Прокси (Cloudflare Worker): задаётся в приложении в «Настройки → Прокси», либо значением `PROXY_URL` в `js/config.js`.
+- Прокси (Cloudflare Pages Functions): `https://vkmu-proxy.pages.dev` — уже прописан в `js/config.js` (`PROXY_URL`), можно переопределить в приложении в «Настройки → Прокси».
 
 ## Локально (десктоп / телефон в той же Wi-Fi)
 
@@ -34,7 +34,8 @@ npx wrangler deploy
 Worker проксирует:
 - `/sc/search`, `/sc/stream` — SoundCloud (client_id скрейпится с soundcloud.com, при неудаче берётся закреплённый `FALLBACK_SC_CLIENT_ID`; можно задать `SC_CLIENT_ID` в `wrangler.toml`);
 - `/ym/device`, `/ym/token`, `/ym/api/*` — OAuth Device Flow и API Яндекс Музыки;
-- `/vk/*` — методы VK API (`access_token` передаёт клиент).
+- `/vk/*` — методы VK API: пробует web-профиль (`api.vk.ru`, Firefox UA), при ошибке токена/доступа автоматически повторяет запрос в профиле Kate Mobile (`api.vk.com`, `v=5.131`, Kate UA) и legacy-профиле;
+- `/vkkate/*` — тот же VK-прокси, но профиль Kate Mobile пробуется первым (использует новый PWA).
 
 CORS: `Access-Control-Allow-Origin: *`, preflight отвечает на `OPTIONS`.
 
@@ -47,7 +48,7 @@ CORS: `Access-Control-Allow-Origin: *`, preflight отвечает на `OPTIONS
 ## Ограничения v0.1
 
 - YouTube как fallback отсутствует: `yt-dlp` в браузере не запустить, а `googlevideo`-ссылки привязаны к IP. При необходимости — отдельный релей на ПК/VPS.
-- VK-вход по cookies невозможен из браузера (Safari не отдаёт чужие cookies), поэтому в «Настройках → VK» — OAuth implicit flow: «Войти через VK» открывает `oauth.vk.com/authorize?client_id=6287487…&redirect_uri=https://oauth.vk.com/blank.html&response_type=token`. После «Разрешить» VK открывает пустую страницу, её адрес (`#access_token=…`) копируется и вставляется в поле — токен проверяется через `users.get`, затем сразу идёт импорт. Можно вставить и просто сырой `access_token`.
+- VK-вход по cookies невозможен из браузера (Safari не отдаёт чужие cookies), поэтому в «Настройках → VK» — OAuth implicit flow приложения Kate Mobile (`client_id=2685278`): «Войти через VK» открывает `oauth.vk.com/authorize?...&redirect_uri=https://oauth.vk.com/blank.html&response_type=token&revoke=1&v=5.131`. После «Разрешить» VK открывает страницу с 405/пустую — это нормально, токен уже в адресе (`#access_token=…`). Адрес копируется целиком и вставляется в поле; токен проверяется через `users.get`, затем сразу идёт импорт. Можно вставить и просто сырой `access_token`. Web-токены приложения 6287487 (через `web_token`) прокси тоже принимает.
 - Глобальных горячих клавиш на iOS нет; управление — с экрана и с лок-скрина (MediaSession).
 - Установка — только вручную: Safari → «Поделиться» → «На экран Домой».
 
