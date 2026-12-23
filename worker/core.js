@@ -529,6 +529,397 @@ async function handleVk(request, url) {
   });
 }
 
+// --- YouTube (InnerTube search + audio proxy) --------------------------------
+const YT_CHROME_UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const YT_PLAYER_URL = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false';
+const YT_SEARCH_URL = 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
+const YT_PROFILES = [
+  {
+    name: 'VISIONOS',
+    version: '1.02',
+    clientId: 101,
+    ua: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15',
+    extra: {
+      deviceMake: 'Apple',
+      deviceModel: 'RealityDevice17,1',
+      osName: 'visionOS',
+      osVersion: '26.5.23O471',
+      hl: 'en',
+      gl: 'US',
+    },
+  },
+  {
+    name: 'ANDROID',
+    version: '20.10.38',
+    clientId: 3,
+    ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip',
+    extra: { androidSdkVersion: 34, osName: 'Android', osVersion: '14', hl: 'en', gl: 'US' },
+  },
+  {
+    name: 'IOS',
+    version: '20.10.4',
+    clientId: 5,
+    ua: 'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)',
+    extra: {
+      deviceMake: 'Apple',
+      deviceModel: 'iPhone16,2',
+      osName: 'iPhone',
+      osVersion: '18.3.2.22D82',
+      hl: 'en',
+      gl: 'US',
+    },
+  },
+  {
+    name: 'ANDROID_VR',
+    version: '1.60.19',
+    clientId: 28,
+    ua: 'com.google.android.apps.youtube.vr.oculus/1.60.19 (Linux; U; Android 12; en_US; Quest 3 Build/SQ3A.220605.009.A1) gzip',
+    extra: {
+      deviceMake: 'Oculus',
+      deviceModel: 'Quest 3',
+      androidSdkVersion: 32,
+      osName: 'Android',
+      osVersion: '12',
+      hl: 'en',
+      gl: 'US',
+    },
+  },
+];
+const ytAudioCache = new Map();
+
+function ytClient(profile) {
+  return { clientName: profile.name, clientVersion: profile.version, ...profile.extra };
+}
+
+async function ytPost(url, body, headers) {
+  return fetchWithTimeout(
+    url,
+    {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        origin: 'https://www.youtube.com',
+        referer: 'https://www.youtube.com/',
+        'accept-language': 'ru-RU,ru;q=0.9,en;q=0.8',
+        ...headers,
+      },
+      body: JSON.stringify(body),
+    },
+    15000
+  );
+}
+
+function ytReadText(value) {
+  if (typeof value === 'string') return value;
+  if (!value || typeof value !== 'object') return '';
+  if (typeof value.simpleText === 'string') return value.simpleText;
+  if (Array.isArray(value.runs)) return value.runs.map((r) => (r && r.text) || '').join('');
+  return '';
+}
+
+function ytParseDuration(value) {
+  const parts = String(value || '')
+    .trim()
+    .split(':')
+    .map((p) => Number(p));
+  if (!parts.length || parts.length > 3 || parts.some((n) => !Number.isFinite(n))) return 0;
+  return parts.reduce((total, n) => total * 60 + n, 0);
+}
+
+function ytCollectSearch(data, lim) {
+  const videos = [];
+  const walk = (node) => {
+    if (videos.length >= lim * 3) return;
+    if (Array.isArray(node)) {
+      for (const child of node) walk(child);
+      return;
+    }
+    if (!node || typeof node !== 'object') return;
+    if (node.videoRenderer) videos.push(node.videoRenderer);
+    if (node.compactVideoRenderer) videos.push(node.compactVideoRenderer);
+    for (const child of Object.values(node)) {
+      if (child && typeof child === 'object') walk(child);
+    }
+  };
+  walk(data && data.contents);
+  const seen = new Set();
+  const collection = [];
+  for (const v of videos) {
+    if (!v || !v.videoId) continue;
+    const id = String(v.videoId);
+    if (seen.has(id)) continue;
+    const title = ytReadText(v.title).trim();
+    if (!title) continue;
+    seen.add(id);
+    let artist = ytReadText(v.ownerText);
+    if (!artist) artist = ytReadText(v.longBylineText);
+    if (!artist) artist = ytReadText(v.shortBylineText);
+    const thumbs = v.thumbnail && Array.isArray(v.thumbnail.thumbnails) ? v.thumbnail.thumbnails : [];
+    const lastThumb = thumbs.length ? thumbs[thumbs.length - 1] : null;
+    const cover = (
+      lastThumb && lastThumb.url ? String(lastThumb.url) : `https://i.ytimg.com/vi/${id}/hqdefault.jpg`
+    ).replace(/^http:\/\//, 'https://');
+    collection.push({
+      provider: 'youtube',
+      providerId: id,
+      title,
+      artist: artist || 'YouTube',
+      durationSec: ytParseDuration(ytReadText(v.lengthText)),
+      cover,
+      permalink: `https://www.youtube.com/watch?v=${id}`,
+      streamable: true,
+    });
+    if (collection.length >= lim) break;
+  }
+  return collection;
+}
+
+function ytExtractInitialData(html) {
+  const m = /ytInitialData\s*=\s*\{/.exec(html);
+  if (!m) return null;
+  const start = m.index + m[0].length - 1;
+  const endLimit = Math.min(html.length, start + 6 * 1024 * 1024);
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < endLimit; i++) {
+    const c = html.charCodeAt(i);
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (c === 0x5c) escaped = true;
+      else if (c === 0x22) inString = false;
+      continue;
+    }
+    if (c === 0x22) inString = true;
+    else if (c === 0x7b) depth++;
+    else if (c === 0x7d) {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(html.slice(start, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+async function ytSearchHtml(q, lim) {
+  const res = await fetchWithTimeout(
+    `https://www.youtube.com/results?search_query=${encodeURIComponent(q)}&hl=ru&gl=RU`,
+    {
+      headers: {
+        'user-agent': YT_CHROME_UA,
+        'accept-language': 'ru-RU,ru;q=0.9,en;q=0.8',
+        accept: 'text/html,application/xhtml+xml',
+      },
+    },
+    15000
+  );
+  if (!res.ok) throw new Error(`HTML HTTP ${res.status}`);
+  const html = await res.text();
+  const data = ytExtractInitialData(html);
+  if (!data) throw new Error('HTML: нет ytInitialData');
+  return ytCollectSearch(data, lim);
+}
+
+async function handleYtSearch(url) {
+  const q = String(url.searchParams.get('q') || '').trim();
+  if (q.length < 2) return json({ collection: [], query: q });
+  const lim = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+  const now = new Date();
+  const ymd = `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, '0')}${String(
+    now.getUTCDate()
+  ).padStart(2, '0')}`;
+  const clientVersion = `2.${ymd}.08.00`;
+  const errors = [];
+  try {
+    const res = await ytPost(
+      YT_SEARCH_URL,
+      {
+        context: { client: { clientName: 'WEB', clientVersion, hl: 'ru', gl: 'RU' } },
+        query: q,
+      },
+      {
+        'user-agent': YT_CHROME_UA,
+        'x-youtube-client-name': '1',
+        'x-youtube-client-version': clientVersion,
+      }
+    );
+    if (res.ok) {
+      const collection = ytCollectSearch(await res.json(), lim);
+      if (collection.length) return json({ collection, query: q });
+      errors.push('InnerTube: 0 результатов');
+    } else {
+      errors.push(`InnerTube HTTP ${res.status}`);
+    }
+  } catch (e) {
+    errors.push(`InnerTube: ${e && e.message ? e.message : e}`);
+  }
+  try {
+    const collection = await ytSearchHtml(q, lim);
+    if (collection.length) return json({ collection, query: q });
+    errors.push('HTML: 0 результатов');
+  } catch (e) {
+    errors.push(`HTML: ${e && e.message ? e.message : e}`);
+  }
+  return fail(`YouTube search: ${errors.join('; ')}`);
+}
+
+function ytAudioRank(format) {
+  const mime = String((format && format.mimeType) || '').toLowerCase();
+  const bitrate = Number(format && format.bitrate) || 0;
+  if (mime.startsWith('audio/mp4')) return 1000000 + bitrate;
+  if (mime.startsWith('audio/webm')) return 800000 + bitrate;
+  if (mime.startsWith('audio/')) return 500000 + bitrate;
+  return 0;
+}
+
+async function ytResolveAudio(videoId) {
+  const cached = ytAudioCache.get(videoId);
+  if (cached && cached.expiresAt > Date.now() + 60000) return cached;
+  const errors = [];
+  for (const profile of YT_PROFILES) {
+    try {
+      const res = await ytPost(
+        YT_PLAYER_URL,
+        {
+          context: { client: ytClient(profile) },
+          videoId,
+          contentCheckOk: true,
+          racyCheckOk: true,
+        },
+        {
+          'user-agent': profile.ua,
+          'x-youtube-client-name': String(profile.clientId),
+          'x-youtube-client-version': profile.version,
+        }
+      );
+      if (!res.ok) {
+        errors.push(`${profile.name}: HTTP ${res.status}`);
+        continue;
+      }
+      const data = await res.json();
+      const playability = (data && data.playabilityStatus) || {};
+      if (String(playability.status || '') !== 'OK') {
+        errors.push(`${profile.name}: ${playability.status || 'no status'} ${playability.reason || ''}`.trim());
+        continue;
+      }
+      const streaming = (data && data.streamingData) || {};
+      const formats = [
+        ...(Array.isArray(streaming.adaptiveFormats) ? streaming.adaptiveFormats : []),
+        ...(Array.isArray(streaming.formats) ? streaming.formats : []),
+      ];
+      const ranked = formats
+        .filter((f) => f && typeof f.url === 'string' && f.url.startsWith('https://') && ytAudioRank(f) > 0)
+        .sort((a, b) => ytAudioRank(b) - ytAudioRank(a));
+      if (!ranked.length) {
+        errors.push(`${profile.name}: нет прямого аудио-потока (форматов ${formats.length})`);
+        continue;
+      }
+      for (const format of ranked.slice(0, 3)) {
+        // Probe the URL from this Worker's egress before handing it back.
+        let probe;
+        try {
+          probe = await fetchWithTimeout(
+            format.url,
+            {
+              method: 'GET',
+              headers: {
+                'user-agent': profile.ua,
+                referer: 'https://www.youtube.com/',
+                origin: 'https://www.youtube.com',
+                range: 'bytes=0-1',
+              },
+            },
+            8000
+          );
+        } catch {
+          continue;
+        }
+        const ok = probe.status === 200 || probe.status === 206;
+        if (probe.body && probe.body.cancel) probe.body.cancel().catch(() => {});
+        if (!ok) {
+          errors.push(`${profile.name}: формат ${format.itag} HTTP ${probe.status}`);
+          continue;
+        }
+        const expire = Number(new URL(format.url).searchParams.get('expire')) * 1000;
+        const entry = {
+          url: format.url,
+          mimeType: String(format.mimeType || 'audio/mp4'),
+          ua: profile.ua,
+          profile: profile.name,
+          itag: format.itag,
+          expiresAt: Math.min(
+            expire > Date.now() ? expire : Date.now() + 30 * 60 * 1000,
+            Date.now() + 30 * 60 * 1000
+          ),
+        };
+        ytAudioCache.set(videoId, entry);
+        if (ytAudioCache.size > 128) ytAudioCache.delete(ytAudioCache.keys().next().value);
+        return entry;
+      }
+    } catch (e) {
+      errors.push(`${profile.name}: ${e && e.message ? e.message : e}`);
+    }
+  }
+  const err = new Error(`YouTube: не удалось получить аудио (${errors.slice(-4).join('; ')})`);
+  err.status = 502;
+  throw err;
+}
+
+async function handleYtStream(request, url) {
+  const id = String(url.searchParams.get('id') || '').trim();
+  if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return fail('bad video id', 400);
+  if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
+  let entry = await ytResolveAudio(id);
+  const range = request.headers.get('range') || 'bytes=0-';
+  const fetchUpstream = async (audio) =>
+    fetch(audio.url, {
+      method: 'GET',
+      headers: {
+        'user-agent': audio.ua,
+        referer: 'https://www.youtube.com/',
+        origin: 'https://www.youtube.com',
+        range,
+      },
+    });
+  let upstream;
+  try {
+    upstream = await fetchUpstream(entry);
+    if (upstream.status === 403) {
+      if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+      ytAudioCache.delete(id);
+      entry = await ytResolveAudio(id);
+      upstream = await fetchUpstream(entry);
+    }
+  } catch (e) {
+    return fail(`YouTube stream: ${e && e.message ? e.message : e}`, 502);
+  }
+  if (upstream.status !== 200 && upstream.status !== 206) {
+    if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+    return fail(`YouTube stream HTTP ${upstream.status}`, 502);
+  }
+  const headers = {
+    'content-type': upstream.headers.get('content-type') || entry.mimeType,
+    'accept-ranges': upstream.headers.get('accept-ranges') || 'bytes',
+    'cache-control': 'no-store',
+    ...CORS_HEADERS,
+  };
+  const len = upstream.headers.get('content-length');
+  if (len) headers['content-length'] = len;
+  const cr = upstream.headers.get('content-range');
+  if (cr) headers['content-range'] = cr;
+  if (request.method === 'HEAD') {
+    if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+    return new Response(null, { status: upstream.status, headers });
+  }
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
+
 export async function handle(request, env = {}) {
   const url = new URL(request.url);
   if (request.method === 'OPTIONS') {
@@ -541,6 +932,8 @@ export async function handle(request, env = {}) {
     if (url.pathname === '/ym/device' && request.method === 'POST') return await handleYmDevice();
     if (url.pathname === '/ym/token' && request.method === 'POST') return await handleYmToken(request);
     if (url.pathname.startsWith('/ym/api/')) return await handleYmApi(request, url);
+    if (url.pathname === '/yt/search') return await handleYtSearch(url);
+    if (url.pathname === '/yt/stream') return await handleYtStream(request, url);
     if (url.pathname.startsWith('/vkweb/')) return await handleVkWeb(request, url);
     if (url.pathname.startsWith('/vk/') || url.pathname.startsWith('/vklegacy/') || url.pathname.startsWith('/vkkate/')) {
       return await handleVk(request, url);

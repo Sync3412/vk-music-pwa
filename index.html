@@ -29,6 +29,10 @@
           <input id="searchInput" type="search" placeholder="Трек, исполнитель…" enterkeyhint="search" />
           <button id="searchBtn" type="submit">Найти</button>
         </form>
+        <div id="searchSourceTabs" class="source-tabs" role="tablist" aria-label="Источник поиска">
+          <button type="button" class="source-tab active" data-source="soundcloud">SoundCloud</button>
+          <button type="button" class="source-tab" data-source="youtube">YouTube</button>
+        </div>
         <div id="searchHint" class="hint">Поиск по SoundCloud. Нажми на трек — заиграет сразу, без VK и Яндекса.</div>
         <div id="searchResults" class="list"></div>
       </section>

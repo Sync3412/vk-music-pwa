@@ -168,10 +168,12 @@ function highlightCurrent() {
 }
 
 function trackFromSearch(r) {
+  const isYt = r.provider === 'youtube';
+  const sourceId = String(r.providerId || r.id || '');
   return {
-    id: `sc:${r.providerId}`,
-    source: 'soundcloud',
-    sourceKey: String(r.providerId),
+    id: `${isYt ? 'yt' : 'sc'}:${sourceId}`,
+    source: isYt ? 'youtube' : 'soundcloud',
+    sourceKey: sourceId,
     title: r.title || '',
     artist: r.artist || '',
     album: '',
@@ -181,28 +183,72 @@ function trackFromSearch(r) {
   };
 }
 
-/** Resolve a SoundCloud stream for any track (online or catalog). */
+/** Resolve a stream for any track: direct YouTube/SoundCloud, or SoundCloud then YouTube fallback. */
 async function getStream(track) {
-  let providerId = '';
-  if (track.source === 'soundcloud' && track.sourceKey) providerId = String(track.sourceKey);
-  if (!providerId) {
-    const mapped = state.sourceMap[track.id];
-    if (mapped && mapped.providerId) providerId = String(mapped.providerId);
+  if (track.source === 'youtube' && track.sourceKey) {
+    setNet(true);
+    return api.ytStream(track.sourceKey);
   }
-  if (!providerId) {
+  let provider = '';
+  let providerId = '';
+  if (track.source === 'soundcloud' && track.sourceKey) {
+    provider = 'soundcloud';
+    providerId = String(track.sourceKey);
+  }
+  if (!provider) {
+    const mapped = state.sourceMap[track.id];
+    if (mapped && mapped.providerId) {
+      provider = mapped.provider === 'youtube' ? 'youtube' : 'soundcloud';
+      providerId = String(mapped.providerId);
+    }
+  }
+  if (!provider) {
     const q = `${track.artist || ''} ${track.title || ''}`.trim();
     if (q.length < 2) throw new Error('пустое название трека');
-    const results = await api.scSearch(q, 20);
-    const { best, score } = pickBest(track, results, 0.72);
-    if (!best) throw new Error(`не найдено на SoundCloud (лучший матч ${Number(score).toFixed(2)})`);
-    providerId = String(best.providerId);
-    state.sourceMap[track.id] = { providerId, score, at: Date.now() };
-    persist();
-  } else if (!state.sourceMap[track.id] || state.sourceMap[track.id].providerId !== providerId) {
-    state.sourceMap[track.id] = { providerId, score: track.source === 'soundcloud' ? 1 : state.sourceMap[track.id]?.score || 0, at: Date.now() };
-    persist();
+    let scError = '';
+    try {
+      const results = await api.scSearch(q, 20);
+      const { best, score } = pickBest(track, results, 0.72);
+      if (best) {
+        provider = 'soundcloud';
+        providerId = String(best.providerId);
+        state.sourceMap[track.id] = { provider, providerId, score, at: Date.now() };
+        persist();
+      } else {
+        scError = `не найдено на SoundCloud (лучший матч ${Number(score).toFixed(2)})`;
+      }
+    } catch (e) {
+      scError = `SoundCloud: ${e.message}`;
+    }
+    if (!provider) {
+      try {
+        const ytResults = await api.ytSearch(q, 15);
+        const { best, score } = pickBest(track, ytResults, 0.62);
+        if (!best) {
+          throw new Error(`лучший матч ${Number(score).toFixed(2)}`);
+        }
+        provider = 'youtube';
+        providerId = String(best.providerId);
+        state.sourceMap[track.id] = { provider, providerId, score, at: Date.now() };
+        persist();
+      } catch (e) {
+        throw new Error(`${scError || 'не найдено на SoundCloud'}; YouTube: ${e.message}`);
+      }
+    }
+  } else {
+    const mapped = state.sourceMap[track.id];
+    if (!mapped || mapped.providerId !== providerId || (mapped.provider || 'soundcloud') !== provider) {
+      state.sourceMap[track.id] = {
+        provider,
+        providerId,
+        score: track.source === 'soundcloud' ? 1 : (mapped && mapped.score) || 0,
+        at: Date.now(),
+      };
+      persist();
+    }
   }
   setNet(true);
+  if (provider === 'youtube') return api.ytStream(providerId);
   return api.scStream(providerId);
 }
 
@@ -468,6 +514,14 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
 /* ------------------------------------------------------------------ */
 /*  Search                                                             */
 /* ------------------------------------------------------------------ */
+let searchSource = 'soundcloud';
+
+function searchHintText() {
+  return searchSource === 'youtube'
+    ? 'Поиск по YouTube. Тап по треку — заиграет через прокси, ♥ — в избранное.'
+    : 'Поиск по SoundCloud. Тап по треку — заиграет сразу, без VK и Яндекса. Если на SoundCloud не нашлось — автоматически возьмёт с YouTube.';
+}
+
 function renderSearch() {
   $('searchResults').innerHTML = searchResults.map((t, i) => rowHtml(t, i)).join('');
   highlightCurrent();
@@ -481,13 +535,14 @@ async function doSearch(ev) {
     return;
   }
   $('searchBtn').disabled = true;
-  $('searchHint').textContent = 'Ищу в SoundCloud…';
+  const where = searchSource === 'youtube' ? 'YouTube' : 'SoundCloud';
+  $('searchHint').textContent = `Ищу в ${where}…`;
   try {
-    const res = await api.scSearch(q, 25);
+    const res = searchSource === 'youtube' ? await api.ytSearch(q, 25) : await api.scSearch(q, 25);
     searchResults = res.map(trackFromSearch);
     renderSearch();
     $('searchHint').textContent = searchResults.length
-      ? `Найдено: ${searchResults.length}. Тап — играть, ♥ — в избранное.`
+      ? `Найдено в ${where}: ${searchResults.length}. Тап — играть, ♥ — в избранное.`
       : 'Ничего не нашлось';
     setNet(true);
   } catch (e) {
@@ -983,6 +1038,16 @@ function wireEvents() {
   });
 
   // search
+  $('searchSourceTabs').addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-source]');
+    if (!btn) return;
+    searchSource = btn.dataset.source === 'youtube' ? 'youtube' : 'soundcloud';
+    document.querySelectorAll('#searchSourceTabs [data-source]').forEach((b) => {
+      b.classList.toggle('active', b.dataset.source === searchSource);
+    });
+    $('searchHint').textContent = searchHintText();
+    if ($('searchInput').value.trim().length >= 2) doSearch();
+  });
   $('searchForm').addEventListener('submit', doSearch);
   $('searchResults').addEventListener('click', (e) => {
     const favBtn = e.target.closest('[data-act="fav"]');
@@ -1125,8 +1190,9 @@ function wireEvents() {
 }
 
 function init() {
-  $('versionLabel').textContent = `VK Music Uncensored PWA v${APP_VERSION} · треки играют через SoundCloud HLS`;
+  $('versionLabel').textContent = `VK Music Uncensored PWA v${APP_VERSION} · треки играют через SoundCloud и YouTube`;
   $('proxyInput').value = state.config.proxy || '';
+  $('searchHint').textContent = searchHintText();
   $('vkLoginLink').href = Vk.vkAuthUrl();
   syncVkApiCookies();
   renderVkUI();

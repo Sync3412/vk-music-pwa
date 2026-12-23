@@ -79,6 +79,18 @@ export class Api {
     return this.request(`/sc/stream?id=${encodeURIComponent(providerId)}`);
   }
 
+  async ytSearch(query, limit = 20) {
+    const data = await this.request(`/yt/search?q=${encodeURIComponent(query)}&limit=${limit}`);
+    return Array.isArray(data.collection) ? data.collection : [];
+  }
+
+  ytStream(videoId) {
+    return {
+      url: `${this.base()}/yt/stream?id=${encodeURIComponent(videoId)}`,
+      protocol: 'http',
+    };
+  }
+
   async ymDevice() {
     return this.request('/ym/device', { method: 'POST', body: '' });
   }
