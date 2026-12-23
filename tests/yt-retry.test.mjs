@@ -65,7 +65,7 @@ async function withFetchMock(mock, fn) {
     }
   );
   assert.equal(playerCalls, 5, 'expected one retry round after the first four profiles');
-  assert.equal(calls.filter((u) => u.startsWith('https://rr1.googlevideo.com')).length, 2);
+  assert.equal(calls.filter((u) => u.startsWith('https://rr1.googlevideo.com')).length, 1);
 }
 
 // A video that is genuinely unavailable stops after a single round instead of

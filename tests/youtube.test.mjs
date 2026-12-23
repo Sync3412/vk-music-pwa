@@ -80,7 +80,7 @@ async function withFetchMock(mock, fn) {
   assert.match(calls[1].url, /^https:\/\/www\.youtube\.com\/results\?search_query=rick%20astley/);
 }
 
-// Stream resolves audio via InnerTube, probes the URL, then proxies Range bytes
+// Stream resolves audio via InnerTube, then proxies Range bytes in one fetch
 {
   const calls = [];
   const cachedId = 'dQw4w9WgXcQ';
@@ -110,13 +110,6 @@ async function withFetchMock(mock, fn) {
         });
       }
       if (u.startsWith('https://rr1.googlevideo.com/videoplayback')) {
-        const range = opts.headers.range;
-        if (range === 'bytes=0-1') {
-          return new Response(new Uint8Array([1, 2]), {
-            status: 206,
-            headers: { 'content-type': 'audio/mp4', 'content-range': 'bytes 0-1/3449447' },
-          });
-        }
         return new Response(new Uint8Array([1, 2, 3, 4]), {
           status: 206,
           headers: {
@@ -143,17 +136,16 @@ async function withFetchMock(mock, fn) {
       assert.equal((await res.arrayBuffer()).byteLength, 4);
     }
   );
-  assert.equal(calls.length, 3);
+  assert.equal(calls.length, 2);
   assert.equal(calls[0].url, 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false');
   const playerBody = JSON.parse(calls[0].opts.body);
   assert.equal(playerBody.context.client.clientName, 'VISIONOS');
   assert.equal(playerBody.videoId, cachedId);
   assert.equal(calls[0].opts.headers['x-youtube-client-name'], '101');
-  // Highest bitrate audio/mp4 ranked above webm and chosen first
+  // Highest bitrate audio/mp4 ranked above webm and fetched directly with the
+  // caller's Range: no extra server-side probe round trip.
   assert.match(calls[1].url, /x=mp4$/);
-  assert.equal(calls[1].opts.headers.range, 'bytes=0-1');
-  assert.match(calls[2].url, /x=mp4$/);
-  assert.equal(calls[2].opts.headers.range, 'bytes=0-4095');
+  assert.equal(calls[1].opts.headers.range, 'bytes=0-4095');
 }
 
 // Bad video id rejected before any upstream call

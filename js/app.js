@@ -4,7 +4,7 @@ import { pickBest, artistScore } from './score.js';
 import { buildWave } from './wave.js';
 import { Player } from './player.js';
 import { APP_VERSION } from './config.js';
-import { createInternetSearch, resolveTrackStream, isOnlineTrack } from './resolver.js';
+import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream } from './resolver.js';
 import * as Yandex from './yandex.js';
 import * as Vk from './vk.js';
 
@@ -14,6 +14,13 @@ const esc = (s) =>
 const fmtTime = (sec) => {
   const s = Math.max(0, Math.floor(Number(sec) || 0));
   return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+};
+const cssUrl = (url) =>
+  String(url || '').replace(/['"()\\\s]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+const ICONS = {
+  play: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.2v13.6c0 .8.9 1.3 1.6.9l10.6-6.8c.6-.4.6-1.3 0-1.7L9.6 4.3C8.9 3.9 8 4.4 8 5.2z"/></svg>',
+  pause: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 5h3.2v14H7zm6.8 0H17v14h-3.2z"/></svg>',
+  spinner: '<span class="spinner"></span>',
 };
 
 let state = Store.loadState();
@@ -49,12 +56,21 @@ let prefetch = { trackId: '', stream: null };
 let queue = { tracks: [], index: -1, kind: 'search' };
 let waveQueue = [];
 let waveExtending = false;
+let waveExtendPromise = null;
 let searchResult = null;
 let searchResults = [];
 let catalogView = { playlistId: null };
 let catalogTracks = [];
 let currentStreamProvider = '';
-let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, active: false };
+let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, resolveTries: 0, active: false };
+let searchSeq = 0;
+let searchDebounce = null;
+let lastSearchQuery = '';
+const MAX_ONLINE_RETRIES = 5;
+const MAX_PLAY_ERRORS = 10;
+const MAX_SAME_SOURCE_RETRIES = 3;
+const MAX_RESOLVE_ROUNDS = 2;
+const SEARCH_DEBOUNCE_MS = 320;
 
 const player = new Player({
   onPlay: () => { loading = false; syncPlayBtn(); },
@@ -69,10 +85,14 @@ const player = new Player({
 });
 
 function syncPlayBtn() {
-  const glyph = loading ? '\u2026' : player.paused ? '\u25B6' : '\u23F8';
-  $('pPlay').textContent = glyph;
+  const html = loading ? ICONS.spinner : player.paused ? ICONS.play : ICONS.pause;
+  $('pPlay').innerHTML = html;
+  $('pPlay').setAttribute('aria-label', loading ? 'Загрузка' : player.paused ? 'Играть' : 'Пауза');
   const npPlay = $('npPlay');
-  if (npPlay) npPlay.textContent = glyph;
+  if (npPlay) {
+    npPlay.innerHTML = html;
+    npPlay.setAttribute('aria-label', loading ? 'Загрузка' : player.paused ? 'Играть' : 'Пауза');
+  }
 }
 
 function setRangePct(el, pct) {
@@ -102,9 +122,11 @@ function updateNowPlayingUI() {
     if (!$('npSheet').hidden) closeNowPlaying();
     return;
   }
-  $('npCover').style.backgroundImage = currentTrack.cover
-    ? `url("${String(currentTrack.cover).replace(/"/g, '%22')}")`
-    : '';
+  const npCover = currentTrack.cover ? `url("${cssUrl(currentTrack.cover)}")` : '';
+  $('npCover').style.backgroundImage = npCover;
+  $('npCover').textContent = currentTrack.cover ? '' : '\u266A';
+  const npBg = $('npBg');
+  if (npBg) npBg.style.backgroundImage = npCover;
   $('npTitle').textContent = currentTrack.title || 'Без названия';
   $('npArtist').textContent = loading ? 'Загрузка…' : currentTrack.artist || '';
   const fav = Store.isFavorite(state, currentTrack.id);
@@ -143,6 +165,9 @@ function togglePlayback() {
     toast('Сначала выбери трек');
     return;
   }
+  // Resolution in flight: there is no source on the element yet, waiting is
+  // the only honest action.
+  if (loading && player.paused && !player.audio.getAttribute('src')) return;
   player.unlock();
   player.toggle();
 }
@@ -152,7 +177,9 @@ function updatePlayerBar(track, { isLoading = false } = {}) {
   if (!track) return;
   $('pTitle').textContent = track.title || 'Без названия';
   $('pArtist').textContent = isLoading ? 'Загрузка…' : track.artist || '';
-  $('pCover').style.backgroundImage = track.cover ? `url("${String(track.cover).replace(/"/g, '%22')}")` : '';
+  $('pCover').style.backgroundImage = track.cover ? `url("${cssUrl(track.cover)}")` : '';
+  $('pCover').textContent = track.cover ? '' : '\u266A';
+  document.body.classList.toggle('has-track', true);
   $('pSeek').value = '0';
   setRangePct($('pSeek'), 0);
   $('npSeek').value = '0';
@@ -173,9 +200,10 @@ function highlightCurrent() {
 function trackFromSearch(r) {
   const isYt = r.provider === 'youtube';
   const sourceId = String(r.providerId || r.id || '');
+  const source = isYt ? 'youtube' : 'soundcloud';
   return {
-    id: `${isYt ? 'yt' : 'sc'}:${sourceId}`,
-    source: isYt ? 'youtube' : 'soundcloud',
+    id: `online:${source}:${sourceId}`,
+    source,
     sourceKey: sourceId,
     title: r.title || '',
     artist: r.artist || '',
@@ -190,6 +218,9 @@ function trackFromSearch(r) {
  * Resolve a stream exactly like the Windows app: online search results go
  * straight to their provider; catalog tracks use sourceMap -> SoundCloud ->
  * YouTube with per-track source preference and skip-on-failure fallback.
+ * Every candidate is probed on a 2-byte Range before it reaches <audio>, so a
+ * dead /yt/stream or expired SoundCloud match falls through to the other
+ * provider inside the resolver instead of surfacing MediaError 4.
  */
 async function getStream(track, { skip = [] } = {}) {
   const preferredSource = isOnlineTrack(track) ? '' : Store.getSourcePref(state, track.id) || '';
@@ -197,8 +228,9 @@ async function getStream(track, { skip = [] } = {}) {
     sourceMap: state.sourceMap,
     preferredSource,
     skip,
+    probe: probeStream,
   });
-  if (!isOnlineTrack(track) && skip.length === 0 && (resolved.provider || resolved.providerId)) {
+  if (!isOnlineTrack(track) && !resolved.fromSourceMap && resolved.provider && resolved.providerId) {
     const prev = state.sourceMap[track.id];
     const entry = {
       provider: resolved.provider,
@@ -219,12 +251,8 @@ async function getStream(track, { skip = [] } = {}) {
     }
   }
   setNet(true);
-  return { ...resolved.stream, provider: resolved.provider };
+  return { ...resolved.stream, provider: resolved.provider, providerId: resolved.providerId };
 }
-
-const MAX_RETRY_ERRORS = 6;
-const MAX_ONLINE_RETRIES = 5;
-const YT_SAME_SOURCE_RETRIES = 4;
 
 function failPlayback(message) {
   setNet(false);
@@ -233,6 +261,74 @@ function failPlayback(message) {
   $('pArtist').textContent = 'Не удалось запустить';
   $('npArtist').textContent = 'Не удалось запустить';
   toast('Не удалось запустить: ' + message, 4200);
+}
+
+async function startStream(track, token, { skip = [], delayMs = 0 } = {}) {
+  if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+  if (token !== playToken || currentTrack !== track) return { cancelled: true };
+  loading = true;
+  syncPlayBtn();
+  $('pArtist').textContent = 'Загрузка…';
+  if (!$('npSheet').hidden) $('npArtist').textContent = 'Загрузка…';
+  try {
+    const stream = await getStream(track, { skip });
+    if (token !== playToken || currentTrack !== track) return { cancelled: true };
+    if (stream.provider && stream.provider !== currentStreamProvider) {
+      // Switched to the other source: it gets its own same-source retry budget.
+      playbackRetry.sameAttempts = 0;
+    }
+    currentStreamProvider = stream.provider || '';
+    loading = false;
+    updatePlayerBar(track, { isLoading: false });
+    player.load(stream, track);
+    setMediaMeta(track);
+    prefetchNext();
+    return { ok: true, stream };
+  } catch (error) {
+    if (token !== playToken || currentTrack !== track) return { cancelled: true };
+    return { ok: false, error };
+  }
+}
+
+async function retryPlayback(track, token, { skip = [], delayMs = 0, message = '' } = {}) {
+  if (playbackRetry.active) return;
+  playbackRetry.active = true;
+  if (message) toast(message, 1400);
+  const res = await startStream(track, token, { skip, delayMs });
+  playbackRetry.active = false;
+  if (res.cancelled) return;
+  if (!res.ok) await handleResolveFailure(track, token, res.error);
+}
+
+async function handleResolveFailure(track, token, error) {
+  if (token !== playToken || currentTrack !== track) return;
+  if (playbackRetry.active) return;
+  const errMsg = error && error.message ? error.message : String(error || 'не удалось получить поток');
+  if (isOnlineTrack(track)) {
+    if (playbackRetry.errors >= MAX_ONLINE_RETRIES) {
+      failPlayback(errMsg);
+      return;
+    }
+    playbackRetry.errors++;
+    await retryPlayback(track, token, {
+      skip: [],
+      delayMs: 180,
+      message: 'Поток не открылся — пробую ещё раз…',
+    });
+    return;
+  }
+  // The resolver already walked sourceMap -> SoundCloud -> YouTube and probed
+  // every candidate. A full-chain repeat covers transient proxy/Worker blips.
+  if (playbackRetry.resolveTries >= MAX_RESOLVE_ROUNDS) {
+    failPlayback(errMsg);
+    return;
+  }
+  playbackRetry.resolveTries++;
+  await retryPlayback(track, token, {
+    skip: [],
+    delayMs: 350 * playbackRetry.resolveTries,
+    message: 'Не открылось — пробую ещё раз…',
+  });
 }
 
 function handlePlaybackError(err) {
@@ -250,83 +346,46 @@ function handlePlaybackError(err) {
       failPlayback(errMsg);
       return;
     }
-    // The YouTube proxy can reject one request while the next one lands on a
-    // clean Worker egress. Reloading the same /yt/stream URL usually plays.
+    // Online search results only have one provider: re-resolve a fresh URL
+    // (the YouTube proxy egress alternates between clean and bot-flagged).
     playbackRetry.errors++;
-    toast('Поток не открылся — пробую ещё раз…', 1200);
-    retryStream(track, [], playToken);
+    retryPlayback(track, playToken, {
+      skip: [],
+      delayMs: 150,
+      message: 'Поток не открылся — пробую ещё раз…',
+    });
     return;
   }
-  if (playbackRetry.errors >= MAX_RETRY_ERRORS) {
+  if (playbackRetry.errors >= MAX_PLAY_ERRORS) {
     failPlayback(errMsg);
     return;
   }
   const failed =
     currentStreamProvider ||
     (state.sourceMap[track.id] && state.sourceMap[track.id].provider === 'youtube' ? 'youtube' : 'soundcloud');
-  // The YouTube proxy alternates between clean and bot-flagged Worker egress;
-  // a few same-URL reloads normally land on a clean one before we give up on
-  // the provider and fall back like the Windows resolver does.
-  const sameLimit = failed === 'youtube' ? YT_SAME_SOURCE_RETRIES : 1;
-  playbackRetry.errors++;
-  if (playbackRetry.sameAttempts < sameLimit) {
+  if (playbackRetry.sameAttempts < MAX_SAME_SOURCE_RETRIES) {
     playbackRetry.sameAttempts++;
-    toast('Поток не открылся — пробую свежую ссылку…', 1800);
-    retryStream(track, [], playToken);
+    playbackRetry.errors++;
+    retryPlayback(track, playToken, {
+      skip: [],
+      delayMs: 120,
+      message: 'Поток не открылся — пробую свежую ссылку…',
+    });
     return;
   }
   playbackRetry.sameAttempts = 0;
-  toast('Источник не сработал — пробую другой…', 1800);
-  retryStream(track, [failed], playToken);
-}
-
-async function retryStream(track, skip, token, delayMs = 0) {
-  if (playbackRetry.active) return;
-  playbackRetry.active = true;
-  let nextSkip = null;
-  try {
-    loading = true;
-    syncPlayBtn();
-    $('pArtist').textContent = 'Загрузка…';
-    if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
-    if (token !== playToken || currentTrack !== track) return;
-    const stream = await getStream(track, { skip });
-    if (token !== playToken || currentTrack !== track) return;
-    if (stream.provider && stream.provider !== currentStreamProvider) {
-      // Switched to the other source: it gets its own same-source retry budget.
-      playbackRetry.sameAttempts = 0;
-    }
-    currentStreamProvider = stream.provider || '';
-    loading = false;
-    updatePlayerBar(track, { isLoading: false });
-    player.load(stream, track);
-    setMediaMeta(track);
-  } catch (e) {
-    if (token !== playToken || currentTrack !== track) return;
-    const canRetry = isOnlineTrack(track)
-      ? playbackRetry.errors < MAX_ONLINE_RETRIES
-      : skip.length === 0 && playbackRetry.errors < MAX_RETRY_ERRORS;
-    if (canRetry) {
-      const failed =
-        currentStreamProvider ||
-        (state.sourceMap[track.id] && state.sourceMap[track.id].provider === 'youtube' ? 'youtube' : 'soundcloud');
-      playbackRetry.errors++;
-      nextSkip = isOnlineTrack(track) ? [] : [failed];
-    } else {
-      failPlayback(e.message);
-    }
-  } finally {
-    playbackRetry.active = false;
-  }
-  if (nextSkip && token === playToken && currentTrack === track) {
-    retryStream(track, nextSkip, token);
-  }
+  playbackRetry.errors++;
+  retryPlayback(track, playToken, {
+    skip: [failed],
+    delayMs: 0,
+    message: 'Источник не сработал — пробую другой…',
+  });
 }
 
 function prefetchNext() {
   if (queue.index < 0) return;
   const next = queue.tracks[queue.index + 1];
-  if (!next || next.id === currentTrack?.id) return;
+  if (!next || next.id === (currentTrack && currentTrack.id)) return;
   if (prefetch.trackId === next.id) return;
   prefetch = { trackId: next.id, stream: null };
   getStream(next)
@@ -346,7 +405,7 @@ async function playQueue(index, { userGesture = false } = {}) {
   const track = queue.tracks[index];
   currentTrack = track;
   currentStreamProvider = '';
-  playbackRetry = { trackId: track.id, token, sameAttempts: 0, errors: 0, active: false };
+  playbackRetry = { trackId: track.id, token, sameAttempts: 0, errors: 0, resolveTries: 0, active: false };
 
   // stats
   const st = state.waveStats[track.id] || { plays: 0, completions: 0, skips: 0, lastPlayedAt: 0 };
@@ -360,24 +419,20 @@ async function playQueue(index, { userGesture = false } = {}) {
   updatePlayerBar(track, { isLoading: !ready });
   renderWave();
 
-  try {
-    const stream = ready || (await getStream(track));
-    if (token !== playToken) return;
-    currentStreamProvider = stream.provider || '';
-    prefetch = { trackId: '', stream: null };
-    updatePlayerBar(track, { isLoading: false });
-    player.load(stream, track);
+  if (ready) {
+    currentStreamProvider = ready.provider || '';
+    player.load(ready, track);
     setMediaMeta(track);
     prefetchNext();
-  } catch (e) {
-    if (token !== playToken) return;
-    setNet(false);
-    loading = false;
-    syncPlayBtn();
-    $('pArtist').textContent = 'Не удалось запустить';
-    $('npArtist').textContent = 'Не удалось запустить';
-    toast('Не удалось запустить: ' + e.message, 4200);
+    return;
   }
+  // Stop the previous stream immediately: resolving the next track can take a
+  // beat, and a stale audio error from the old source must not be attributed
+  // to the newly selected track.
+  player.stop();
+  const res = await startStream(track, token);
+  if (res.cancelled) return;
+  if (!res.ok) handleResolveFailure(track, token, res.error);
 }
 
 function setMediaMeta(track) {
@@ -452,25 +507,27 @@ function waveData() {
   };
 }
 
-async function discoverForWave() {
+async function discoverForWave(excludeTracks = []) {
   const all = Object.values(state.catalog).filter((t) => t && t.artist);
   if (!all.length) return [];
-  const seeds = state.favorites.map((id) => state.catalog[id]).filter((t) => t && t.artist && t.source !== 'soundcloud');
+  const seeds = Store.favoriteTracks(state).filter((t) => t && t.artist && t.source !== 'soundcloud' && t.source !== 'youtube');
   const pool = seeds.length ? seeds : all;
   const seed = pool[Math.floor(Math.random() * pool.length)];
   const res = await api.scSearch(seed.artist, 15);
-  const known = new Set();
-  for (const id of Object.keys(state.catalog)) if (id.startsWith('sc:')) known.add(id.slice(3));
-  for (const m of Object.values(state.sourceMap)) if (m && m.providerId) known.add(String(m.providerId));
+  const known = new Set(excludeTracks.map((t) => t && t.id));
+  for (const id of Object.keys(state.catalog)) known.add(id);
+  for (const m of Object.values(state.sourceMap)) if (m && m.providerId) known.add(`online:soundcloud:${m.providerId}`);
+  for (const t of state.onlineFavorites || []) if (t && t.id) known.add(t.id);
   const out = [];
   for (const r of res) {
-    if (!r.providerId || known.has(String(r.providerId))) continue;
+    if (!r.providerId) continue;
+    const track = trackFromSearch(r);
+    if (known.has(track.id)) continue;
     if (artistScore(seed.artist, r.artist) < 0.6) continue;
-    out.push(trackFromSearch(r));
+    track.discovered = true;
+    out.push(track);
     if (out.length >= 2) break;
   }
-  for (const t of out) Store.addCatalogTrack(state, t);
-  if (out.length) persist();
   return out;
 }
 
@@ -497,39 +554,53 @@ function renderWave() {
     })
     .join('');
   highlightCurrent();
-  $('wavePlay').textContent = queue.kind === 'wave' && !player.paused ? 'Играет' : 'Включить волну';
+  const active = queue.kind === 'wave' && !!currentTrack;
+  $('wavePlay').textContent = active ? (player.paused ? 'Продолжить волну' : 'Играет') : 'Включить волну';
 }
 
 async function ensureWaveQueue(force = false) {
-  if (queue.kind !== 'wave' || waveExtending) return;
+  if (queue.kind !== 'wave') return;
+  if (waveExtendPromise) {
+    await waveExtendPromise;
+    if (!force) return;
+  }
   const ahead = queue.tracks.length - queue.index;
-  if (!force && ahead >= 6) return;
+  if (!force && ahead >= 4) return;
+  if (queue.tracks.length - queue.index >= 10) return;
   waveExtending = true;
-  try {
-    const exclude = queue.tracks.slice(Math.max(0, queue.index - 12)).map((t) => t.id);
-    const local = newWaveBatch(12, exclude);
-    const seen = new Set(queue.tracks.map((t) => t.id));
-    for (const t of local) if (!seen.has(t.id)) queue.tracks.push(t);
-    waveQueue = queue.tracks;
-    renderWave();
-    const discovered = await discoverForWave().catch(() => []);
-    const seenNow = new Set(queue.tracks.map((t) => t.id));
-    let added = 0;
-    for (const t of discovered) {
-      if (!seenNow.has(t.id)) {
-        queue.tracks.push(t);
-        seenNow.add(t.id);
-        added++;
+  waveExtendPromise = (async () => {
+    try {
+      const exclude = queue.tracks.slice(Math.max(0, queue.index - 12)).map((t) => t.id);
+      const local = newWaveBatch(12, exclude);
+      const seen = new Set(queue.tracks.map((t) => t.id));
+      for (const t of local) {
+        if (!seen.has(t.id)) {
+          queue.tracks.push(t);
+          seen.add(t.id);
+        }
       }
-    }
-    if (added) {
       waveQueue = queue.tracks;
       renderWave();
-      prefetchNext();
+      const discovered = await discoverForWave(queue.tracks).catch(() => []);
+      let added = 0;
+      for (const t of discovered) {
+        if (!seen.has(t.id)) {
+          queue.tracks.push(t);
+          seen.add(t.id);
+          added++;
+        }
+      }
+      if (added) {
+        waveQueue = queue.tracks;
+        renderWave();
+        prefetchNext();
+      }
+    } finally {
+      waveExtending = false;
+      waveExtendPromise = null;
     }
-  } finally {
-    waveExtending = false;
-  }
+  })();
+  return waveExtendPromise;
 }
 
 async function playWaveFrom(index = 0, { userGesture = false } = {}) {
@@ -565,118 +636,145 @@ function refreshWaveStart() {
 /* ------------------------------------------------------------------ */
 function coverHtml(cover, cls = '') {
   if (cover) {
-    const url = String(cover).replace(/"/g, '%22');
-    return `<div class="cover ${cls}" style="background-image:url('${url}')"></div>`;
+    return `<div class="cover ${cls}" style="background-image:url('${cssUrl(cover)}')"></div>`;
   }
   return `<div class="cover ${cls}">\u266A</div>`;
 }
 
-function rowHtml(track, idx, { current = false, durationSec = null, cover = null } = {}) {
+function rowHtml(track, idx, { current = false, durationSec = null, cover = null, showSource = false } = {}) {
   const dur = durationSec !== null ? durationSec : (track.durationMs || 0) / 1000;
   const fav = Store.isFavorite(state, track.id);
+  const sourceTag =
+    showSource && track.source === 'youtube'
+      ? '<span class="src-pill yt">YT</span>'
+      : showSource && track.source === 'soundcloud'
+        ? '<span class="src-pill sc">SC</span>'
+        : '';
   return `<div class="row-item${current ? ' current' : ''}" data-idx="${idx}" data-track-id="${esc(track.id)}">
     ${coverHtml(cover !== null ? cover : track.cover)}
     <div class="meta">
       <div class="t-title">${esc(track.title || 'Без названия')}</div>
-      <div class="t-sub">${esc(track.artist || '')}</div>
+      <div class="t-sub">${sourceTag}${esc(track.artist || '')}</div>
     </div>
     ${dur > 0 ? `<div class="t-dur">${fmtTime(dur)}</div>` : ''}
-    <button class="icon-btn${fav ? ' fav' : ''}" data-act="fav" data-idx="${idx}" aria-label="В избранное">\u2665</button>
+    <button class="icon-btn${fav ? ' fav' : ''}" data-act="fav" data-idx="${idx}" aria-label="В избранное">${fav ? '\u2665' : '\u2661'}</button>
   </div>`;
 }
 
 /* ------------------------------------------------------------------ */
-/*  Search (SoundCloud + YouTube in parallel, grouped like Windows)    */
+/*  Search (SoundCloud + YouTube in parallel, interleaved like Windows) */
 /* ------------------------------------------------------------------ */
 function searchHintText() {
   return 'Поиск сразу по SoundCloud и YouTube. Тап по треку — играть, ♥ — в избранное.';
 }
 
-function sourceHeaderHtml(title, color, items, error) {
-  return `<div class="source-header">
-      <span class="source-dot" style="background:${color}"></span>
-      <span class="source-name">${esc(title)}</span>
-      <span class="source-count">${items.length}</span>
-    </div>
-    ${error ? `<div class="source-error">Ошибка: ${esc(error)}</div>` : ''}`;
-}
-
 function renderSearch() {
-  if (!searchResult) {
+  if (!searchResults.length) {
     $('searchResults').innerHTML = '';
     return;
   }
-  const sc = searchResult.soundcloud;
-  const yt = searchResult.youtube;
-  const parts = [];
-  let idx = 0;
-  if (sc.length || searchResult.errors.soundcloud) {
-    parts.push(sourceHeaderHtml('SoundCloud', '#ff5a6e', sc, searchResult.errors.soundcloud));
-    parts.push(
-      sc
-        .map((t) => {
-          const html = rowHtml(t, idx);
-          idx++;
-          return html;
-        })
-        .join('')
-    );
-  }
-  if (yt.length || searchResult.errors.youtube) {
-    parts.push(sourceHeaderHtml('YouTube', '#ff3355', yt, searchResult.errors.youtube));
-    parts.push(
-      yt
-        .map((t) => {
-          const html = rowHtml(t, idx);
-          idx++;
-          return html;
-        })
-        .join('')
-    );
-  }
-  $('searchResults').innerHTML = parts.join('');
+  $('searchResults').innerHTML = searchResults.map((t, i) => rowHtml(t, i, { showSource: true })).join('');
   highlightCurrent();
 }
 
-async function doSearch(ev) {
-  if (ev) ev.preventDefault();
-  const q = $('searchInput').value.replace(/\s+/g, ' ').trim();
-  if (q.length < 2) {
-    toast('Введи хотя бы 2 символа');
+function applySearchView({ query, soundcloud = [], youtube = [], errors = {}, cached = false, ms = 0, final = true }) {
+  const normalize = (list) =>
+    (Array.isArray(list) ? list : [])
+      .map((t) => (t && /^online:(soundcloud|youtube):/.test(String(t.id || '')) ? t : trackFromSearch(t)))
+      .filter((t) => t && t.sourceKey);
+  const scTracks = normalize(soundcloud);
+  const ytTracks = normalize(youtube);
+  searchResult = { query, soundcloud: scTracks, youtube: ytTracks, errors, cached, ms };
+  searchResults = interleaveResults(scTracks, ytTracks);
+  renderSearch();
+  if (!final) {
+    $('searchHint').textContent = `Ищу… уже найдено: SoundCloud ${scTracks.length}, YouTube ${ytTracks.length}`;
     return;
   }
-  $('searchBtn').disabled = true;
-  $('searchHint').textContent = 'Ищу в SoundCloud и YouTube одновременно…';
-  try {
-    const res = await searchInternet(q, { limit: 20 });
-    searchResult = {
-      query: res.query,
-      soundcloud: res.soundcloud.map(trackFromSearch),
-      youtube: res.youtube.map(trackFromSearch),
-      errors: res.errors || {},
-      ms: res.ms,
-      cached: res.cached,
-    };
-    searchResults = [...searchResult.soundcloud, ...searchResult.youtube];
-    renderSearch();
-    if (searchResults.length) {
-      const timing = res.cached ? 'из кэша' : `за ${res.ms} мс`;
-      $('searchHint').textContent =
-        `Найдено: SoundCloud ${searchResult.soundcloud.length}, YouTube ${searchResult.youtube.length} (${timing}). ` +
-        'Тап — играть, ♥ — в избранное.';
-      setNet(true);
-    } else {
-      const errs = Object.entries(searchResult.errors)
-        .map(([k, v]) => `${k === 'soundcloud' ? 'SoundCloud' : 'YouTube'}: ${v}`)
-        .join('; ');
-      $('searchHint').textContent = `Ничего не нашлось${errs ? ' (' + errs + ')' : ''}`;
+  if (searchResults.length) {
+    const timing = cached ? 'из кэша' : `за ${ms} мс`;
+    $('searchHint').textContent =
+      `SoundCloud ${scTracks.length} · YouTube ${ytTracks.length} · ${timing}. Тап — играть, ♥ — в избранное.`;
+    setNet(true);
+    // Warm the first result when nothing is playing so the first tap starts
+    // immediately; never steal the prefetch slot of an active queue.
+    if (!currentTrack && searchResults[0] && prefetch.trackId !== searchResults[0].id) {
+      const first = searchResults[0];
+      prefetch = { trackId: first.id, stream: null };
+      getStream(first)
+        .then((stream) => {
+          if (prefetch.trackId === first.id) prefetch.stream = stream;
+        })
+        .catch(() => {
+          if (prefetch.trackId === first.id) prefetch = { trackId: '', stream: null };
+        });
     }
+  } else {
+    const errs = Object.entries(errors || {})
+      .map(([k, v]) => `${k === 'soundcloud' ? 'SoundCloud' : 'YouTube'}: ${v}`)
+      .join('; ');
+    $('searchHint').textContent = `Ничего не нашлось${errs ? ' (' + errs + ')' : ''}`;
+  }
+}
+
+async function runSearch(query) {
+  const q = String(query || '').replace(/\s+/g, ' ').trim();
+  if (q.length < 2) {
+    searchSeq++;
+    lastSearchQuery = '';
+    searchResult = null;
+    searchResults = [];
+    $('searchBtn').disabled = false;
+    $('searchResults').innerHTML = '';
+    $('searchHint').textContent = searchHintText();
+    return;
+  }
+  const seq = ++searchSeq;
+  lastSearchQuery = q.toLowerCase();
+  $('searchBtn').disabled = true;
+  $('searchHint').textContent = `Ищу «${q}» в SoundCloud и YouTube…`;
+  try {
+    const res = await searchInternet(q, {
+      limit: 20,
+      onPartial: (part) => {
+        if (seq !== searchSeq) return;
+        applySearchView({ ...part, final: false });
+      },
+    });
+    if (seq !== searchSeq) return;
+    applySearchView({ ...res, final: true });
   } catch (e) {
+    if (seq !== searchSeq) return;
     $('searchHint').textContent = 'Ошибка поиска: ' + e.message;
     setNet(false);
   } finally {
-    $('searchBtn').disabled = false;
+    if (seq === searchSeq) $('searchBtn').disabled = false;
   }
+}
+
+function doSearch(ev) {
+  if (ev) ev.preventDefault();
+  clearTimeout(searchDebounce);
+  searchDebounce = null;
+  const q = $('searchInput').value.replace(/\s+/g, ' ').trim();
+  // Same query already in flight: the partial/final render will land on its own.
+  if (q.length >= 2 && q.toLowerCase() === lastSearchQuery && $('searchBtn').disabled) return;
+  runSearch(q);
+}
+
+function onSearchInput() {
+  clearTimeout(searchDebounce);
+  const q = $('searchInput').value.replace(/\s+/g, ' ').trim();
+  if (q.length < 2) {
+    runSearch('');
+    return;
+  }
+  // Already showing this query or it is still in flight — don't fire a duplicate request.
+  if (q.toLowerCase() === lastSearchQuery && ($('searchBtn').disabled || searchResults.length)) return;
+  searchDebounce = setTimeout(() => {
+    searchDebounce = null;
+    runSearch(q);
+  }, SEARCH_DEBOUNCE_MS);
 }
 
 function playFromSearch(idx) {
@@ -687,16 +785,23 @@ function playFromSearch(idx) {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Catalog                                                            */
+/*  Library: catalog + favorites                                       */
 /* ------------------------------------------------------------------ */
+function playlistTracks(pl) {
+  if (!pl) return [];
+  if (pl.id === '_fav') return Store.favoriteTracks(state);
+  return (pl.trackIds || []).map((id) => state.catalog[id]).filter(Boolean);
+}
+
 function getPlaylist(id) {
   if (id === '_fav') {
+    const tracks = Store.favoriteTracks(state);
     return {
       id: '_fav',
       title: '\u2665 Избранное',
       source: 'local',
-      cover: state.favorites.length ? state.catalog[state.favorites[0]]?.cover || '' : '',
-      trackIds: state.favorites,
+      cover: tracks[0]?.cover || '',
+      trackIds: tracks.map((t) => t.id),
     };
   }
   return state.playlists.find((p) => p.id === id) || null;
@@ -704,17 +809,48 @@ function getPlaylist(id) {
 
 function allPlaylists() {
   const list = state.playlists.slice();
-  const favIds = state.favorites;
-  if (favIds.length) {
+  const favTracks = Store.favoriteTracks(state);
+  if (favTracks.length) {
     list.unshift({
       id: '_fav',
       title: '\u2665 Избранное',
       source: 'local',
-      cover: state.catalog[favIds[0]]?.cover || '',
-      trackIds: favIds,
+      cover: favTracks[0]?.cover || '',
+      trackIds: favTracks.map((t) => t.id),
     });
   }
   return list;
+}
+
+function renderFavorites() {
+  const root = $('favoritesRoot');
+  if (!root) return;
+  const tracks = Store.favoriteTracks(state);
+  if (!tracks.length) {
+    root.innerHTML =
+      '<div class="section-title">Избранное</div>' +
+      '<div class="empty">Пока пусто.<br>Жми ♥ у трека в поиске, в плейлисте или на волне — он появится здесь.</div>';
+    return;
+  }
+  root.innerHTML = `
+    <div class="section-head">
+      <div>
+        <div class="section-title">Избранное</div>
+        <div class="section-sub">${tracks.length} ${tracks.length === 1 ? 'трек' : tracks.length < 5 ? 'трека' : 'треков'}</div>
+      </div>
+      <button class="btn primary" data-act="favPlayAll">\u25B6 Играть всё</button>
+    </div>
+    <div class="list" id="favoritesList">${tracks
+      .map((t, i) => rowHtml(t, i, { showSource: isOnlineTrack(t) }))
+      .join('')}</div>`;
+  highlightCurrent();
+}
+
+function playFavoritesAt(idx) {
+  const tracks = Store.favoriteTracks(state);
+  if (!tracks[idx]) return;
+  queue = { tracks: tracks.slice(), index: idx, kind: 'playlist', playlistId: '_fav' };
+  playQueue(idx, { userGesture: true });
 }
 
 function renderCatalog() {
@@ -725,15 +861,23 @@ function renderCatalog() {
       catalogView = { playlistId: null };
       return renderCatalog();
     }
-    catalogTracks = pl.trackIds.map((id) => state.catalog[id]).filter(Boolean);
+    catalogTracks = playlistTracks(pl);
+    const cover = pl.cover || catalogTracks[0]?.cover || '';
     const rows = catalogTracks
-      .map((t, i) => rowHtml(t, i, { cover: t.cover || pl.cover || '' }))
+      .map((t, i) => rowHtml(t, i, { showSource: isOnlineTrack(t) }))
       .join('');
     root.innerHTML = `
-      <button class="btn ghost back-btn" data-act="back">\u2190 Назад</button>
-      <div class="section-title">${esc(pl.title)} <span class="t-dur">${catalogTracks.length}</span></div>
-      <div class="row wrap" style="margin:0 0 10px">
-        <button class="btn primary" data-act="playAll" ${catalogTracks.length ? '' : 'disabled'}>\u25B6 Играть всё</button>
+      <button class="back-btn" data-act="back" aria-label="Назад">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 5.5 9 12l6.5 6.5-1.4 1.4L6.2 12l7.9-7.9z"/></svg>
+        <span>Назад</span>
+      </button>
+      <div class="playlist-hero">
+        ${coverHtml(cover, 'hero')}
+        <div class="playlist-hero-meta">
+          <div class="playlist-hero-title">${esc(pl.title)}</div>
+          <div class="t-sub">${catalogTracks.length} треков${pl.source === 'yandex' ? ' · Яндекс' : pl.source === 'vk' ? ' · VK' : ''}</div>
+          <button class="btn primary" data-act="playAll" ${catalogTracks.length ? '' : 'disabled'}>\u25B6 Играть всё</button>
+        </div>
       </div>
       <div class="list" id="catalogTracks">${rows || '<div class="empty">В плейлисте нет треков</div>'}</div>`;
     highlightCurrent();
@@ -742,24 +886,33 @@ function renderCatalog() {
 
   const playlists = allPlaylists();
   if (!playlists.length) {
-    root.innerHTML = `<div class="empty">Каталог пуст.<br>Импортируй плейлисты VK или Яндекса в «Настройках»<br>или добавь треки из поиска в избранное.</div>`;
+    root.innerHTML =
+      '<div class="empty">Каталог пуст.<br>Импортируй плейлисты VK или Яндекса в «Настройках»<br>или добавь треки из поиска в избранное.</div>';
     return;
   }
-  root.innerHTML =
-    `<div class="section-title">Плейлисты <span class="t-dur">${playlists.length}</span></div>` +
-    playlists
-      .map((p) => {
-        const cover = p.cover || state.catalog[p.trackIds?.[0]]?.cover || '';
-        return `<div class="playlist-item" data-playlist="${esc(p.id)}">
-          ${coverHtml(cover, 'big')}
-          <div class="meta">
+  root.innerHTML = `
+    <div class="section-head">
+      <div>
+        <div class="section-title">Плейлисты</div>
+        <div class="section-sub">${playlists.length} ${playlists.length === 1 ? 'подборка' : 'подборок'}</div>
+      </div>
+    </div>
+    <div class="playlist-grid">
+      ${playlists
+        .map((p) => {
+          const tracks = playlistTracks(p);
+          const cover = p.cover || tracks[0]?.cover || '';
+          return `<div class="playlist-card" role="button" tabindex="0" data-playlist="${esc(p.id)}">
+            <div class="playlist-cover-wrap">
+              ${coverHtml(cover, 'playlist-cover')}
+              <span class="playlist-play" aria-hidden="true">\u25B6</span>
+            </div>
             <div class="t-title">${esc(p.title)}</div>
-            <div class="t-sub">${(p.trackIds || []).length} треков${p.source === 'yandex' ? ' · Яндекс' : p.source === 'vk' ? ' · VK' : ''}</div>
-          </div>
-          <div class="t-dur">\u203A</div>
-        </div>`;
-      })
-      .join('');
+            <div class="t-sub">${tracks.length} треков${p.source === 'yandex' ? ' · Яндекс' : p.source === 'vk' ? ' · VK' : ''}</div>
+          </div>`;
+        })
+        .join('')}
+    </div>`;
 }
 
 function openPlaylist(id) {
@@ -783,6 +936,7 @@ function toggleFavTrack(track) {
   persist();
   toast(on ? 'Добавлено в избранное' : 'Убрано из избранного', 1500);
   renderSearch();
+  renderFavorites();
   renderCatalog();
   renderWave();
   if (queue.kind !== 'wave') buildWavePreview();
@@ -817,6 +971,7 @@ function saveProxy() {
 /* --- Yandex --- */
 let ymPollTimer = null;
 let ymRunning = false;
+let ymSession = 0;
 
 function renderYmUI() {
   const logged = !!state.config.yandexToken;
@@ -838,16 +993,20 @@ function ymLog(text) {
 
 async function ymLogin() {
   clearTimeout(ymPollTimer);
+  const session = ++ymSession;
   try {
     const auth = await Yandex.startDeviceAuth(api);
+    if (session !== ymSession) return;
     $('ymCode').textContent = auth.userCode;
     $('ymLink').href = auth.verificationUrl;
     $('ymCodeBox').hidden = false;
     $('ymPollState').textContent = 'Жду подтверждения на сайте Яндекса…';
     $('ymPollState').className = 'status';
     const deadline = Date.now() + auth.expiresIn * 1000;
-    const interval = Math.max(2, auth.interval) * 1000;
+    let interval = Math.max(2, auth.interval) * 1000;
+    let pollFailures = 0;
     const poll = async () => {
+      if (session !== ymSession) return;
       if (Date.now() > deadline) {
         $('ymCodeBox').hidden = true;
         $('ymStatus').textContent = 'Код истёк, попробуй снова';
@@ -856,7 +1015,10 @@ async function ymLogin() {
       }
       try {
         const res = await Yandex.pollDeviceAuth(api, auth.deviceCode);
+        if (session !== ymSession) return;
         if (res.pending) {
+          pollFailures = 0;
+          if (res.slowDown) interval = Math.min(interval + 2000, 15000);
           ymPollTimer = setTimeout(poll, interval);
           return;
         }
@@ -868,18 +1030,26 @@ async function ymLogin() {
         renderYmUI();
         await runYmImport();
       } catch (e) {
-        $('ymPollState').textContent = 'Ошибка: ' + e.message;
+        if (session !== ymSession) return;
+        // Transient proxy/network blips should not abort the device login.
+        pollFailures++;
+        $('ymPollState').textContent = 'Ошибка: ' + e.message + (pollFailures < 3 ? ' — пробую ещё…' : '');
         $('ymPollState').className = 'status err';
+        if (pollFailures < 3 && !state.config.yandexToken) {
+          ymPollTimer = setTimeout(poll, interval * 2);
+        }
       }
     };
     poll();
   } catch (e) {
+    if (session !== ymSession) return;
     $('ymStatus').textContent = 'Ошибка входа: ' + e.message;
     $('ymStatus').className = 'status err';
   }
 }
 
 function cancelYmLogin() {
+  ymSession++;
   clearTimeout(ymPollTimer);
   $('ymCodeBox').hidden = true;
 }
@@ -1154,6 +1324,7 @@ function setTab(name) {
   });
   if (name === 'catalog') renderCatalog();
   if (name === 'wave') renderWave();
+  if (name === 'favorites') renderFavorites();
   if (name === 'settings') checkHealth();
 }
 
@@ -1166,6 +1337,7 @@ function wireEvents() {
 
   // search
   $('searchForm').addEventListener('submit', doSearch);
+  $('searchInput').addEventListener('input', onSearchInput);
   $('searchResults').addEventListener('click', (e) => {
     const favBtn = e.target.closest('[data-act="fav"]');
     const row = e.target.closest('.row-item');
@@ -1202,6 +1374,24 @@ function wireEvents() {
     } else {
       playWaveFrom(idx, { userGesture: true });
     }
+  });
+
+  // favorites
+  $('favoritesRoot').addEventListener('click', (e) => {
+    if (e.target.closest('[data-act="favPlayAll"]')) {
+      if (Store.favoriteTracks(state).length) playFavoritesAt(0);
+      return;
+    }
+    const favBtn = e.target.closest('[data-act="fav"]');
+    const row = e.target.closest('.row-item');
+    if (!row) return;
+    const idx = Number(row.dataset.idx);
+    const tracks = Store.favoriteTracks(state);
+    if (favBtn) {
+      toggleFavTrack(tracks[idx]);
+      return;
+    }
+    playFavoritesAt(idx);
   });
 
   // catalog
@@ -1328,7 +1518,7 @@ function init() {
   player.setupMediaSession();
   syncPlayBtn();
   setTab('search');
-  renderYmUI();
+  renderFavorites();
   checkHealth();
   buildWavePreview();
   if (vkHasCookies() && !state.playlists.some((p) => p && p.source === 'vk')) {

@@ -4,6 +4,8 @@ import {
   resolveTrackStream,
   resolveCatalogTrack,
   isOnlineTrack,
+  interleaveResults,
+  probeStream,
   SC_THRESHOLD,
   YT_THRESHOLD,
 } from '../js/resolver.js';
@@ -264,6 +266,99 @@ assert.equal(YT_THRESHOLD, 0.7);
   assert.deepEqual(
     calls.map((c) => c.fn),
     ['scStream', 'scSearch', 'ytSearch']
+  );
+}
+
+// Results alternate sc[0], yt[0], sc[1], yt[1] like the Windows list
+{
+  const sc = [{ id: 'sc:1' }, { id: 'sc:2' }, { id: 'sc:3' }];
+  const yt = [{ id: 'yt:1' }, { id: 'yt:2' }];
+  assert.deepEqual(
+    interleaveResults(sc, yt).map((t) => t.id),
+    ['sc:1', 'yt:1', 'sc:2', 'yt:2', 'sc:3']
+  );
+  assert.deepEqual(interleaveResults([], yt).map((t) => t.id), ['yt:1', 'yt:2']);
+  assert.deepEqual(interleaveResults(null, undefined), []);
+}
+
+// Search emits partial results as soon as the first provider replies
+{
+  let resolveSc;
+  let resolveYt;
+  const { api } = fakeApi({
+    scSearch: () => new Promise((resolve) => { resolveSc = resolve; }),
+    ytSearch: () => new Promise((resolve) => { resolveYt = resolve; }),
+  });
+  const partials = [];
+  const search = createInternetSearch(api);
+  const pending = search('partial test', { onPartial: (p) => partials.push(p) });
+  await Promise.resolve();
+  await Promise.resolve();
+  resolveSc([{ provider: 'soundcloud', providerId: '1', title: 'S', artist: 'A', durationSec: 1 }]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(partials.length, 1);
+  assert.equal(partials[0].partial, true);
+  assert.equal(partials[0].soundcloud.length, 1);
+  assert.equal(partials[0].youtube.length, 0);
+  resolveYt([{ provider: 'youtube', providerId: 'dQw4w9WgXcQ', title: 'Y', artist: 'B', durationSec: 2 }]);
+  const final = await pending;
+  assert.equal(final.soundcloud.length, 1);
+  assert.equal(final.youtube.length, 1);
+  assert.ok(partials.length >= 2);
+}
+
+// probeStream: 206 passes, JSON proxy error rejects with the real message
+{
+  const urls = [];
+  const okFetch = async (url, opts) => {
+    urls.push({ url, opts });
+    return new Response(new Uint8Array([1, 2]), { status: 206, headers: { 'content-range': 'bytes 0-1/9' } });
+  };
+  const stream = { url: 'https://proxy.test/yt/stream?id=x', protocol: 'http' };
+  assert.equal(await probeStream(stream, { fetchImpl: okFetch }), stream);
+  assert.equal(urls[0].opts.headers.range, 'bytes=0-1');
+  assert.equal(urls[0].opts.cache, 'no-store');
+
+  const failFetch = async () =>
+    new Response(JSON.stringify({ error: 'YouTube: бот-проверка' }), {
+      status: 502,
+      headers: { 'content-type': 'application/json' },
+    });
+  await assert.rejects(() => probeStream(stream, { fetchImpl: failFetch }), /бот-проверка/);
+  await assert.rejects(() => probeStream({ url: '' }, { fetchImpl: okFetch }), /пустой URL/);
+}
+
+// Cached sourceMap candidate fails probe -> resolver skips that id and falls back to YouTube
+{
+  const scCand = { provider: 'soundcloud', providerId: '555', title: 'Актриса', artist: 'Платина', durationSec: 148 };
+  const ytCand = { provider: 'youtube', providerId: 'dQw4w9WgXcQ', title: 'Актриса', artist: 'Платина', durationSec: 148 };
+  const { api, calls } = fakeApi({
+    scSearch: async () => {
+      calls.push({ fn: 'scSearch' });
+      return [scCand];
+    },
+    ytSearch: async () => {
+      calls.push({ fn: 'ytSearch' });
+      return [ytCand];
+    },
+  });
+  const probedUrls = [];
+  const probe = async (stream) => {
+    probedUrls.push(stream.url);
+    if (stream.url === 'https://sc.test/555') throw new Error('SoundCloud HLS HTTP 404');
+    return stream;
+  };
+  const track = { id: 'vk:6', source: 'vk', title: 'Актриса', artist: 'Платина', durationMs: 148000 };
+  const res = await resolveTrackStream(api, track, {
+    sourceMap: { 'vk:6': { provider: 'soundcloud', providerId: '555', score: 0.95 } },
+    probe,
+  });
+  assert.equal(res.provider, 'youtube');
+  assert.equal(res.fromSourceMap, false);
+  assert.deepEqual(probedUrls, ['https://sc.test/555', 'https://proxy.test/yt/stream?id=dQw4w9WgXcQ']);
+  assert.deepEqual(
+    calls.map((c) => c.fn),
+    ['scStream', 'scSearch', 'ytSearch', 'ytStream']
   );
 }
 

@@ -1,6 +1,10 @@
-// Static shell cache only. API calls and audio streams always go to the network:
-// SoundCloud stream URLs expire within minutes, so caching them would only break playback.
-const CACHE = 'vkmu-pwa-v9';
+// Static shell caching only. API calls and audio streams always go to the
+// network: SoundCloud/YouTube stream URLs expire within minutes.
+//
+// Strategy is network-first so a deploy is picked up on the next load instead
+// of being pinned behind a stale cache-first shell (that is how old app.js
+// versions kept running for days). The cache is the offline fallback.
+const CACHE = 'vkmu-pwa-v10';
 const PRECACHE = [
   './',
   './index.html',
@@ -26,7 +30,18 @@ self.addEventListener('install', (event) => {
   event.waitUntil(
     caches
       .open(CACHE)
-      .then((cache) => cache.addAll(PRECACHE))
+      .then((cache) =>
+        Promise.all(
+          PRECACHE.map((url) =>
+            fetch(new Request(url, { cache: 'reload' }))
+              .then((res) => {
+                if (res && res.ok) return cache.put(url, res);
+                return null;
+              })
+              .catch(() => null)
+          )
+        )
+      )
       .then(() => self.skipWaiting())
   );
 });
@@ -40,25 +55,48 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+function cachePut(request, res) {
+  if (!res || !res.ok || res.status === 206) return;
+  const copy = res.clone();
+  caches.open(CACHE).then((cache) => cache.put(request, copy)).catch(() => {});
+}
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   if (request.method !== 'GET') return;
   const url = new URL(request.url);
-  if (url.origin !== self.location.origin) return; // API / CDN / cover images: network only
+  if (url.origin !== self.location.origin) return; // API / CDN / covers: network only
   if (url.pathname.includes('/api/')) return;
+  if (request.headers.has('range')) return; // audio byte ranges bypass the cache
 
+  // Network first, cache as offline fallback. A 3.5s stall falls back to the
+  // cached shell while the network request keeps filling the cache.
   event.respondWith(
-    caches.match(request).then((hit) => {
-      if (hit) return hit;
-      return fetch(request)
+    (async () => {
+      const cache = await caches.open(CACHE);
+      const network = fetch(request, { cache: 'no-cache' })
         .then((res) => {
-          if (res.ok) {
-            const copy = res.clone();
-            caches.open(CACHE).then((cache) => cache.put(request, copy));
+          if (res && res.ok) {
+            cache.put(request, res.clone()).catch(() => {});
           }
           return res;
         })
-        .catch(() => caches.match('./index.html'));
-    })
+        .catch(() => null);
+
+      const timeout = new Promise((resolve) => setTimeout(() => resolve(null), 3500));
+      const fresh = await Promise.race([network, timeout]);
+      if (fresh) return fresh;
+
+      const hit = await cache.match(request);
+      if (hit) return hit;
+      // Navigation offline: serve the shell; other assets: wait for network.
+      if (request.mode === 'navigate') {
+        const shell = (await cache.match('./index.html')) || (await cache.match('./'));
+        if (shell) return shell;
+      }
+      const late = await network;
+      if (late) return late;
+      return new Response('offline', { status: 503, statusText: 'Offline' });
+    })()
   );
 });

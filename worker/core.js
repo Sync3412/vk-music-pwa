@@ -35,17 +35,36 @@ const vkWebTokenCache = new Map();
 
 const CORS_HEADERS = {
   'access-control-allow-origin': '*',
-  'access-control-allow-methods': 'GET, POST, OPTIONS',
-  'access-control-allow-headers': 'content-type, x-ym-token, authorization',
+  'access-control-allow-methods': 'GET, POST, HEAD, OPTIONS',
+  'access-control-allow-headers': 'content-type, x-ym-token, authorization, range, if-none-match, if-modified-since',
+  'access-control-expose-headers': 'content-range, content-length, accept-ranges, content-type',
   'access-control-max-age': '86400',
 };
 
 const scClientCache = { id: '', at: 0 };
+const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const scSearchCache = new Map();
+const ytSearchCache = new Map();
 
-function json(data, status = 200) {
+function cacheGet(map, key) {
+  const hit = map.get(key);
+  if (!hit) return null;
+  if (hit.at + SEARCH_CACHE_TTL_MS <= Date.now()) {
+    map.delete(key);
+    return null;
+  }
+  return hit.data;
+}
+
+function cacheSet(map, key, data) {
+  map.set(key, { at: Date.now(), data });
+  if (map.size > 120) map.delete(map.keys().next().value);
+}
+
+function json(data, status = 200, extraHeaders = {}) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+    headers: { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS, ...extraHeaders },
   });
 }
 
@@ -73,7 +92,7 @@ async function fetchWithTimeout(url, options = {}, ms = 12000) {
 async function scrapeSoundCloudClientId() {
   const home = await fetchWithTimeout('https://soundcloud.com/', {
     headers: { 'user-agent': UA, 'accept-language': 'ru-RU,ru;q=0.9,en;q=0.8' },
-  });
+  }, 7000);
   if (!home.ok) throw new Error(`soundcloud.com HTTP ${home.status}`);
   const html = await home.text();
   const scripts = [...html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)].map((m) => m[1]);
@@ -81,12 +100,12 @@ async function scrapeSoundCloudClientId() {
     for (const m of html.matchAll(/"(https?:\/\/[^"]+sndcdn\.com\/assets\/[^"]+\.js)"/g)) scripts.push(m[1]);
   }
   const unique = [...new Set(scripts)].slice(0, 40);
-  for (let i = 0; i < unique.length; i += 6) {
-    const batch = unique.slice(i, i + 6);
+  for (let i = 0; i < unique.length; i += 8) {
+    const batch = unique.slice(i, i + 8);
     const texts = await Promise.all(
       batch.map(async (url) => {
         try {
-          const r = await fetchWithTimeout(url, { headers: { 'user-agent': UA } }, 9000);
+          const r = await fetchWithTimeout(url, { headers: { 'user-agent': UA } }, 6000);
           return r.ok ? await r.text() : '';
         } catch {
           return '';
@@ -104,6 +123,10 @@ async function scrapeSoundCloudClientId() {
 async function getClientId(env, force = false) {
   const ttl = 6 * 3600 * 1000;
   if (!force && scClientCache.id && Date.now() - scClientCache.at < ttl) return scClientCache.id;
+  // Never scrape on the hot path: the pinned public client id works almost
+  // always. Scraping soundcloud.com + dozens of JS bundles took seconds on a
+  // cold isolate and made every first search crawl.
+  if (!force) return (env && env.SC_CLIENT_ID) || FALLBACK_SC_CLIENT_ID;
   try {
     const found = await scrapeSoundCloudClientId();
     if (found) {
@@ -112,11 +135,10 @@ async function getClientId(env, force = false) {
       return found;
     }
   } catch {
-    // Scraper may fail from datacenter IPs; fall through to the pinned id.
+    // Scraper may fail from datacenter IPs; fall through to the env/fallback id.
   }
   if (env && env.SC_CLIENT_ID) return env.SC_CLIENT_ID;
-  if (scClientCache.id) return scClientCache.id;
-  return FALLBACK_SC_CLIENT_ID;
+  return scClientCache.id || FALLBACK_SC_CLIENT_ID;
 }
 
 async function scApi(env, pathAndQuery) {
@@ -146,8 +168,11 @@ function pickCover(track) {
 
 async function handleScSearch(url, env) {
   const q = String(url.searchParams.get('q') || '').trim();
-  if (q.length < 2) return json({ collection: [], query: q });
+  if (q.length < 2) return json({ collection: [], query: q }, 200, { 'cache-control': 'public, max-age=60' });
   const lim = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+  const cacheKey = `${q.toLowerCase()}|${lim}`;
+  const cached = cacheGet(scSearchCache, cacheKey);
+  if (cached) return json(cached, 200, { 'cache-control': 'public, max-age=120' });
   const data = await scApi(env, `/search/tracks?q=${encodeURIComponent(q)}&limit=${lim}&app_locale=ru`);
   const raw = Array.isArray(data.collection) ? data.collection : [];
   const seen = new Set();
@@ -171,7 +196,9 @@ async function handleScSearch(url, env) {
     });
     if (collection.length >= lim) break;
   }
-  return json({ collection, query: q });
+  const payload = { collection, query: q };
+  cacheSet(scSearchCache, cacheKey, payload);
+  return json(payload, 200, { 'cache-control': 'public, max-age=120' });
 }
 
 function pickTranscoding(track) {
@@ -461,7 +488,10 @@ async function handleYmDevice() {
     body,
   });
   const text = await res.text();
-  return new Response(text, { status: res.status, headers: { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS } });
+  return new Response(text, {
+    status: res.status,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...CORS_HEADERS },
+  });
 }
 
 async function handleYmToken(request) {
@@ -485,7 +515,10 @@ async function handleYmToken(request) {
     body,
   });
   const text = await res.text();
-  return new Response(text, { status: 200, headers: { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS } });
+  return new Response(text, {
+    status: 200,
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...CORS_HEADERS },
+  });
 }
 
 async function handleYmApi(request, url) {
@@ -506,7 +539,11 @@ async function handleYmApi(request, url) {
   const text = await res.text();
   return new Response(text, {
     status: res.status,
-    headers: { 'content-type': res.headers.get('content-type') || 'application/json; charset=utf-8', ...CORS_HEADERS },
+    headers: {
+      'content-type': res.headers.get('content-type') || 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      ...CORS_HEADERS,
+    },
   });
 }
 
@@ -669,7 +706,11 @@ async function handleVkWeb(request, url) {
     }
     out = await callVkWebMethod(method, token, params, version);
   }
-  const headers = { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS };
+  const headers = {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    ...CORS_HEADERS,
+  };
   if (out.status >= 200 && out.status < 300 && vkErrorCode(out.text) === 0) {
     headers['x-vk-profile'] = 'web-token';
   }
@@ -738,6 +779,7 @@ async function handleVk(request, url) {
         status,
         headers: {
           'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
           'x-vk-profile': profile,
           ...CORS_HEADERS,
         },
@@ -751,7 +793,7 @@ async function handleVk(request, url) {
   const out = firstResult || { status: 502, text: JSON.stringify({ error: 'VK proxy: no profile available' }) };
   return new Response(out.text, {
     status: out.status,
-    headers: { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+    headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...CORS_HEADERS },
   });
 }
 
@@ -818,7 +860,7 @@ function ytClient(profile) {
   return { clientName: profile.name, clientVersion: profile.version, ...profile.extra };
 }
 
-async function ytPost(url, body, headers) {
+async function ytPost(url, body, headers, timeoutMs = 12000) {
   return fetchWithTimeout(
     url,
     {
@@ -832,7 +874,7 @@ async function ytPost(url, body, headers) {
       },
       body: JSON.stringify(body),
     },
-    15000
+    timeoutMs
   );
 }
 
@@ -943,7 +985,7 @@ async function ytSearchHtml(q, lim) {
         accept: 'text/html,application/xhtml+xml',
       },
     },
-    15000
+    9000
   );
   if (!res.ok) throw new Error(`HTML HTTP ${res.status}`);
   const html = await res.text();
@@ -954,8 +996,11 @@ async function ytSearchHtml(q, lim) {
 
 async function handleYtSearch(url) {
   const q = String(url.searchParams.get('q') || '').trim();
-  if (q.length < 2) return json({ collection: [], query: q });
+  if (q.length < 2) return json({ collection: [], query: q }, 200, { 'cache-control': 'public, max-age=60' });
   const lim = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+  const cacheKey = `${q.toLowerCase()}|${lim}`;
+  const cached = cacheGet(ytSearchCache, cacheKey);
+  if (cached) return json(cached, 200, { 'cache-control': 'public, max-age=120' });
   const now = new Date();
   const ymd = `${now.getUTCFullYear()}${String(now.getUTCMonth() + 1).padStart(2, '0')}${String(
     now.getUTCDate()
@@ -973,13 +1018,19 @@ async function handleYtSearch(url) {
         'user-agent': YT_CHROME_UA,
         'x-youtube-client-name': '1',
         'x-youtube-client-version': clientVersion,
-      }
+      },
+      8000
     );
     if (res.ok) {
       const collection = ytCollectSearch(await res.json(), lim);
-      if (collection.length) return json({ collection, query: q });
+      if (collection.length) {
+        const payload = { collection, query: q };
+        cacheSet(ytSearchCache, cacheKey, payload);
+        return json(payload, 200, { 'cache-control': 'public, max-age=120' });
+      }
       errors.push('InnerTube: 0 результатов');
     } else {
+      if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
       errors.push(`InnerTube HTTP ${res.status}`);
     }
   } catch (e) {
@@ -987,7 +1038,11 @@ async function handleYtSearch(url) {
   }
   try {
     const collection = await ytSearchHtml(q, lim);
-    if (collection.length) return json({ collection, query: q });
+    if (collection.length) {
+      const payload = { collection, query: q };
+      cacheSet(ytSearchCache, cacheKey, payload);
+      return json(payload, 200, { 'cache-control': 'public, max-age=120' });
+    }
     errors.push('HTML: 0 результатов');
   } catch (e) {
     errors.push(`HTML: ${e && e.message ? e.message : e}`);
@@ -1006,14 +1061,15 @@ function ytAudioRank(format) {
 
 const YT_PROFILE_ROUNDS = 2;
 
-async function ytResolveAudio(videoId) {
+async function ytResolveAudio(videoId, { excludeUrls = null } = {}) {
+  const excluded = excludeUrls instanceof Set ? excludeUrls : new Set();
   const cached = ytAudioCache.get(videoId);
-  if (cached && cached.expiresAt > Date.now() + 60000) return cached;
+  if (cached && !excluded.has(cached.url) && cached.expiresAt > Date.now() + 60000) return cached;
   const errors = [];
   for (let round = 0; round < YT_PROFILE_ROUNDS; round++) {
     // YouTube's bot check hits Cloudflare egress in bursts; a second pass a
     // moment later, starting from a different client, usually goes through.
-    if (round > 0) await new Promise((resolve) => setTimeout(resolve, 300 * round));
+    if (round > 0) await new Promise((resolve) => setTimeout(resolve, 250 * round));
     const offset = round % YT_PROFILES.length;
     const profiles = YT_PROFILES.slice(offset).concat(YT_PROFILES.slice(0, offset));
     let hardRejected = 0;
@@ -1031,9 +1087,11 @@ async function ytResolveAudio(videoId) {
             'user-agent': profile.ua,
             'x-youtube-client-name': String(profile.clientId),
             'x-youtube-client-version': profile.version,
-          }
+          },
+          10000
         );
         if (!res.ok) {
+          if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
           errors.push(`${profile.name}: HTTP ${res.status}`);
           continue;
         }
@@ -1051,54 +1109,43 @@ async function ytResolveAudio(videoId) {
           ...(Array.isArray(streaming.formats) ? streaming.formats : []),
         ];
         const ranked = formats
-          .filter((f) => f && typeof f.url === 'string' && f.url.startsWith('https://') && ytAudioRank(f) > 0)
+          .filter(
+            (f) =>
+              f &&
+              typeof f.url === 'string' &&
+              f.url.startsWith('https://') &&
+              !excluded.has(f.url) &&
+              ytAudioRank(f) > 0
+          )
           .sort((a, b) => ytAudioRank(b) - ytAudioRank(a));
         if (!ranked.length) {
           errors.push(`${profile.name}: нет прямого аудио-потока (форматов ${formats.length})`);
           continue;
         }
-        for (const format of ranked.slice(0, 3)) {
-          // Probe the URL from this Worker's egress before handing it back.
-          let probe;
-          try {
-            probe = await fetchWithTimeout(
-              format.url,
-              {
-                method: 'GET',
-                headers: {
-                  'user-agent': profile.ua,
-                  referer: 'https://www.youtube.com/',
-                  origin: 'https://www.youtube.com',
-                  range: 'bytes=0-1',
-                },
-              },
-              8000
-            );
-          } catch {
-            continue;
-          }
-          const ok = probe.status === 200 || probe.status === 206;
-          if (probe.body && probe.body.cancel) probe.body.cancel().catch(() => {});
-          if (!ok) {
-            errors.push(`${profile.name}: формат ${format.itag} HTTP ${probe.status}`);
-            continue;
-          }
+        // No server-side probe: /yt/stream itself fetches googlevideo with the
+        // client's Range and retries on 403. Probing here added a full round trip
+        // (and extra bot-check exposure) before the first byte reached the phone.
+        const format = ranked[0];
+        let expiresAt = Date.now() + 25 * 60 * 1000;
+        try {
           const expire = Number(new URL(format.url).searchParams.get('expire')) * 1000;
-          const entry = {
-            url: format.url,
-            mimeType: String(format.mimeType || 'audio/mp4'),
-            ua: profile.ua,
-            profile: profile.name,
-            itag: format.itag,
-            expiresAt: Math.min(
-              expire > Date.now() ? expire : Date.now() + 30 * 60 * 1000,
-              Date.now() + 30 * 60 * 1000
-            ),
-          };
-          ytAudioCache.set(videoId, entry);
-          if (ytAudioCache.size > 128) ytAudioCache.delete(ytAudioCache.keys().next().value);
-          return entry;
+          if (Number.isFinite(expire) && expire > Date.now()) {
+            expiresAt = Math.min(expire - 60000, Date.now() + 25 * 60 * 1000);
+          }
+        } catch {
+          // Keep conservative TTL for unusual URLs.
         }
+        const entry = {
+          url: format.url,
+          mimeType: String(format.mimeType || 'audio/mp4'),
+          ua: profile.ua,
+          profile: profile.name,
+          itag: format.itag,
+          expiresAt,
+        };
+        ytAudioCache.set(videoId, entry);
+        if (ytAudioCache.size > 128) ytAudioCache.delete(ytAudioCache.keys().next().value);
+        return entry;
       } catch (e) {
         errors.push(`${profile.name}: ${e && e.message ? e.message : e}`);
       }
@@ -1114,30 +1161,38 @@ async function handleYtStream(request, url) {
   const id = String(url.searchParams.get('id') || '').trim();
   if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return fail('bad video id', 400);
   if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
-  let entry = await ytResolveAudio(id);
   const range = request.headers.get('range') || 'bytes=0-';
   const fetchUpstream = async (audio) =>
-    fetch(audio.url, {
-      method: 'GET',
-      headers: {
-        'user-agent': audio.ua,
-        referer: 'https://www.youtube.com/',
-        origin: 'https://www.youtube.com',
-        range,
+    fetchWithTimeout(
+      audio.url,
+      {
+        method: 'GET',
+        headers: {
+          'user-agent': audio.ua,
+          referer: 'https://www.youtube.com/',
+          origin: 'https://www.youtube.com',
+          range,
+        },
       },
-    });
+      20000
+    );
   let upstream;
+  let entry;
   try {
-    upstream = await fetchUpstream(entry);
-    if (upstream.status === 403) {
-      if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
-      ytAudioCache.delete(id);
-      entry = await ytResolveAudio(id);
+    const excluded = new Set();
+    for (let attempt = 0; attempt < 3; attempt++) {
+      entry = await ytResolveAudio(id, { excludeUrls: excluded });
       upstream = await fetchUpstream(entry);
+      if (upstream.status !== 403 && upstream.status !== 404 && upstream.status !== 410) break;
+      if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+      excluded.add(entry.url);
+      ytAudioCache.delete(id);
+      upstream = null;
     }
   } catch (e) {
     return fail(`YouTube stream: ${e && e.message ? e.message : e}`, 502);
   }
+  if (!upstream) return fail('YouTube stream: все форматы отклонили запрос', 502);
   if (upstream.status !== 200 && upstream.status !== 206) {
     if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
     return fail(`YouTube stream HTTP ${upstream.status}`, 502);

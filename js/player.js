@@ -13,6 +13,7 @@ export class Player {
     this._wantPlay = false;
     this._currentUrl = '';
     this._lastPositionAt = 0;
+    this._loadSeq = 0;
 
     const emit = (name, ...args) => {
       const fn = this.handlers[name];
@@ -54,9 +55,14 @@ export class Player {
     this.audio.addEventListener('seeked', () => this.updatePositionState());
     this.audio.addEventListener('ended', () => emit('onEnded'));
     this.audio.addEventListener('error', () => {
-      if (!this.audio.src && !this.hls) return;
+      // hls.js owns media errors while attached to the element and reports its
+      // own fatal errors; letting the raw element error through would double-fire
+      // onError and burn a retry budget twice.
+      if (this.hls) return;
+      if (!this.audio.src && !this._currentUrl) return;
       const code = this.audio.error ? this.audio.error.code : 0;
-      emit('onError', new Error(`ошибка аудиопотока (код ${code})`));
+      const errorUrl = this._currentUrl;
+      emit('onError', Object.assign(new Error(`ошибка аудиопотока (код ${code})`), { code, url: errorUrl }));
     });
   }
 
@@ -148,8 +154,11 @@ export class Player {
         // Unsupported action on this browser.
       }
     };
-    safe('play', () => this.toggle());
-    safe('pause', () => this.toggle());
+    // Explicit play/pause handlers: the OS sends "play" while paused and
+    // "pause" while playing, but some Bluetooth remotes repeat the same action;
+    // toggling there could pause a playing track on a double "play".
+    safe('play', () => this.play());
+    safe('pause', () => this.pause());
     safe('nexttrack', () => h.onNext && h.onNext());
     safe('previoustrack', () => h.onPrev && h.onPrev());
     safe('seekto', (d) => {
@@ -161,17 +170,41 @@ export class Player {
     safe('seekbackward', null);
   }
 
+  /** Start/resume playback and surface real failures (not gesture aborts). */
+  play() {
+    const seq = this._loadSeq;
+    try {
+      const p = this.audio.play();
+      if (p && typeof p.catch === 'function') {
+        p.catch((e) => {
+          if (e && e.name === 'AbortError') return;
+          if (seq !== this._loadSeq) return;
+          if (this.handlers.onError) this.handlers.onError(e);
+        });
+      }
+    } catch (e) {
+      if (this.handlers.onError) this.handlers.onError(e);
+    }
+  }
+
   /**
    * Load and play a stream URL.
    * @param {{url:string, protocol?:string}} stream
    * @param {object} track
    */
   load(stream, track, { autoplay = true } = {}) {
+    this._loadSeq++;
+    const seq = this._loadSeq;
     this.destroyHls();
     const url = String((stream && stream.url) || '');
     this._currentUrl = url;
     this._wantPlay = autoplay;
     this.setMediaSession(track);
+
+    if (!url) {
+      if (this.handlers.onError) this.handlers.onError(new Error('пустой URL потока'));
+      return;
+    }
 
     // Only HLS playlists go through hls.js. Progressive streams (mp3, the
     // /yt/stream audio/mp4 proxy) must be assigned to the audio element
@@ -186,18 +219,26 @@ export class Player {
       window.Hls.isSupported();
     if (useHlsJs) {
       const Hls = window.Hls;
+      // Detach the previous progressive source before MSE takes over the element.
+      try {
+        this.audio.pause();
+        this.audio.removeAttribute('src');
+        this.audio.load();
+      } catch {
+        // ignore
+      }
       const hls = new Hls({ enableWorker: true, maxBufferLength: 30, backBufferLength: 30 });
       this.hls = hls;
       hls.on(Hls.Events.MEDIA_ATTACHED, () => {
+        if (this.hls !== hls || seq !== this._loadSeq) return;
         hls.loadSource(url);
       });
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        if (this._wantPlay) {
-          this.audio.play().catch((e) => this.handlers.onError && this.handlers.onError(e));
-        }
+        if (this.hls !== hls || seq !== this._loadSeq) return;
+        if (this._wantPlay) this.play();
       });
       hls.on(Hls.Events.ERROR, (_evt, data) => {
-        if (!data || !data.fatal) return;
+        if (!data || !data.fatal || this.hls !== hls || seq !== this._loadSeq) return;
         // Recover once on network errors, otherwise surface it.
         if (data.type === Hls.ErrorTypes.NETWORK_ERROR && !hls._retried) {
           hls._retried = true;
@@ -218,22 +259,13 @@ export class Player {
       } catch {
         // ignore
       }
-      if (autoplay) {
-        this.audio.play().catch((e) => {
-          // Autoplay rejection after a user gesture is usually an AbortError when
-          // the track was switched quickly; ignore those, report real ones.
-          if (e && e.name !== 'AbortError' && this.handlers.onError) this.handlers.onError(e);
-        });
-      }
+      if (autoplay) this.play();
     }
   }
 
   toggle() {
-    if (this.audio.paused) {
-      this.audio.play().catch((e) => this.handlers.onError && this.handlers.onError(e));
-    } else {
-      this.audio.pause();
-    }
+    if (this.audio.paused) this.play();
+    else this.pause();
   }
 
   seek(sec) {

@@ -1,6 +1,6 @@
 import { PROXY_URL } from './config.js';
 
-async function parseResponse(res) {
+async function parseResponse(res, { allowError = false } = {}) {
   const text = await res.text();
   let data = null;
   try {
@@ -9,6 +9,7 @@ async function parseResponse(res) {
     data = null;
   }
   if (!res.ok) {
+    if (allowError && data) return data;
     const msg =
       (data && (data.error_description || (typeof data.error === 'string' && data.error) || data.error?.message)) ||
       `HTTP ${res.status}`;
@@ -16,7 +17,7 @@ async function parseResponse(res) {
     err.status = res.status;
     throw err;
   }
-  if (data && data.error) {
+  if (data && data.error && !allowError) {
     const msg =
       typeof data.error === 'string'
         ? data.error
@@ -47,7 +48,7 @@ export class Api {
     return base.replace(/\/+$/, '');
   }
 
-  async request(path, { method = 'GET', body, headers = {} } = {}) {
+  async request(path, { method = 'GET', body, headers = {}, allowError = false, timeoutMs = 15000 } = {}) {
     const opts = { method, headers: { ...headers } };
     if (body !== undefined && body !== null) {
       if (typeof body === 'string' || body instanceof URLSearchParams || body instanceof FormData) {
@@ -57,13 +58,24 @@ export class Api {
         opts.body = JSON.stringify(body);
       }
     }
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    let timer = null;
+    if (controller && timeoutMs > 0) {
+      opts.signal = controller.signal;
+      timer = setTimeout(() => controller.abort(), timeoutMs);
+    }
     let res;
     try {
-      res = await fetch(this.base() + path, opts);
-    } catch (e) {
-      throw new Error(`сеть/прокси недоступны (${e.message})`);
+      try {
+        res = await fetch(this.base() + path, opts);
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw new Error(`прокси не ответил за ${Math.round(timeoutMs / 1000)} с`);
+        throw new Error(`сеть/прокси недоступны (${e && e.message ? e.message : e})`);
+      }
+      return await parseResponse(res, { allowError });
+    } finally {
+      if (timer) clearTimeout(timer);
     }
-    return parseResponse(res);
   }
 
   async health() {
@@ -96,7 +108,13 @@ export class Api {
   }
 
   async ymToken(deviceCode) {
-    return this.request('/ym/token', { method: 'POST', body: { device_code: deviceCode } });
+    // OAuth returns {"error":"authorization_pending"} while the user has not
+    // confirmed yet — that is a normal poll state, not a thrown failure.
+    return this.request('/ym/token', {
+      method: 'POST',
+      body: { device_code: deviceCode },
+      allowError: true,
+    });
   }
 
   async ymApi(token, path, { method = 'GET', body, form } = {}) {

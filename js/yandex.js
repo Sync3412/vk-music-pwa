@@ -24,10 +24,12 @@ export async function startDeviceAuth(api) {
 }
 
 export async function pollDeviceAuth(api, deviceCode) {
-  let data;
+  let data = null;
+  let fetchError = '';
   try {
     data = await api.ymToken(deviceCode);
   } catch (e) {
+    fetchError = e && e.message ? e.message : String(e);
     data = null;
   }
   if (data && data.access_token) {
@@ -40,8 +42,8 @@ export async function pollDeviceAuth(api, deviceCode) {
   }
   if (data && data.error === 'authorization_pending') return { pending: true };
   if (data && data.error === 'slow_down') return { pending: true, slowDown: true };
-  const msg = (data && (data.error_description || data.error)) || 'ошибка OAuth';
-  throw new YandexError(`Яндекс OAuth: ${msg}`);
+  const msg = (data && (data.error_description || (typeof data.error === 'string' && data.error))) || 'ошибка OAuth';
+  throw new YandexError(`Яндекс OAuth: ${msg}${fetchError ? ` (${fetchError})` : ''}`);
 }
 
 export async function accountStatus(api, token) {

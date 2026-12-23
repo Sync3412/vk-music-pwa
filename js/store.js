@@ -2,9 +2,10 @@ const KEY = 'vkmu_pwa_v1';
 
 const DEFAULTS = {
   v: 1,
-  catalog: {}, // id -> track
+  catalog: {}, // id -> track (VK / Yandex catalog tracks)
   playlists: [], // { id, title, source, cover, trackIds: [] }
-  favorites: [], // track ids
+  favorites: [], // catalog track ids
+  onlineFavorites: [], // online:provider:providerId -> track objects (SoundCloud / YouTube search results)
   sourceMap: {}, // trackId -> { provider, providerId, score, matchTitle, matchArtist, at }
   sourcePrefs: {}, // trackId -> 'soundcloud' | 'youtube' (catalog tracks only)
   waveStats: {}, // trackId -> { plays, completions, skips, lastPlayedAt }
@@ -29,6 +30,45 @@ export function defaultState() {
   return JSON.parse(JSON.stringify(DEFAULTS));
 }
 
+/** online:soundcloud:123 / online:youtube:dQw4w9WgXcQ, or '' for catalog tracks. */
+export function onlineTrackId(track) {
+  if (!track) return '';
+  const provider = track.source === 'youtube' ? 'youtube' : track.source === 'soundcloud' ? 'soundcloud' : '';
+  const key = String(track.sourceKey || track.providerId || '');
+  if (!provider || !key) return '';
+  return `online:${provider}:${key}`;
+}
+
+function migrateLegacyOnline(state) {
+  const catalog = state.catalog && typeof state.catalog === 'object' ? state.catalog : {};
+  const online = Array.isArray(state.onlineFavorites) ? state.onlineFavorites.filter((t) => t && t.id) : [];
+  const onlineIds = new Set(online.map((t) => t.id));
+  const migrated = {};
+  let changed = false;
+  for (const [id, t] of Object.entries(catalog)) {
+    if (!t || typeof t !== 'object') continue;
+    const onlineId = onlineTrackId(t);
+    if (!onlineId) {
+      migrated[id] = t;
+      continue;
+    }
+    changed = true;
+    const wasFav = state.favorites.includes(id) || state.favorites.includes(onlineId);
+    if (wasFav && !onlineIds.has(onlineId)) {
+      online.unshift({ ...t, id: onlineId, sourceKey: String(t.sourceKey || t.providerId) });
+      onlineIds.add(onlineId);
+    }
+  }
+  if (changed) state.catalog = migrated;
+  state.onlineFavorites = online;
+  const seenFav = new Set();
+  state.favorites = state.favorites.filter((id) => {
+    if (!migrated[id] || seenFav.has(id)) return false;
+    seenFav.add(id);
+    return true;
+  });
+}
+
 export function loadState() {
   try {
     const raw = localStorage.getItem(KEY);
@@ -40,12 +80,14 @@ export function loadState() {
       ...parsed,
       catalog: parsed.catalog && typeof parsed.catalog === 'object' ? parsed.catalog : {},
       playlists: Array.isArray(parsed.playlists) ? parsed.playlists : [],
-      favorites: Array.isArray(parsed.favorites) ? parsed.favorites : [],
+      favorites: Array.isArray(parsed.favorites) ? parsed.favorites.slice() : [],
+      onlineFavorites: Array.isArray(parsed.onlineFavorites) ? parsed.onlineFavorites.filter((t) => t && t.id) : [],
       sourceMap: parsed.sourceMap && typeof parsed.sourceMap === 'object' ? parsed.sourceMap : {},
       sourcePrefs: parsed.sourcePrefs && typeof parsed.sourcePrefs === 'object' ? parsed.sourcePrefs : {},
       waveStats: parsed.waveStats && typeof parsed.waveStats === 'object' ? parsed.waveStats : {},
       config: { ...base.config, ...(parsed.config || {}) },
     };
+    migrateLegacyOnline(state);
     return state;
   } catch {
     return defaultState();
@@ -84,6 +126,23 @@ export function mergeImport(state, { tracks = [], playlists = [] } = {}) {
 
 export function toggleFavorite(state, track) {
   if (!track || !track.id) return false;
+  if (!Array.isArray(state.onlineFavorites)) state.onlineFavorites = [];
+  const onlineId = onlineTrackId(track);
+  if (onlineId) {
+    // Online search results never enter the local catalog / wave pool; they
+    // live in onlineFavorites with their provider id intact.
+    const i = state.onlineFavorites.findIndex((t) => t && t.id === onlineId);
+    if (i >= 0) {
+      state.onlineFavorites.splice(i, 1);
+      return false;
+    }
+    state.onlineFavorites.unshift({
+      ...track,
+      id: onlineId,
+      sourceKey: String(track.sourceKey || track.providerId),
+    });
+    return true;
+  }
   addCatalogTrack(state, track);
   const i = state.favorites.indexOf(track.id);
   if (i >= 0) {
@@ -95,7 +154,35 @@ export function toggleFavorite(state, track) {
 }
 
 export function isFavorite(state, id) {
-  return state.favorites.includes(id);
+  if (!id) return false;
+  if (Array.isArray(state.favorites) && state.favorites.includes(id)) return true;
+  return Array.isArray(state.onlineFavorites) && state.onlineFavorites.some((t) => t && t.id === id);
+}
+
+/** Mixed favorites list: catalog favorites in order, then online favorites. */
+export function favoriteTracks(state) {
+  const out = [];
+  const seen = new Set();
+  for (const id of state.favorites || []) {
+    const t = state.catalog && state.catalog[id];
+    if (t && !seen.has(t.id || id)) {
+      out.push(t);
+      seen.add(t.id || id);
+    }
+  }
+  for (const t of state.onlineFavorites || []) {
+    if (t && t.id && !seen.has(t.id)) {
+      out.push(t);
+      seen.add(t.id);
+    }
+  }
+  return out;
+}
+
+export function getTrackById(state, id) {
+  if (!id) return null;
+  if (state.catalog && state.catalog[id]) return state.catalog[id];
+  return (state.onlineFavorites || []).find((t) => t && t.id === id) || null;
 }
 
 export function getSourcePref(state, id) {

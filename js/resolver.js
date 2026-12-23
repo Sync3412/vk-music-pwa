@@ -17,9 +17,25 @@ export function isOnlineTrack(track) {
   );
 }
 
-export function createInternetSearch(api, { now = () => Date.now(), ttlMs = SEARCH_CACHE_TTL_MS, max = 40 } = {}) {
+/** Interleave SoundCloud and YouTube results the way the Windows list does. */
+export function interleaveResults(soundcloud = [], youtube = []) {
+  const sc = Array.isArray(soundcloud) ? soundcloud : [];
+  const yt = Array.isArray(youtube) ? youtube : [];
+  const out = [];
+  const count = Math.max(sc.length, yt.length);
+  for (let i = 0; i < count; i++) {
+    if (i < sc.length) out.push(sc[i]);
+    if (i < yt.length) out.push(yt[i]);
+  }
+  return out;
+}
+
+export function createInternetSearch(
+  api,
+  { now = () => Date.now(), ttlMs = SEARCH_CACHE_TTL_MS, max = 60 } = {}
+) {
   const cache = new Map();
-  return async function searchInternet(query, { limit = SEARCH_LIMIT } = {}) {
+  return async function searchInternet(query, { limit = SEARCH_LIMIT, onPartial = null } = {}) {
     const q = String(query || '')
       .replace(/\s+/g, ' ')
       .trim();
@@ -33,28 +49,75 @@ export function createInternetSearch(api, { now = () => Date.now(), ttlMs = SEAR
     }
     const started = now();
     const errors = {};
-    const [scSettled, ytSettled] = await Promise.allSettled([api.scSearch(q, limit), api.ytSearch(q, limit)]);
-    let soundcloud = [];
-    let youtube = [];
-    if (scSettled.status === 'fulfilled') {
-      soundcloud = Array.isArray(scSettled.value) ? scSettled.value : [];
-    } else {
-      errors.soundcloud = errorText(scSettled.reason);
+    const state = { soundcloud: [], youtube: [] };
+    const snapshot = (partial) => ({
+      query: q,
+      soundcloud: state.soundcloud,
+      youtube: state.youtube,
+      errors: { ...errors },
+      ms: Math.max(0, now() - started),
+      cached: false,
+      partial,
+    });
+    // Render the first provider that answers instead of blocking the list on
+    // the slower one. A throwing UI callback must never break the search.
+    const emitPartial = () => {
+      if (typeof onPartial !== 'function') return;
+      try {
+        onPartial(snapshot(true));
+      } catch {
+        // ignored
+      }
+    };
+
+    let scPromise;
+    try {
+      scPromise = Promise.resolve(api.scSearch(q, limit));
+    } catch (e) {
+      scPromise = Promise.reject(e);
     }
-    if (ytSettled.status === 'fulfilled') {
-      youtube = Array.isArray(ytSettled.value) ? ytSettled.value : [];
-    } else {
-      errors.youtube = errorText(ytSettled.reason);
+    let ytPromise;
+    try {
+      ytPromise = Promise.resolve(api.ytSearch(q, limit));
+    } catch (e) {
+      ytPromise = Promise.reject(e);
     }
+
+    const scDone = scPromise.then(
+      (value) => {
+        state.soundcloud = Array.isArray(value) ? value : [];
+        emitPartial();
+        return state.soundcloud;
+      },
+      (error) => {
+        errors.soundcloud = errorText(error);
+        emitPartial();
+        return [];
+      }
+    );
+    const ytDone = ytPromise.then(
+      (value) => {
+        state.youtube = Array.isArray(value) ? value : [];
+        emitPartial();
+        return state.youtube;
+      },
+      (error) => {
+        errors.youtube = errorText(error);
+        emitPartial();
+        return [];
+      }
+    );
+    await Promise.all([scDone, ytDone]);
+
     const result = {
       query: q,
-      soundcloud,
-      youtube,
+      soundcloud: state.soundcloud,
+      youtube: state.youtube,
       errors,
       ms: Math.max(0, now() - started),
       cached: false,
     };
-    if (soundcloud.length || youtube.length) {
+    if (result.soundcloud.length || result.youtube.length) {
       cache.set(key, { data: result, at: now() });
       if (cache.size > max) cache.delete(cache.keys().next().value);
     }
@@ -87,6 +150,61 @@ async function streamFor(api, provider, providerId) {
 }
 
 /**
+ * Verify a stream URL before handing it to <audio>. /yt/stream and /sc/hls are
+ * same-proxy URLs; a 502 bot-check or dead SoundCloud match must trigger the
+ * resolver's provider fallback immediately, not a MediaError 4 after the player
+ * already switched tracks.
+ */
+export async function probeStream(stream, { timeoutMs = 8000, fetchImpl = null } = {}) {
+  const url = String((stream && stream.url) || '');
+  if (!url) throw new Error('пустой URL потока');
+  const doFetch = fetchImpl || globalThis.fetch;
+  if (typeof doFetch !== 'function') return stream;
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  try {
+    const res = await doFetch(url, {
+      method: 'GET',
+      headers: { range: 'bytes=0-1' },
+      cache: 'no-store',
+      signal: controller ? controller.signal : undefined,
+    });
+    if (res && (res.status === 200 || res.status === 206)) {
+      if (res.body && typeof res.body.cancel === 'function') {
+        try {
+          await res.body.cancel();
+        } catch {
+          // streaming body already consumed / locked
+        }
+      } else if (typeof res.arrayBuffer === 'function') {
+        res.arrayBuffer().catch(() => {});
+      }
+      return stream;
+    }
+    let message = `HTTP ${res ? res.status : '??'}`;
+    try {
+      const text = res && typeof res.text === 'function' ? await res.text() : '';
+      if (text) {
+        try {
+          const data = JSON.parse(text);
+          if (data && data.error) message = String(data.error);
+        } catch {
+          // non-JSON error page: keep HTTP status
+        }
+      }
+    } catch {
+      // ignore body read errors
+    }
+    throw new Error(message);
+  } catch (e) {
+    if (e && e.name === 'AbortError') throw new Error('поток не ответил вовремя');
+    throw e;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+/**
  * Resolve a playable stream for either an online search result (direct) or a
  * catalog track (sourceMap -> SoundCloud -> YouTube, honouring sourcePrefs and
  * skipping providers that just failed).
@@ -94,12 +212,13 @@ async function streamFor(api, provider, providerId) {
 export async function resolveTrackStream(
   api,
   track,
-  { sourceMap = {}, preferredSource = '', skip = [] } = {}
+  { sourceMap = {}, preferredSource = '', skip = [], probe = null } = {}
 ) {
   if (isOnlineTrack(track)) {
     const provider = track.source === 'youtube' ? 'youtube' : 'soundcloud';
     const providerId = String(track.sourceKey || track.providerId);
-    const stream = await streamFor(api, provider, providerId);
+    let stream = await streamFor(api, provider, providerId);
+    if (typeof probe === 'function') stream = await probe(stream);
     return {
       provider,
       providerId,
@@ -111,23 +230,29 @@ export async function resolveTrackStream(
     };
   }
 
-  const result = await resolveCatalogTrack(api, track, { sourceMap, preferredSource, skip });
-  return result;
+  return resolveCatalogTrack(api, track, { sourceMap, preferredSource, skip, probe });
 }
 
 export async function resolveCatalogTrack(
   api,
   track,
-  { sourceMap = {}, preferredSource = '', skip = [] } = {}
+  { sourceMap = {}, preferredSource = '', skip = [], probe = null } = {}
 ) {
   const skipped = skip instanceof Set ? skip : new Set(skip || []);
   const forced = forcedSource(preferredSource);
   const errors = [];
   const cached = sourceMap[track.id];
+  const verify = async (stream) => {
+    if (typeof probe === 'function') return await probe(stream);
+    return stream;
+  };
 
   if (forced && skipped.has(forced)) {
     errors.push(`${forced}: ${sourceLabel(forced)} не сработал`);
   }
+
+  let failedScId = '';
+  let failedYtId = '';
 
   if (cached && cached.providerId) {
     const cachedProvider =
@@ -135,7 +260,8 @@ export async function resolveCatalogTrack(
     const cachedId = String(cached.providerId);
     if (!skipped.has(cachedProvider) && (!forced || cachedProvider === forced)) {
       try {
-        const stream = await streamFor(api, cachedProvider, cachedId);
+        const rawStream = await streamFor(api, cachedProvider, cachedId);
+        const stream = await verify(rawStream);
         return {
           provider: cachedProvider,
           providerId: cachedId,
@@ -147,6 +273,8 @@ export async function resolveCatalogTrack(
         };
       } catch (e) {
         errors.push(`${cachedProvider}: ${errorText(e)}`);
+        if (cachedProvider === 'youtube') failedYtId = cachedId;
+        else failedScId = cachedId;
       }
     }
   }
@@ -157,21 +285,31 @@ export async function resolveCatalogTrack(
   if ((!forced || forced === 'soundcloud') && !skipped.has('soundcloud')) {
     try {
       const results = await api.scSearch(q, SEARCH_LIMIT);
-      const { best, score } = pickBest(track, results, SC_THRESHOLD);
+      const list = Array.isArray(results) ? results : [];
+      const candidates = failedScId
+        ? list.filter((c) => String((c && c.providerId) || '') !== failedScId)
+        : list;
+      const { best, score } = pickBest(track, candidates, SC_THRESHOLD);
       if (best) {
         const providerId = String(best.providerId);
-        const stream = await streamFor(api, 'soundcloud', providerId);
-        return {
-          provider: 'soundcloud',
-          providerId,
-          score,
-          matchTitle: best.title || '',
-          matchArtist: best.artist || '',
-          stream,
-          fromSourceMap: false,
-        };
+        try {
+          const rawStream = await streamFor(api, 'soundcloud', providerId);
+          const stream = await verify(rawStream);
+          return {
+            provider: 'soundcloud',
+            providerId,
+            score,
+            matchTitle: best.title || '',
+            matchArtist: best.artist || '',
+            stream,
+            fromSourceMap: false,
+          };
+        } catch (e) {
+          errors.push(`soundcloud: ${errorText(e)}`);
+        }
+      } else {
+        errors.push('soundcloud: нет совпадения');
       }
-      errors.push('soundcloud: нет совпадения');
     } catch (e) {
       errors.push(`soundcloud: ${errorText(e)}`);
     }
@@ -180,21 +318,29 @@ export async function resolveCatalogTrack(
   if ((!forced || forced === 'youtube') && !skipped.has('youtube')) {
     try {
       const results = await api.ytSearch(q, SEARCH_LIMIT);
-      const { best, score } = pickBest(track, results, YT_THRESHOLD);
+      const list = Array.isArray(results) ? results : [];
+      const candidates = failedYtId ? list.filter((c) => String((c && c.providerId) || '') !== failedYtId) : list;
+      const { best, score } = pickBest(track, candidates, YT_THRESHOLD);
       if (best) {
         const providerId = String(best.providerId);
-        const stream = await streamFor(api, 'youtube', providerId);
-        return {
-          provider: 'youtube',
-          providerId,
-          score,
-          matchTitle: best.title || '',
-          matchArtist: best.artist || '',
-          stream,
-          fromSourceMap: false,
-        };
+        try {
+          const rawStream = await streamFor(api, 'youtube', providerId);
+          const stream = await verify(rawStream);
+          return {
+            provider: 'youtube',
+            providerId,
+            score,
+            matchTitle: best.title || '',
+            matchArtist: best.artist || '',
+            stream,
+            fromSourceMap: false,
+          };
+        } catch (e) {
+          errors.push(`youtube: ${errorText(e)}`);
+        }
+      } else {
+        errors.push('youtube: нет совпадения');
       }
-      errors.push('youtube: нет совпадения');
     } catch (e) {
       errors.push(`youtube: ${errorText(e)}`);
     }

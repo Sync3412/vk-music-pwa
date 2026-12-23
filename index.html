@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <title>VK Music Uncensored</title>
-  <meta name="theme-color" content="#0d0d12">
+  <meta name="theme-color" content="#0b0c10">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -18,32 +18,54 @@
 <body>
   <div id="app">
     <header class="topbar">
-      <div class="brand">VK Music <span>Uncensored</span></div>
+      <div class="brand">
+        <span class="brand-logo" aria-hidden="true">
+          <svg viewBox="0 0 24 24"><path d="M12 3v10.55A4 4 0 1 0 14 17V7h4V3h-6z"/></svg>
+        </span>
+        <span class="brand-text">VK Music <em>Uncensored</em></span>
+      </div>
       <div id="netDot" class="net-dot" title="Прокси"></div>
     </header>
 
     <main id="view">
       <!-- Поиск -->
       <section class="tab" id="view-search">
+        <h1 class="screen-title">Музыка</h1>
         <form id="searchForm" class="search-form" autocomplete="off">
-          <input id="searchInput" type="search" placeholder="Трек, исполнитель…" enterkeyhint="search" />
-          <button id="searchBtn" type="submit">Найти</button>
+          <span class="search-icon" aria-hidden="true">
+            <svg viewBox="0 0 24 24"><path d="M10.5 3a7.5 7.5 0 0 1 5.96 12.05l4.25 4.24a1 1 0 0 1-1.42 1.42l-4.24-4.25A7.5 7.5 0 1 1 10.5 3zm0 2a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z"/></svg>
+          </span>
+          <input id="searchInput" type="search" placeholder="Трек, исполнитель…" enterkeyhint="search" aria-label="Поиск треков" />
+          <button id="searchBtn" class="search-submit" type="submit">Найти</button>
         </form>
-        <div id="searchHint" class="hint">Поиск сразу по SoundCloud и YouTube. Тап по треку — играть, ♥ — в избранное.</div>
+        <div id="searchHint" class="hint search-hint">Поиск сразу по SoundCloud и YouTube. Тап по треку — играть, ♥ — в избранное.</div>
         <div id="searchResults" class="list"></div>
       </section>
 
       <!-- Волна -->
       <section class="tab" id="view-wave" hidden>
-        <div class="wave-card">
+        <div class="wave-hero">
+          <div class="wave-orb wave-orb-a" aria-hidden="true"></div>
+          <div class="wave-orb wave-orb-b" aria-hidden="true"></div>
+          <div class="wave-eyebrow">Персональная подборка</div>
           <div class="wave-title">Моя волна</div>
-          <div id="waveHint" class="hint">Собирается из избранного, каталога и истории прослушиваний. Бесконечная.</div>
+          <div id="waveHint" class="hint wave-hint">Собирается из избранного, каталога и истории прослушиваний. Бесконечная.</div>
           <div class="wave-actions">
-            <button id="wavePlay" class="btn primary">Включить волну</button>
-            <button id="waveRefresh" class="btn">Пересобрать</button>
+            <button id="wavePlay" class="btn primary wave-play">Включить волну</button>
+            <button id="waveRefresh" class="btn glass wave-refresh" type="button" aria-label="Пересобрать волну">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a7 7 0 0 1 6.32 4H16a1 1 0 0 0 0 2h5a1 1 0 0 0 1-1V5a1 1 0 1 0-2 0v1.8A9 9 0 0 0 3.5 9.4a1 1 0 1 0 1.9.6A7 7 0 0 1 12 5zm0 14a7 7 0 0 1-6.32-4H8a1 1 0 0 0 0-2H3a1 1 0 0 0-1 1v5a1 1 0 1 0 2 0v-1.8a9 9 0 0 0 15.5-2.6 1 1 0 1 0-1.9-.6A7 7 0 0 1 12 19z"/></svg>
+            </button>
           </div>
         </div>
+        <div class="section-head">
+          <div class="section-title">В очереди</div>
+        </div>
         <div id="waveList" class="list"></div>
+      </section>
+
+      <!-- Избранное -->
+      <section class="tab" id="view-favorites" hidden>
+        <div id="favoritesRoot"></div>
       </section>
 
       <!-- Каталог -->
@@ -53,12 +75,14 @@
 
       <!-- Настройки -->
       <section class="tab" id="view-settings" hidden>
+        <h1 class="screen-title">Настройки</h1>
+
         <div class="card">
           <h2>Прокси</h2>
           <p class="hint">Адрес Cloudflare Worker. Пусто — локальный сервер <code>/api</code>.</p>
           <div class="row">
             <input id="proxyInput" type="url" placeholder="https://vkmu-proxy.xxx.workers.dev" autocapitalize="off" autocomplete="off" spellcheck="false" />
-            <button id="proxySave" class="btn">Сохранить</button>
+            <button id="proxySave" class="btn primary" type="button">Сохранить</button>
           </div>
           <div id="proxyState" class="status"></div>
         </div>
@@ -68,15 +92,15 @@
           <p class="hint">Только импорт каталога (плейлисты и «Мне нравится»). Звук идёт из SoundCloud.</p>
           <div id="ymStatus" class="status">Не подключён</div>
           <div class="row wrap">
-            <button id="ymLoginBtn" class="btn">Войти по коду</button>
-            <button id="ymImportBtn" class="btn" hidden>Импортировать заново</button>
-            <button id="ymLogoutBtn" class="btn ghost" hidden>Выйти</button>
+            <button id="ymLoginBtn" class="btn primary" type="button">Войти по коду</button>
+            <button id="ymImportBtn" class="btn" type="button" hidden>Импортировать заново</button>
+            <button id="ymLogoutBtn" class="btn ghost" type="button" hidden>Выйти</button>
           </div>
           <div id="ymCodeBox" class="code-box" hidden>
             <div class="hint">Открой <a id="ymLink" href="https://ya.ru/device" target="_blank" rel="noopener">ya.ru/device</a> и введи код:</div>
             <div id="ymCode" class="code"></div>
             <div id="ymPollState" class="status"></div>
-            <button id="ymCancelBtn" class="btn ghost">Отмена</button>
+            <button id="ymCancelBtn" class="btn ghost" type="button">Отмена</button>
           </div>
           <pre id="ymLog" class="log" hidden></pre>
         </div>
@@ -87,8 +111,8 @@
           <div id="vkStatus" class="status">Не подключён</div>
           <div class="row wrap">
             <a id="vkLoginLink" class="btn" href="#" target="_blank" rel="noopener">Войти через VK (старый способ)</a>
-            <button id="vkImportBtn" class="btn" hidden>Импортировать заново</button>
-            <button id="vkLogoutBtn" class="btn ghost" hidden>Выйти</button>
+            <button id="vkImportBtn" class="btn" type="button" hidden>Импортировать заново</button>
+            <button id="vkLogoutBtn" class="btn ghost" type="button" hidden>Выйти</button>
           </div>
           <details class="guide" open>
             <summary>Где взять cookie p и remixsid (Chrome на ПК)</summary>
@@ -128,8 +152,8 @@
         <div class="card">
           <h2>Обслуживание</h2>
           <div class="row wrap">
-            <button id="clearMapBtn" class="btn">Очистить кэш сопоставлений</button>
-            <button id="resetBtn" class="btn ghost danger">Сбросить всё</button>
+            <button id="clearMapBtn" class="btn" type="button">Очистить кэш сопоставлений</button>
+            <button id="resetBtn" class="btn ghost danger" type="button">Сбросить всё</button>
           </div>
           <div id="versionLabel" class="hint"></div>
         </div>
@@ -137,13 +161,19 @@
     </main>
 
     <section id="npSheet" class="np-sheet" role="dialog" aria-modal="true" aria-labelledby="npTitle" hidden>
+      <div id="npBg" class="np-bg" aria-hidden="true"></div>
       <div id="npBackdrop" class="np-backdrop"></div>
       <div class="np-panel">
         <div class="np-head">
+          <button id="npClose" class="icon-btn np-close" type="button" aria-label="Закрыть">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.7 9.3a1 1 0 0 1 1.4-1.4L12 11.8l3.9-3.9a1 1 0 1 1 1.4 1.4L13.4 13.2a2 2 0 0 1-2.8 0L6.7 9.3z"/></svg>
+          </button>
           <div class="np-kicker">Сейчас играет</div>
-          <button id="npClose" class="icon-btn np-close" type="button" aria-label="Закрыть">&#x2715;</button>
+          <span class="np-head-spacer" aria-hidden="true"></span>
         </div>
-        <div id="npCover" class="np-cover"></div>
+        <div class="np-art-wrap">
+          <div id="npCover" class="np-cover">&#9834;</div>
+        </div>
         <div class="np-meta">
           <div id="npTitle" class="np-title">Ничего не играет</div>
           <div id="npArtist" class="np-artist">Выбери трек</div>
@@ -153,9 +183,15 @@
           <div class="np-times"><span id="npTimeCur">0:00</span><span id="npTimeDur">0:00</span></div>
         </div>
         <div class="np-controls">
-          <button id="npPrev" class="np-btn" type="button" aria-label="Предыдущий трек">&#x23EE;</button>
-          <button id="npPlay" class="np-btn play" type="button" aria-label="Играть">&#x25B6;</button>
-          <button id="npNext" class="np-btn" type="button" aria-label="Следующий трек">&#x23ED;</button>
+          <button id="npPrev" class="np-btn" type="button" aria-label="Предыдущий трек">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h2v14H6zm3.5 7L18 5.3v13.4L9.5 12z"/></svg>
+          </button>
+          <button id="npPlay" class="np-btn play" type="button" aria-label="Играть">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.2v13.6c0 .8.9 1.3 1.6.9l10.6-6.8c.6-.4.6-1.3 0-1.7L9.6 4.3C8.9 3.9 8 4.4 8 5.2z"/></svg>
+          </button>
+          <button id="npNext" class="np-btn" type="button" aria-label="Следующий трек">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 5h2v14h-2zM6 5.3v13.4L14.5 12 6 5.3z"/></svg>
+          </button>
         </div>
         <div class="np-actions">
           <button id="npFav" class="np-action" type="button" aria-pressed="false">&#x2661; В избранное</button>
@@ -174,24 +210,46 @@
     <div id="playerBar" class="player-bar">
       <input id="pSeek" class="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Перемотка" />
       <div class="player-row">
-        <div id="pCover" class="p-cover"></div>
+        <div id="pCover" class="p-cover">&#9834;</div>
         <div class="p-meta" title="Открыть плеер">
           <div id="pTitle" class="p-title">Ничего не играет</div>
           <div id="pArtist" class="p-artist">Выбери трек</div>
         </div>
         <div class="p-controls">
-          <button id="pPrev" class="p-btn" aria-label="Назад">&#x23EE;</button>
-          <button id="pPlay" class="p-btn play" aria-label="Играть">&#x25B6;</button>
-          <button id="pNext" class="p-btn" aria-label="Вперёд">&#x23ED;</button>
+          <button id="pPrev" class="p-btn" type="button" aria-label="Назад">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 5h2v14H6zm3.5 7L18 5.3v13.4L9.5 12z"/></svg>
+          </button>
+          <button id="pPlay" class="p-btn play" type="button" aria-label="Играть">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5.2v13.6c0 .8.9 1.3 1.6.9l10.6-6.8c.6-.4.6-1.3 0-1.7L9.6 4.3C8.9 3.9 8 4.4 8 5.2z"/></svg>
+          </button>
+          <button id="pNext" class="p-btn" type="button" aria-label="Вперёд">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16 5h2v14h-2zM6 5.3v13.4L14.5 12 6 5.3z"/></svg>
+          </button>
         </div>
       </div>
     </div>
 
-    <nav id="tabbar" class="tabbar">
-      <button class="tab-btn active" data-tab="search">Поиск</button>
-      <button class="tab-btn" data-tab="wave">Волна</button>
-      <button class="tab-btn" data-tab="catalog">Каталог</button>
-      <button class="tab-btn" data-tab="settings">Настройки</button>
+    <nav id="tabbar" class="tabbar" aria-label="Разделы">
+      <button class="tab-btn active" data-tab="search" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.5 3a7.5 7.5 0 0 1 5.96 12.05l4.25 4.24a1 1 0 0 1-1.42 1.42l-4.24-4.25A7.5 7.5 0 1 1 10.5 3zm0 2a5.5 5.5 0 1 0 0 11 5.5 5.5 0 0 0 0-11z"/></svg>
+        <span>Поиск</span>
+      </button>
+      <button class="tab-btn" data-tab="wave" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12.5c1.4 0 2.1-1.6 3-3.4.9-1.9 1.9-3.6 3.4-3.6 1.6 0 2.3 2.1 3.2 4.6.8 2.1 1.6 4.4 2.8 4.4 1 0 1.5-.9 2-2.1.4-1 .8-1.9 1.6-1.9.8 0 1.4.7 2 1.5l1 1.5-1.6 1.1-.9-1.3c-.3-.4-.4-.5-.5-.5-.2 0-.4.4-.7 1-.6 1.4-1.4 2.7-3 2.7-2.4 0-3.4-2.7-4.3-5.2-.6-1.7-1.2-3.4-1.7-3.4-.4 0-.9.8-1.5 2-1 2.1-2 4.6-4.4 4.6H3v-2z"/></svg>
+        <span>Волна</span>
+      </button>
+      <button class="tab-btn" data-tab="favorites" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.3 4.6 13A4.9 4.9 0 0 1 12 6.5 4.9 4.9 0 0 1 19.4 13L12 20.3z"/></svg>
+        <span>Избранное</span>
+      </button>
+      <button class="tab-btn" data-tab="catalog" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h7v7H4zm9 0h7v7h-7zM4 13h7v7H4zm9 0h7v7h-7z"/></svg>
+        <span>Каталог</span>
+      </button>
+      <button class="tab-btn" data-tab="settings" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10.3 3h3.4l.6 2.3c.5.2 1 .5 1.4.8l2.2-.8 1.7 2.9-1.7 1.6c.1.5.1 1.1 0 1.6l1.7 1.6-1.7 2.9-2.2-.8c-.4.3-.9.6-1.4.8l-.6 2.3h-3.4l-.6-2.3c-.5-.2-1-.5-1.4-.8l-2.2.8-1.7-2.9L6.7 12c-.1-.5-.1-1.1 0-1.6L5 8.8 6.7 5.9l2.2.8c.4-.3.9-.6 1.4-.8L10.3 3zM12 9a3 3 0 1 0 0 6 3 3 0 0 0 0-6z"/></svg>
+        <span>Настройки</span>
+      </button>
     </nav>
 
     <div id="toast" class="toast"></div>
