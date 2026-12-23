@@ -769,6 +769,26 @@ svg {
   flex-wrap: wrap;
 }
 
+.row > .btn {
+  flex: none;
+  white-space: nowrap;
+}
+
+.guide textarea,
+.guide input[type='text'] {
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+  -webkit-appearance: none;
+  appearance: none;
+}
+
 .row > input[type='text'],
 .row > input[type='url'],
 .code-box input[type='text'],
@@ -937,6 +957,7 @@ body.np-open {
   margin: 0 auto;
   padding: calc(env(safe-area-inset-top, 0px) + 10px) 22px calc(env(safe-area-inset-bottom, 0px) + 16px);
   overflow-y: auto;
+  overscroll-behavior: contain;
   -webkit-overflow-scrolling: touch;
 }
 
