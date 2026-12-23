@@ -83,12 +83,20 @@
 
         <div class="card">
           <h2>VK</h2>
-          <p class="hint">Вставь access_token из VK (web_token). Без токена VK-импорт не работает — API не отдаёт cookies браузеру.</p>
-          <textarea id="vkTokenInput" rows="2" placeholder="vk access_token" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+          <p class="hint">Импорт плейлистов, «Моей музыки» и недавних треков (только метаданные). Вход — через OAuth VK.</p>
+          <div id="vkStatus" class="status">Не подключён</div>
           <div class="row wrap">
-            <button id="vkImportBtn" class="btn">Импортировать VK</button>
+            <a id="vkLoginLink" class="btn primary" href="#" target="_blank" rel="noopener">Войти через VK</a>
+            <button id="vkImportBtn" class="btn" hidden>Импортировать заново</button>
+            <button id="vkLogoutBtn" class="btn ghost" hidden>Выйти</button>
           </div>
-          <div id="vkStatus" class="status"></div>
+          <div id="vkCodeBox" class="code-box">
+            <div class="hint">1. Нажми «Войти через VK», войди и разреши доступ.<br>2. Откроется пустая страница — скопируй её адрес из строки браузера (в адресе будет <code>#access_token=…</code>).<br>3. Вставь адрес сюда:</div>
+            <textarea id="vkTokenInput" rows="2" placeholder="https://oauth.vk.com/blank.html#access_token=… или сам токен" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+            <div class="row wrap">
+              <button id="vkTokenApplyBtn" class="btn">Подключить</button>
+            </div>
+          </div>
           <pre id="vkLog" class="log" hidden></pre>
         </div>
 

@@ -47,7 +47,7 @@ CORS: `Access-Control-Allow-Origin: *`, preflight отвечает на `OPTIONS
 ## Ограничения v0.1
 
 - YouTube как fallback отсутствует: `yt-dlp` в браузере не запустить, а `googlevideo`-ссылки привязаны к IP. При необходимости — отдельный релей на ПК/VPS.
-- VK-вход по cookies невозможен из браузера (Safari не отдаёт чужие cookies) — в «Настройках» есть поле для ручного `access_token`.
+- VK-вход по cookies невозможен из браузера (Safari не отдаёт чужие cookies), поэтому в «Настройках → VK» — OAuth implicit flow: «Войти через VK» открывает `oauth.vk.com/authorize?client_id=6287487…&redirect_uri=https://oauth.vk.com/blank.html&response_type=token`. После «Разрешить» VK открывает пустую страницу, её адрес (`#access_token=…`) копируется и вставляется в поле — токен проверяется через `users.get`, затем сразу идёт импорт. Можно вставить и просто сырой `access_token`.
 - Глобальных горячих клавиш на iOS нет; управление — с экрана и с лок-скрина (MediaSession).
 - Установка — только вручную: Safari → «Поделиться» → «На экран Домой».
 

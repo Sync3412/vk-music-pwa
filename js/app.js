@@ -697,11 +697,68 @@ function vkLog(text) {
   pre.scrollTop = pre.scrollHeight;
 }
 
+function vkTokenAlive() {
+  if (!state.config.vkToken) return false;
+  const exp = Number(state.config.vkExpiresAt) || 0;
+  return !exp || exp > Date.now();
+}
+
+function renderVkUI() {
+  const logged = !!state.config.vkToken;
+  const alive = vkTokenAlive();
+  const expired = logged && !alive;
+  $('vkStatus').textContent = logged
+    ? `Подключён${state.config.vkName ? ': ' + state.config.vkName : ''}${expired ? ' · токен истёк, войди заново' : ''}`
+    : 'Не подключён';
+  $('vkStatus').className = 'status' + (logged && alive ? ' ok' : expired ? ' err' : '');
+  $('vkLoginLink').textContent = logged ? 'Войти заново' : 'Войти через VK';
+  $('vkLoginLink').classList.toggle('primary', !logged);
+  $('vkImportBtn').hidden = !logged;
+  $('vkLogoutBtn').hidden = !logged;
+  $('vkCodeBox').hidden = logged && alive;
+}
+
+async function applyVkToken() {
+  const parsed = Vk.parseVkTokenInput($('vkTokenInput').value);
+  if (!parsed) {
+    $('vkStatus').textContent = 'Не похоже ни на адрес с access_token, ни на токен';
+    $('vkStatus').className = 'status err';
+    return;
+  }
+  $('vkTokenApplyBtn').disabled = true;
+  $('vkStatus').textContent = 'Проверяю токен…';
+  $('vkStatus').className = 'status';
+  try {
+    const users = await api.vkCall(parsed.token, 'users.get', { fields: 'photo_100' });
+    const user = Array.isArray(users) ? users[0] : users;
+    if (!user || !user.id) throw new Error('VK не вернул профиль');
+    const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || `id${user.id}`;
+    state.config.vkToken = parsed.token;
+    state.config.vkUid = String(user.id || parsed.userId || '');
+    state.config.vkName = name;
+    state.config.vkExpiresAt = parsed.expiresIn ? Date.now() + parsed.expiresIn * 1000 : 0;
+    persist();
+    $('vkTokenInput').value = '';
+    toast(`VK подключён: ${name}`);
+    renderVkUI();
+    await runVkImport();
+  } catch (e) {
+    $('vkStatus').textContent = 'Токен не подошёл: ' + e.message;
+    $('vkStatus').className = 'status err';
+  } finally {
+    $('vkTokenApplyBtn').disabled = false;
+  }
+}
+
 async function runVkImport() {
   if (vkRunning) return;
-  const token = $('vkTokenInput').value.trim() || state.config.vkToken;
+  let token = state.config.vkToken || '';
   if (!token) {
-    $('vkStatus').textContent = 'Нужен access_token VK';
+    const parsed = Vk.parseVkTokenInput($('vkTokenInput').value);
+    if (parsed) token = parsed.token;
+  }
+  if (!token) {
+    $('vkStatus').textContent = 'Сначала войди через VK или вставь access_token';
     $('vkStatus').className = 'status err';
     return;
   }
@@ -716,20 +773,46 @@ async function runVkImport() {
   try {
     const result = await Vk.importVk(api, token, vkLog);
     Store.mergeImport(state, result);
+    if (result.profile) {
+      state.config.vkUid = state.config.vkUid || String(result.profile.id);
+      state.config.vkName = state.config.vkName || result.profile.name || '';
+    }
     persist();
+    toast('Импорт VK завершён');
+    renderVkUI();
     $('vkStatus').textContent = `Импортировано: ${result.tracks.length} треков, ${result.playlists.length} плейлистов`;
     $('vkStatus').className = 'status ok';
     renderCatalog();
     if (queue.kind !== 'wave') buildWavePreview();
-    toast('Импорт VK завершён');
   } catch (e) {
     vkLog('ОШИБКА: ' + e.message);
-    $('vkStatus').textContent = 'Ошибка импорта: ' + e.message;
-    $('vkStatus').className = 'status err';
+    if (e.code === 5 || e.code === 6) {
+      state.config.vkToken = '';
+      state.config.vkExpiresAt = 0;
+      persist();
+      renderVkUI();
+      $('vkStatus').textContent = 'Токен отклонён VK — войди заново';
+      $('vkStatus').className = 'status err';
+    } else {
+      $('vkStatus').textContent = 'Ошибка импорта: ' + e.message;
+      $('vkStatus').className = 'status err';
+    }
   } finally {
     vkRunning = false;
     $('vkImportBtn').disabled = false;
   }
+}
+
+function vkLogout() {
+  state.config.vkToken = '';
+  state.config.vkUid = '';
+  state.config.vkName = '';
+  state.config.vkExpiresAt = 0;
+  persist();
+  $('vkLog').hidden = true;
+  $('vkLog').textContent = '';
+  $('vkTokenInput').value = '';
+  renderVkUI();
 }
 
 /* ------------------------------------------------------------------ */
@@ -852,7 +935,9 @@ function wireEvents() {
   $('ymCancelBtn').addEventListener('click', cancelYmLogin);
   $('ymImportBtn').addEventListener('click', runYmImport);
   $('ymLogoutBtn').addEventListener('click', ymLogout);
+  $('vkTokenApplyBtn').addEventListener('click', applyVkToken);
   $('vkImportBtn').addEventListener('click', runVkImport);
+  $('vkLogoutBtn').addEventListener('click', vkLogout);
   $('clearMapBtn').addEventListener('click', () => {
     state.sourceMap = {};
     persist();
@@ -871,7 +956,8 @@ function wireEvents() {
 function init() {
   $('versionLabel').textContent = `VK Music Uncensored PWA v${APP_VERSION} · треки играют через SoundCloud HLS`;
   $('proxyInput').value = state.config.proxy || '';
-  $('vkTokenInput').value = state.config.vkToken || '';
+  $('vkLoginLink').href = Vk.vkAuthUrl();
+  renderVkUI();
   renderYmUI();
   if (state.config.volume) player.setVolume(state.config.volume);
   wireEvents();

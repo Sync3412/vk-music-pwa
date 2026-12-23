@@ -15,6 +15,9 @@ const DEFAULTS = {
     yandexUid: '',
     yandexName: '',
     vkToken: '',
+    vkUid: '',
+    vkName: '',
+    vkExpiresAt: 0,
   },
 };
 

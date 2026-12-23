@@ -1,5 +1,50 @@
 // VK import: playlists and likes metadata only; VK stream URLs are discarded.
-// Ported from the desktop app. Token comes from the user (web_token);
+// Ported from the desktop app. The browser cannot read VK session cookies, so the
+// token comes from the OAuth implicit flow (client 6287487, same app the desktop API
+// calls use): after "Allow" VK lands on oauth.vk.com/blank.html#access_token=... and
+// the user pastes that URL back. parseVkTokenInput() accepts the full URL, a raw
+// token, or the web_token string.
+
+export const VK_CLIENT_ID = '6287487';
+export const VK_REDIRECT_URI = 'https://oauth.vk.com/blank.html';
+export const VK_SCOPE = 'audio,offline';
+
+export function vkAuthUrl() {
+  const qs = new URLSearchParams({
+    client_id: VK_CLIENT_ID,
+    scope: VK_SCOPE,
+    redirect_uri: VK_REDIRECT_URI,
+    response_type: 'token',
+    display: 'page',
+    v: '5.282',
+  });
+  return `https://oauth.vk.com/authorize?${qs.toString()}`;
+}
+
+/** Extract token/expiry/user from a pasted blank.html URL or raw token. Returns null if nothing plausible. */
+export function parseVkTokenInput(input) {
+  const raw = String(input ?? '').trim();
+  if (!raw) return null;
+  const m = raw.match(/access_token=([^&#\s]+)/);
+  if (m) {
+    let token = m[1];
+    try {
+      token = decodeURIComponent(token);
+    } catch {
+      // keep raw percent-encoded form; VK tokens are URL-safe anyway
+    }
+    if (token.length < 10) return null;
+    const exp = raw.match(/expires_in=(\d+)/);
+    const uid = raw.match(/user_id=(\d+)/);
+    return {
+      token,
+      expiresIn: exp ? Number(exp[1]) : 0,
+      userId: uid ? uid[1] : '',
+    };
+  }
+  if (!/\s/.test(raw) && raw.length >= 20) return { token: raw, expiresIn: 0, userId: '' };
+  return null;
+}
 
 export class VkError extends Error {
   constructor(message, code) {

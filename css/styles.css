@@ -78,12 +78,18 @@ a { color: var(--accent); }
 
 /* Buttons */
 .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   background: var(--bg3);
   border: 1px solid rgba(255,255,255,0.08);
   border-radius: 12px;
   padding: 10px 14px;
   font-weight: 600;
   font-size: 14px;
+  line-height: 1.2;
+  text-decoration: none;
+  color: var(--text);
   cursor: pointer;
 }
 .btn:active { transform: scale(0.98); }

@@ -17,7 +17,10 @@ async function parseResponse(res) {
     throw err;
   }
   if (data && data.error) {
-    const msg = typeof data.error === 'string' ? data.error : data.error.message || JSON.stringify(data.error);
+    const msg =
+      typeof data.error === 'string'
+        ? data.error
+        : data.error.error_msg || data.error.message || JSON.stringify(data.error);
     const err = new Error(msg);
     throw err;
   }
