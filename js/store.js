@@ -5,7 +5,8 @@ const DEFAULTS = {
   catalog: {}, // id -> track
   playlists: [], // { id, title, source, cover, trackIds: [] }
   favorites: [], // track ids
-  sourceMap: {}, // trackId -> { providerId, score, at }
+  sourceMap: {}, // trackId -> { provider, providerId, score, matchTitle, matchArtist, at }
+  sourcePrefs: {}, // trackId -> 'soundcloud' | 'youtube' (catalog tracks only)
   waveStats: {}, // trackId -> { plays, completions, skips, lastPlayedAt }
   config: {
     proxy: '',
@@ -41,6 +42,7 @@ export function loadState() {
       playlists: Array.isArray(parsed.playlists) ? parsed.playlists : [],
       favorites: Array.isArray(parsed.favorites) ? parsed.favorites : [],
       sourceMap: parsed.sourceMap && typeof parsed.sourceMap === 'object' ? parsed.sourceMap : {},
+      sourcePrefs: parsed.sourcePrefs && typeof parsed.sourcePrefs === 'object' ? parsed.sourcePrefs : {},
       waveStats: parsed.waveStats && typeof parsed.waveStats === 'object' ? parsed.waveStats : {},
       config: { ...base.config, ...(parsed.config || {}) },
     };
@@ -94,6 +96,20 @@ export function toggleFavorite(state, track) {
 
 export function isFavorite(state, id) {
   return state.favorites.includes(id);
+}
+
+export function getSourcePref(state, id) {
+  const pref = state.sourcePrefs && state.sourcePrefs[id];
+  return pref === 'soundcloud' || pref === 'youtube' ? pref : '';
+}
+
+export function setSourcePref(state, id, provider) {
+  if (!state.sourcePrefs || typeof state.sourcePrefs !== 'object') state.sourcePrefs = {};
+  if (provider === 'soundcloud' || provider === 'youtube') state.sourcePrefs[id] = provider;
+  else delete state.sourcePrefs[id];
+  // Mirror Windows CatalogStore.setSourcePref: changing the preference drops
+  // the cached match so the next resolve starts from the chosen source.
+  delete state.sourceMap[id];
 }
 
 export function bumpStats(state, id, field, delta = 1) {

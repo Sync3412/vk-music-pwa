@@ -50,7 +50,14 @@ function json(data, status = 200) {
 }
 
 function fail(message, status = 502) {
-  return json({ error: String(message || 'proxy error').slice(0, 400) }, status);
+  return new Response(JSON.stringify({ error: String(message || 'proxy error').slice(0, 400) }), {
+    status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      ...CORS_HEADERS,
+    },
+  });
 }
 
 async function fetchWithTimeout(url, options = {}, ms = 12000) {
@@ -185,26 +192,245 @@ function pickTranscoding(track) {
   return list.filter((t) => t.url && rank(t) > 0).sort((a, b) => rank(b) - rank(a))[0] || null;
 }
 
-async function handleScStream(url, env) {
-  const id = String(url.searchParams.get('id') || '').trim();
-  if (!/^\d+$/.test(id)) return fail('bad track id', 400);
+const SC_STREAM_HOST_RE = /(^|\.)(soundcloud\.cloud|sndcdn\.com)$/i;
+const scStreamCache = new Map();
+
+function httpError(message, status = 502) {
+  const err = new Error(message);
+  err.status = status;
+  return err;
+}
+
+function base64UrlEncode(value) {
+  const bytes = new TextEncoder().encode(String(value));
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function base64UrlDecode(value) {
+  try {
+    const normalized = String(value || '').replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return '';
+  }
+}
+
+function encodeScSegmentUrl(origin, absoluteUrl) {
+  return `${origin}/sc/seg?u=${base64UrlEncode(absoluteUrl)}`;
+}
+
+// SoundCloud switched delivery to signed HLS (fMP4) playlists. Resolve a track
+// id to the upstream stream and cache the signed URL until shortly before it
+// expires so every playlist/segment request does not hammer the API.
+async function resolveScStream(id, env) {
+  const now = Date.now();
+  const cached = scStreamCache.get(id);
+  if (cached && cached.expiresAt > now + 30000) return cached;
   const track = await scApi(env, `/tracks/${id}`);
-  if (track && track.policy === 'BLOCK') return fail('трек заблокирован SoundCloud', 451);
+  if (!track) throw httpError('трек не найден в SoundCloud', 404);
+  if (track.policy === 'BLOCK') throw httpError('трек заблокирован SoundCloud', 451);
   const transcoding = pickTranscoding(track);
-  if (!transcoding) return fail('нет доступного потока SoundCloud', 404);
+  if (!transcoding) throw httpError('нет доступного потока SoundCloud', 404);
   const cid = await getClientId(env);
   const sep = transcoding.url.includes('?') ? '&' : '?';
   const res = await fetchWithTimeout(`${transcoding.url}${sep}client_id=${encodeURIComponent(cid)}`, {
     headers: { 'user-agent': UA, accept: 'application/json' },
   });
-  if (!res.ok) return fail(`SoundCloud stream HTTP ${res.status}`);
+  if (!res.ok) throw httpError(`SoundCloud stream HTTP ${res.status}`);
   const resolved = await res.json();
-  if (!resolved || !resolved.url) return fail('SoundCloud не вернул URL потока');
-  return json({
+  if (!resolved || !resolved.url) throw httpError('SoundCloud не вернул URL потока');
+  let expiresAt = now + 10 * 60 * 1000;
+  try {
+    const expire = Number(new URL(resolved.url).searchParams.get('expires')) * 1000;
+    if (Number.isFinite(expire) && expire > now) expiresAt = Math.min(expire - 60000, now + 25 * 60 * 1000);
+  } catch {
+    // Non-standard URL: keep the conservative default TTL.
+  }
+  const formatProtocol = String((transcoding.format && transcoding.format.protocol) || '').toLowerCase();
+  const isHls = formatProtocol === 'hls' || /\.m3u8(\?|#|$)/i.test(resolved.url);
+  const entry = {
     url: resolved.url,
-    protocol: (transcoding.format && transcoding.format.protocol) || '',
+    protocol: isHls ? 'hls' : formatProtocol || 'progressive',
     quality: transcoding.quality || '',
-  });
+    expiresAt,
+  };
+  scStreamCache.set(id, entry);
+  if (scStreamCache.size > 256) scStreamCache.delete(scStreamCache.keys().next().value);
+  return entry;
+}
+
+function scIdFromUrl(url) {
+  const id = String(url.searchParams.get('id') || '').trim();
+  return /^\d+$/.test(id) ? id : '';
+}
+
+// Returns a Worker-relative proxy URL instead of the raw CDN URL: RU clients
+// often cannot reach SoundCloud's CDN directly, which surfaced as MediaError 4.
+async function handleScStream(url, env, origin) {
+  const id = scIdFromUrl(url);
+  if (!id) return fail('bad track id', 400);
+  try {
+    const entry = await resolveScStream(id, env);
+    const streamUrl =
+      entry.protocol === 'hls' ? `${origin}/sc/hls?id=${id}` : `${origin}/sc/audio?id=${id}`;
+    return json({ url: streamUrl, protocol: entry.protocol, quality: entry.quality });
+  } catch (e) {
+    return fail(e && e.message ? e.message : e, (e && e.status) || 502);
+  }
+}
+
+function rewriteScPlaylist(text, playlistUrl, origin) {
+  const lines = String(text || '').split(/\r?\n/);
+  const out = [];
+  for (const line of lines) {
+    const trimmed = line.trim();
+    if (!trimmed) {
+      out.push(line);
+      continue;
+    }
+    if (trimmed.startsWith('#')) {
+      out.push(
+        line.replace(/URI="([^"]+)"/g, (match, uri) => {
+          try {
+            return `URI="${encodeScSegmentUrl(origin, new URL(uri, playlistUrl).href)}"`;
+          } catch {
+            return match;
+          }
+        })
+      );
+      continue;
+    }
+    try {
+      out.push(encodeScSegmentUrl(origin, new URL(trimmed, playlistUrl).href));
+    } catch {
+      out.push(line);
+    }
+  }
+  return out.join('\n');
+}
+
+async function handleScHls(request, url, env, origin) {
+  const id = scIdFromUrl(url);
+  if (!id) return fail('bad track id', 400);
+  if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
+  let entry;
+  let upstream;
+  try {
+    entry = await resolveScStream(id, env);
+    upstream = await fetchWithTimeout(entry.url, { headers: { 'user-agent': UA, accept: '*/*' } }, 15000);
+    if (upstream.status === 403 || upstream.status === 404) {
+      if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+      scStreamCache.delete(id);
+      entry = await resolveScStream(id, env);
+      upstream = await fetchWithTimeout(entry.url, { headers: { 'user-agent': UA, accept: '*/*' } }, 15000);
+    }
+  } catch (e) {
+    return fail(e && e.message ? e.message : e, (e && e.status) || 502);
+  }
+  if (!upstream.ok) {
+    if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+    return fail(`SoundCloud HLS HTTP ${upstream.status}`, 502);
+  }
+  const playlist = rewriteScPlaylist(await upstream.text(), entry.url, origin);
+  const headers = {
+    'content-type': 'application/vnd.apple.mpegurl; charset=utf-8',
+    'cache-control': 'no-store',
+    ...CORS_HEADERS,
+  };
+  if (request.method === 'HEAD') return new Response(null, { status: 200, headers });
+  return new Response(playlist, { status: 200, headers });
+}
+
+async function handleScAudio(request, url, env) {
+  const id = scIdFromUrl(url);
+  if (!id) return fail('bad track id', 400);
+  if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
+  const range = request.headers.get('range') || '';
+  const fetchAudio = (entry) => {
+    const headers = { 'user-agent': UA, accept: '*/*' };
+    if (range) headers.range = range;
+    return fetchWithTimeout(entry.url, { headers }, 15000);
+  };
+  let upstream;
+  try {
+    let entry = await resolveScStream(id, env);
+    upstream = await fetchAudio(entry);
+    if (upstream.status === 403 || upstream.status === 404) {
+      if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+      scStreamCache.delete(id);
+      entry = await resolveScStream(id, env);
+      upstream = await fetchAudio(entry);
+    }
+  } catch (e) {
+    return fail(e && e.message ? e.message : e, (e && e.status) || 502);
+  }
+  if (upstream.status !== 200 && upstream.status !== 206) {
+    if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+    return fail(`SoundCloud stream HTTP ${upstream.status}`, 502);
+  }
+  const headers = {
+    'content-type': upstream.headers.get('content-type') || 'audio/mpeg',
+    'accept-ranges': upstream.headers.get('accept-ranges') || 'bytes',
+    'cache-control': 'no-store',
+    ...CORS_HEADERS,
+  };
+  const len = upstream.headers.get('content-length');
+  if (len) headers['content-length'] = len;
+  const cr = upstream.headers.get('content-range');
+  if (cr) headers['content-range'] = cr;
+  if (request.method === 'HEAD') {
+    if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+    return new Response(null, { status: upstream.status, headers });
+  }
+  return new Response(upstream.body, { status: upstream.status, headers });
+}
+
+async function handleScSeg(request, url) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
+  const decoded = base64UrlDecode(url.searchParams.get('u') || '');
+  if (!decoded) return fail('bad segment', 400);
+  let target;
+  try {
+    target = new URL(decoded);
+  } catch {
+    return fail('bad segment url', 400);
+  }
+  if (target.protocol !== 'https:' || !SC_STREAM_HOST_RE.test(target.hostname)) {
+    return fail('segment host not allowed', 403);
+  }
+  const headers = { 'user-agent': UA, accept: '*/*' };
+  const range = request.headers.get('range');
+  if (range) headers.range = range;
+  let upstream;
+  try {
+    upstream = await fetchWithTimeout(target.href, { headers }, 20000);
+  } catch (e) {
+    return fail(`SoundCloud segment: ${e && e.message ? e.message : e}`, 502);
+  }
+  if (upstream.status !== 200 && upstream.status !== 206) {
+    if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+    return fail(`SoundCloud segment HTTP ${upstream.status}`, 502);
+  }
+  const outHeaders = {
+    'content-type': upstream.headers.get('content-type') || 'application/octet-stream',
+    'accept-ranges': 'bytes',
+    'cache-control': 'public, max-age=3600',
+    ...CORS_HEADERS,
+  };
+  const len = upstream.headers.get('content-length');
+  if (len) outHeaders['content-length'] = len;
+  const cr = upstream.headers.get('content-range');
+  if (cr) outHeaders['content-range'] = cr;
+  if (request.method === 'HEAD') {
+    if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+    return new Response(null, { status: upstream.status, headers: outHeaders });
+  }
+  return new Response(upstream.body, { status: upstream.status, headers: outHeaders });
 }
 
 function randomDeviceId() {
@@ -778,95 +1004,108 @@ function ytAudioRank(format) {
   return 0;
 }
 
+const YT_PROFILE_ROUNDS = 2;
+
 async function ytResolveAudio(videoId) {
   const cached = ytAudioCache.get(videoId);
   if (cached && cached.expiresAt > Date.now() + 60000) return cached;
   const errors = [];
-  for (const profile of YT_PROFILES) {
-    try {
-      const res = await ytPost(
-        YT_PLAYER_URL,
-        {
-          context: { client: ytClient(profile) },
-          videoId,
-          contentCheckOk: true,
-          racyCheckOk: true,
-        },
-        {
-          'user-agent': profile.ua,
-          'x-youtube-client-name': String(profile.clientId),
-          'x-youtube-client-version': profile.version,
+  for (let round = 0; round < YT_PROFILE_ROUNDS; round++) {
+    // YouTube's bot check hits Cloudflare egress in bursts; a second pass a
+    // moment later, starting from a different client, usually goes through.
+    if (round > 0) await new Promise((resolve) => setTimeout(resolve, 300 * round));
+    const offset = round % YT_PROFILES.length;
+    const profiles = YT_PROFILES.slice(offset).concat(YT_PROFILES.slice(0, offset));
+    let hardRejected = 0;
+    for (const profile of profiles) {
+      try {
+        const res = await ytPost(
+          YT_PLAYER_URL,
+          {
+            context: { client: ytClient(profile) },
+            videoId,
+            contentCheckOk: true,
+            racyCheckOk: true,
+          },
+          {
+            'user-agent': profile.ua,
+            'x-youtube-client-name': String(profile.clientId),
+            'x-youtube-client-version': profile.version,
+          }
+        );
+        if (!res.ok) {
+          errors.push(`${profile.name}: HTTP ${res.status}`);
+          continue;
         }
-      );
-      if (!res.ok) {
-        errors.push(`${profile.name}: HTTP ${res.status}`);
-        continue;
-      }
-      const data = await res.json();
-      const playability = (data && data.playabilityStatus) || {};
-      if (String(playability.status || '') !== 'OK') {
-        errors.push(`${profile.name}: ${playability.status || 'no status'} ${playability.reason || ''}`.trim());
-        continue;
-      }
-      const streaming = (data && data.streamingData) || {};
-      const formats = [
-        ...(Array.isArray(streaming.adaptiveFormats) ? streaming.adaptiveFormats : []),
-        ...(Array.isArray(streaming.formats) ? streaming.formats : []),
-      ];
-      const ranked = formats
-        .filter((f) => f && typeof f.url === 'string' && f.url.startsWith('https://') && ytAudioRank(f) > 0)
-        .sort((a, b) => ytAudioRank(b) - ytAudioRank(a));
-      if (!ranked.length) {
-        errors.push(`${profile.name}: нет прямого аудио-потока (форматов ${formats.length})`);
-        continue;
-      }
-      for (const format of ranked.slice(0, 3)) {
-        // Probe the URL from this Worker's egress before handing it back.
-        let probe;
-        try {
-          probe = await fetchWithTimeout(
-            format.url,
-            {
-              method: 'GET',
-              headers: {
-                'user-agent': profile.ua,
-                referer: 'https://www.youtube.com/',
-                origin: 'https://www.youtube.com',
-                range: 'bytes=0-1',
+        const data = await res.json();
+        const playability = (data && data.playabilityStatus) || {};
+        const status = String(playability.status || '');
+        if (status !== 'OK') {
+          if (status === 'UNPLAYABLE' || status === 'ERROR') hardRejected++;
+          errors.push(`${profile.name}: ${status || 'no status'} ${playability.reason || ''}`.trim());
+          continue;
+        }
+        const streaming = (data && data.streamingData) || {};
+        const formats = [
+          ...(Array.isArray(streaming.adaptiveFormats) ? streaming.adaptiveFormats : []),
+          ...(Array.isArray(streaming.formats) ? streaming.formats : []),
+        ];
+        const ranked = formats
+          .filter((f) => f && typeof f.url === 'string' && f.url.startsWith('https://') && ytAudioRank(f) > 0)
+          .sort((a, b) => ytAudioRank(b) - ytAudioRank(a));
+        if (!ranked.length) {
+          errors.push(`${profile.name}: нет прямого аудио-потока (форматов ${formats.length})`);
+          continue;
+        }
+        for (const format of ranked.slice(0, 3)) {
+          // Probe the URL from this Worker's egress before handing it back.
+          let probe;
+          try {
+            probe = await fetchWithTimeout(
+              format.url,
+              {
+                method: 'GET',
+                headers: {
+                  'user-agent': profile.ua,
+                  referer: 'https://www.youtube.com/',
+                  origin: 'https://www.youtube.com',
+                  range: 'bytes=0-1',
+                },
               },
-            },
-            8000
-          );
-        } catch {
-          continue;
+              8000
+            );
+          } catch {
+            continue;
+          }
+          const ok = probe.status === 200 || probe.status === 206;
+          if (probe.body && probe.body.cancel) probe.body.cancel().catch(() => {});
+          if (!ok) {
+            errors.push(`${profile.name}: формат ${format.itag} HTTP ${probe.status}`);
+            continue;
+          }
+          const expire = Number(new URL(format.url).searchParams.get('expire')) * 1000;
+          const entry = {
+            url: format.url,
+            mimeType: String(format.mimeType || 'audio/mp4'),
+            ua: profile.ua,
+            profile: profile.name,
+            itag: format.itag,
+            expiresAt: Math.min(
+              expire > Date.now() ? expire : Date.now() + 30 * 60 * 1000,
+              Date.now() + 30 * 60 * 1000
+            ),
+          };
+          ytAudioCache.set(videoId, entry);
+          if (ytAudioCache.size > 128) ytAudioCache.delete(ytAudioCache.keys().next().value);
+          return entry;
         }
-        const ok = probe.status === 200 || probe.status === 206;
-        if (probe.body && probe.body.cancel) probe.body.cancel().catch(() => {});
-        if (!ok) {
-          errors.push(`${profile.name}: формат ${format.itag} HTTP ${probe.status}`);
-          continue;
-        }
-        const expire = Number(new URL(format.url).searchParams.get('expire')) * 1000;
-        const entry = {
-          url: format.url,
-          mimeType: String(format.mimeType || 'audio/mp4'),
-          ua: profile.ua,
-          profile: profile.name,
-          itag: format.itag,
-          expiresAt: Math.min(
-            expire > Date.now() ? expire : Date.now() + 30 * 60 * 1000,
-            Date.now() + 30 * 60 * 1000
-          ),
-        };
-        ytAudioCache.set(videoId, entry);
-        if (ytAudioCache.size > 128) ytAudioCache.delete(ytAudioCache.keys().next().value);
-        return entry;
+      } catch (e) {
+        errors.push(`${profile.name}: ${e && e.message ? e.message : e}`);
       }
-    } catch (e) {
-      errors.push(`${profile.name}: ${e && e.message ? e.message : e}`);
     }
+    if (hardRejected >= profiles.length) break;
   }
-  const err = new Error(`YouTube: не удалось получить аудио (${errors.slice(-4).join('; ')})`);
+  const err = new Error(`YouTube: не удалось получить аудио (${errors.slice(-8).join('; ')})`);
   err.status = 502;
   throw err;
 }
@@ -928,7 +1167,10 @@ export async function handle(request, env = {}) {
   try {
     if (url.pathname === '/health') return json({ ok: true, ts: Date.now() });
     if (url.pathname === '/sc/search') return await handleScSearch(url, env);
-    if (url.pathname === '/sc/stream') return await handleScStream(url, env);
+    if (url.pathname === '/sc/stream') return await handleScStream(url, env, url.origin);
+    if (url.pathname === '/sc/hls') return await handleScHls(request, url, env, url.origin);
+    if (url.pathname === '/sc/audio') return await handleScAudio(request, url, env);
+    if (url.pathname === '/sc/seg') return await handleScSeg(request, url);
     if (url.pathname === '/ym/device' && request.method === 'POST') return await handleYmDevice();
     if (url.pathname === '/ym/token' && request.method === 'POST') return await handleYmToken(request);
     if (url.pathname.startsWith('/ym/api/')) return await handleYmApi(request, url);
@@ -944,4 +1186,10 @@ export async function handle(request, env = {}) {
   }
 }
 
-export const __test__ = { pickTranscoding, pickCover };
+export const __test__ = {
+  pickTranscoding,
+  pickCover,
+  rewriteScPlaylist,
+  base64UrlEncode,
+  base64UrlDecode,
+};

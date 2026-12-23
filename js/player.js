@@ -168,17 +168,28 @@ export class Player {
    */
   load(stream, track, { autoplay = true } = {}) {
     this.destroyHls();
-    this._currentUrl = stream.url;
+    const url = String((stream && stream.url) || '');
+    this._currentUrl = url;
     this._wantPlay = autoplay;
     this.setMediaSession(track);
 
-    const useHlsJs = !this.nativeHls && window.Hls && window.Hls.isSupported();
+    // Only HLS playlists go through hls.js. Progressive streams (mp3, the
+    // /yt/stream audio/mp4 proxy) must be assigned to the audio element
+    // directly; feeding them to hls.js fails the manifest parse and surfaces
+    // as MediaError 4 on Chrome.
+    const isHls = !!(stream && (stream.protocol === 'hls' || /\.m3u8(\?|#|$)/i.test(url)));
+    const useHlsJs =
+      isHls &&
+      !this.nativeHls &&
+      typeof window !== 'undefined' &&
+      window.Hls &&
+      window.Hls.isSupported();
     if (useHlsJs) {
       const Hls = window.Hls;
       const hls = new Hls({ enableWorker: true, maxBufferLength: 30, backBufferLength: 30 });
       this.hls = hls;
       hls.on(Hls.Events.MEDIA_ATTACHED, () => {
-        hls.loadSource(stream.url);
+        hls.loadSource(url);
       });
       hls.on(Hls.Events.MANIFEST_PARSED, () => {
         if (this._wantPlay) {
@@ -201,7 +212,7 @@ export class Player {
       });
       hls.attachMedia(this.audio);
     } else {
-      this.audio.src = stream.url;
+      this.audio.src = url;
       try {
         this.audio.load();
       } catch {

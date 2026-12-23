@@ -86,4 +86,56 @@ try {
   if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
 }
 
+// Transport selection: progressive streams must bypass hls.js and go straight
+// to the audio element; only real HLS playlists use hls.js when native HLS is
+// unavailable.
+{
+  const hlsInstances = [];
+  class FakeHls {
+    static isSupported() {
+      return true;
+    }
+    static get Events() {
+      return { MEDIA_ATTACHED: 'attached', MANIFEST_PARSED: 'parsed', ERROR: 'error' };
+    }
+    static get ErrorTypes() {
+      return { NETWORK_ERROR: 'network' };
+    }
+    constructor() {
+      hlsInstances.push(this);
+      this.handlers = {};
+    }
+    on(evt, fn) {
+      this.handlers[evt] = fn;
+    }
+    attachMedia(el) {
+      this.media = el;
+      if (this.handlers.attached) this.handlers.attached();
+    }
+    loadSource(url) {
+      this.source = url;
+    }
+    destroy() {}
+  }
+  const hadWindow = Object.prototype.hasOwnProperty.call(globalThis, 'window');
+  const prevWindow = globalThis.window;
+  Object.defineProperty(globalThis, 'Audio', { value: FakeAudio, configurable: true });
+  Object.defineProperty(globalThis, 'window', { value: { Hls: FakeHls }, configurable: true });
+  try {
+    const p = new Player({});
+    p.load({ url: 'https://proxy.test/yt/stream?id=x', protocol: 'http' }, { title: 'Progressive' });
+    assert.equal(hlsInstances.length, 0, 'progressive stream must not be routed to hls.js');
+    assert.equal(p.audio.src, 'https://proxy.test/yt/stream?id=x');
+
+    p.load({ url: 'https://proxy.test/sc/hls?id=1', protocol: 'hls' }, { title: 'HLS' });
+    assert.equal(hlsInstances.length, 1, 'HLS stream should use hls.js when native HLS is absent');
+    assert.equal(hlsInstances[0].source, 'https://proxy.test/sc/hls?id=1');
+    assert.equal(hlsInstances[0].media, p.audio);
+  } finally {
+    Object.defineProperty(globalThis, 'Audio', { value: originalAudio, configurable: true });
+    if (hadWindow) Object.defineProperty(globalThis, 'window', { value: prevWindow, configurable: true });
+    else delete globalThis.window;
+  }
+}
+
 console.log('player.test.mjs: PASS');

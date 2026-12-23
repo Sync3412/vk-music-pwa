@@ -1,6 +1,6 @@
 // Static shell cache only. API calls and audio streams always go to the network:
 // SoundCloud stream URLs expire within minutes, so caching them would only break playback.
-const CACHE = 'vkmu-pwa-v6';
+const CACHE = 'vkmu-pwa-v8';
 const PRECACHE = [
   './',
   './index.html',
@@ -9,6 +9,7 @@ const PRECACHE = [
   './js/api.js',
   './js/config.js',
   './js/player.js',
+  './js/resolver.js',
   './js/score.js',
   './js/store.js',
   './js/wave.js',
