@@ -1,0 +1,315 @@
+// Shared request handler for Cloudflare Worker and local Node dev server.
+// Uses only Web-standard APIs (fetch, Request, Response) so both runtimes execute
+// the exact same proxy code.
+
+const UA =
+  'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
+const SC_API = 'https://api-v2.soundcloud.com';
+// Public web client id; refreshed by scraping soundcloud.com when it stops working.
+const FALLBACK_SC_CLIENT_ID = 'wWpjnJprPZHR7iMxKjkXiVEcOEGPrC6t';
+
+const YM_CLIENT_ID = '23cabbbdc6cd418abb4b39c32c41195d';
+const YM_CLIENT_SECRET = '53bc75238f0c4d08a118e51fe9203300';
+const YM_OAUTH = 'https://oauth.yandex.ru';
+const YM_API = 'https://api.music.yandex.net';
+const YM_HEADERS = {
+  'user-agent': 'Yandex-Music-API',
+  'x-yandex-music-client': 'YandexMusicAndroid/24023621',
+  accept: 'application/json',
+};
+
+const VK_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0';
+const VK_API = 'https://api.vk.ru/method/';
+
+const CORS_HEADERS = {
+  'access-control-allow-origin': '*',
+  'access-control-allow-methods': 'GET, POST, OPTIONS',
+  'access-control-allow-headers': 'content-type, x-ym-token, authorization',
+  'access-control-max-age': '86400',
+};
+
+const scClientCache = { id: '', at: 0 };
+
+function json(data, status = 200) {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+  });
+}
+
+function fail(message, status = 502) {
+  return json({ error: String(message || 'proxy error').slice(0, 400) }, status);
+}
+
+async function fetchWithTimeout(url, options = {}, ms = 12000) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), ms);
+  try {
+    return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function scrapeSoundCloudClientId() {
+  const home = await fetchWithTimeout('https://soundcloud.com/', {
+    headers: { 'user-agent': UA, 'accept-language': 'ru-RU,ru;q=0.9,en;q=0.8' },
+  });
+  if (!home.ok) throw new Error(`soundcloud.com HTTP ${home.status}`);
+  const html = await home.text();
+  const scripts = [...html.matchAll(/src="(https:\/\/a-v2\.sndcdn\.com\/assets\/[^"]+\.js)"/g)].map((m) => m[1]);
+  if (!scripts.length) {
+    for (const m of html.matchAll(/"(https?:\/\/[^"]+sndcdn\.com\/assets\/[^"]+\.js)"/g)) scripts.push(m[1]);
+  }
+  const unique = [...new Set(scripts)].slice(0, 40);
+  for (let i = 0; i < unique.length; i += 6) {
+    const batch = unique.slice(i, i + 6);
+    const texts = await Promise.all(
+      batch.map(async (url) => {
+        try {
+          const r = await fetchWithTimeout(url, { headers: { 'user-agent': UA } }, 9000);
+          return r.ok ? await r.text() : '';
+        } catch {
+          return '';
+        }
+      })
+    );
+    for (const js of texts) {
+      const m = js.match(/client_id["']?\s*[:=]\s*["']([A-Za-z0-9]{20,})["']/);
+      if (m) return m[1];
+    }
+  }
+  return null;
+}
+
+async function getClientId(env, force = false) {
+  const ttl = 6 * 3600 * 1000;
+  if (!force && scClientCache.id && Date.now() - scClientCache.at < ttl) return scClientCache.id;
+  try {
+    const found = await scrapeSoundCloudClientId();
+    if (found) {
+      scClientCache.id = found;
+      scClientCache.at = Date.now();
+      return found;
+    }
+  } catch {
+    // Scraper may fail from datacenter IPs; fall through to the pinned id.
+  }
+  if (env && env.SC_CLIENT_ID) return env.SC_CLIENT_ID;
+  if (scClientCache.id) return scClientCache.id;
+  return FALLBACK_SC_CLIENT_ID;
+}
+
+async function scApi(env, pathAndQuery) {
+  let cid = await getClientId(env);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const sep = pathAndQuery.includes('?') ? '&' : '?';
+    const res = await fetchWithTimeout(`${SC_API}${pathAndQuery}${sep}client_id=${encodeURIComponent(cid)}`, {
+      headers: { 'user-agent': UA, accept: 'application/json' },
+    });
+    if ((res.status === 401 || res.status === 403) && attempt === 0) {
+      cid = await getClientId(env, true);
+      continue;
+    }
+    if (!res.ok) throw new Error(`SoundCloud HTTP ${res.status}`);
+    return res.json();
+  }
+  throw new Error('SoundCloud: не удалось авторизовать client_id');
+}
+
+function pickCover(track) {
+  let cover = String(track.artwork_url || (track.user && track.user.avatar_url) || '');
+  if (cover.startsWith('http://')) cover = `https://${cover.slice(7)}`;
+  // artwork_url is 100px "large"; swap to 500px for phone screens.
+  cover = cover.replace(/-(large|t500x500|small|badge|tiny)\.(jpg|png|webp)$/i, '-t500x500.$2');
+  return /^https:\/\//i.test(cover) ? cover : '';
+}
+
+async function handleScSearch(url, env) {
+  const q = String(url.searchParams.get('q') || '').trim();
+  if (q.length < 2) return json({ collection: [], query: q });
+  const lim = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+  const data = await scApi(env, `/search/tracks?q=${encodeURIComponent(q)}&limit=${lim}&app_locale=ru`);
+  const raw = Array.isArray(data.collection) ? data.collection : [];
+  const seen = new Set();
+  const collection = [];
+  for (const t of raw) {
+    if (!t || !t.id) continue;
+    const id = String(t.id);
+    if (seen.has(id)) continue;
+    if (t.streamable === false || t.policy === 'BLOCK') continue;
+    seen.add(id);
+    const sec = Number(t.duration) || 0;
+    collection.push({
+      provider: 'soundcloud',
+      providerId: id,
+      title: String(t.title || ''),
+      artist: String((t.user && (t.user.username || t.user.full_name)) || ''),
+      durationSec: sec > 0 ? Math.round(sec / 1000) : 0,
+      cover: pickCover(t),
+      permalink: String(t.permalink_url || ''),
+      streamable: true,
+    });
+    if (collection.length >= lim) break;
+  }
+  return json({ collection, query: q });
+}
+
+function pickTranscoding(track) {
+  const list = track && track.media && Array.isArray(track.media.transcodings) ? track.media.transcodings.slice() : [];
+  const mime = (t) => String((t.format && t.format.mime_type) || '');
+  const proto = (t) => String((t.format && t.format.protocol) || '');
+  const quality = (t) => String(t.quality || '');
+  const rank = (t) => {
+    const p = proto(t);
+    const m = mime(t);
+    // iOS Safari plays HLS natively; desktop uses hls.js. Progressive mp3 works everywhere.
+    if (p === 'progressive' && /mpeg/.test(m)) return 100;
+    if (p === 'progressive') return 90;
+    if (p === 'hls' && /mp4/.test(m)) return 80 + (quality(t) === 'sq' ? 5 : quality(t) === 'hq' ? 3 : 0);
+    if (p === 'hls' && /mpeg/.test(m)) return 60;
+    return 0;
+  };
+  return list.filter((t) => t.url && rank(t) > 0).sort((a, b) => rank(b) - rank(a))[0] || null;
+}
+
+async function handleScStream(url, env) {
+  const id = String(url.searchParams.get('id') || '').trim();
+  if (!/^\d+$/.test(id)) return fail('bad track id', 400);
+  const track = await scApi(env, `/tracks/${id}`);
+  if (track && track.policy === 'BLOCK') return fail('трек заблокирован SoundCloud', 451);
+  const transcoding = pickTranscoding(track);
+  if (!transcoding) return fail('нет доступного потока SoundCloud', 404);
+  const cid = await getClientId(env);
+  const sep = transcoding.url.includes('?') ? '&' : '?';
+  const res = await fetchWithTimeout(`${transcoding.url}${sep}client_id=${encodeURIComponent(cid)}`, {
+    headers: { 'user-agent': UA, accept: 'application/json' },
+  });
+  if (!res.ok) return fail(`SoundCloud stream HTTP ${res.status}`);
+  const resolved = await res.json();
+  if (!resolved || !resolved.url) return fail('SoundCloud не вернул URL потока');
+  return json({
+    url: resolved.url,
+    protocol: (transcoding.format && transcoding.format.protocol) || '',
+    quality: transcoding.quality || '',
+  });
+}
+
+function randomDeviceId() {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
+  let out = '';
+  for (let i = 0; i < 10; i++) out += chars[Math.floor(Math.random() * chars.length)];
+  return out;
+}
+
+async function readBodyText(request) {
+  try {
+    return await request.text();
+  } catch {
+    return '';
+  }
+}
+
+async function handleYmDevice() {
+  const body = new URLSearchParams({
+    device_id: randomDeviceId(),
+    device_name: 'VK Music Uncensored PWA',
+    client_id: YM_CLIENT_ID,
+    client_secret: YM_CLIENT_SECRET,
+  });
+  const res = await fetchWithTimeout(`${YM_OAUTH}/device/code`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body,
+  });
+  const text = await res.text();
+  return new Response(text, { status: res.status, headers: { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS } });
+}
+
+async function handleYmToken(request) {
+  const raw = await readBodyText(request);
+  let deviceCode = '';
+  try {
+    deviceCode = JSON.parse(raw).device_code || '';
+  } catch {
+    deviceCode = new URLSearchParams(raw).get('device_code') || '';
+  }
+  if (!deviceCode) return json({ error: 'missing device_code' }, 400);
+  const body = new URLSearchParams({
+    grant_type: 'device_code',
+    code: deviceCode,
+    client_id: YM_CLIENT_ID,
+    client_secret: YM_CLIENT_SECRET,
+  });
+  const res = await fetchWithTimeout(`${YM_OAUTH}/token`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/x-www-form-urlencoded' },
+    body,
+  });
+  const text = await res.text();
+  return new Response(text, { status: 200, headers: { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS } });
+}
+
+async function handleYmApi(request, url) {
+  const token = request.headers.get('x-ym-token') || '';
+  if (!token) return fail('missing x-ym-token', 401);
+  // /ym/api/users/123/likes/tracks -> https://api.music.yandex.net/users/123/likes/tracks
+  const path = url.pathname.replace(/^\/ym\/api/, '') || '/';
+  const target = `${YM_API}${path}${url.search}`;
+  const headers = { ...YM_HEADERS, authorization: `OAuth ${token}` };
+  let body;
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    const raw = await readBodyText(request);
+    const ct = request.headers.get('content-type') || '';
+    if (raw) body = raw;
+    if (ct) headers['content-type'] = ct;
+  }
+  const res = await fetchWithTimeout(target, { method: request.method, headers, body }, 25000);
+  const text = await res.text();
+  return new Response(text, {
+    status: res.status,
+    headers: { 'content-type': res.headers.get('content-type') || 'application/json; charset=utf-8', ...CORS_HEADERS },
+  });
+}
+
+async function handleVk(request, url) {
+  const legacy = url.pathname.startsWith('/vklegacy/');
+  const method = url.pathname.replace(/^\/vklegacy\//, '').replace(/^\/vk\//, '').replace(/[^a-zA-Z0-9._]/g, '');
+  if (!method) return fail('missing method', 400);
+  // Everything after /vk/method is a query string with API params (including access_token).
+  const qs = url.search.startsWith('?') ? url.search : '';
+  const target = `${legacy ? 'https://api.vk.com/method/' : VK_API}${method}${qs}`;
+  const headers = { 'user-agent': VK_WEB_UA, accept: 'application/json' };
+  let body;
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    body = await readBodyText(request);
+    if (body) headers['content-type'] = request.headers.get('content-type') || 'application/x-www-form-urlencoded';
+  }
+  const res = await fetchWithTimeout(target, { method: request.method, headers, body }, 25000);
+  const text = await res.text();
+  return new Response(text, {
+    status: res.status,
+    headers: { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS },
+  });
+}
+
+export async function handle(request, env = {}) {
+  const url = new URL(request.url);
+  if (request.method === 'OPTIONS') {
+    return new Response(null, { status: 204, headers: CORS_HEADERS });
+  }
+  try {
+    if (url.pathname === '/health') return json({ ok: true, ts: Date.now() });
+    if (url.pathname === '/sc/search') return await handleScSearch(url, env);
+    if (url.pathname === '/sc/stream') return await handleScStream(url, env);
+    if (url.pathname === '/ym/device' && request.method === 'POST') return await handleYmDevice();
+    if (url.pathname === '/ym/token' && request.method === 'POST') return await handleYmToken(request);
+    if (url.pathname.startsWith('/ym/api/')) return await handleYmApi(request, url);
+    if (url.pathname.startsWith('/vk/') || url.pathname.startsWith('/vklegacy/')) return await handleVk(request, url);
+    return fail('not found', 404);
+  } catch (e) {
+    return fail(e && e.message ? e.message : e, 502);
+  }
+}
+
+export const __test__ = { pickTranscoding, pickCover };

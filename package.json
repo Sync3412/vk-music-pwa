@@ -1,0 +1,12 @@
+{
+  "name": "vk-music-pwa",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "PWA-порт VK Music Uncensored: каталог из VK/Яндекса, звук из SoundCloud, установка на iPhone через GitHub Pages",
+  "scripts": {
+    "start": "node server.mjs --lan",
+    "start:local": "node server.mjs",
+    "test": "node tests/score.test.mjs && node tests/wave.test.mjs"
+  }
+}

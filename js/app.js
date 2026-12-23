@@ -1,0 +1,892 @@
+import { Api } from './api.js';
+import * as Store from './store.js';
+import { pickBest, artistScore } from './score.js';
+import { buildWave } from './wave.js';
+import { Player } from './player.js';
+import { APP_VERSION } from './config.js';
+import * as Yandex from './yandex.js';
+import * as Vk from './vk.js';
+
+const $ = (id) => document.getElementById(id);
+const esc = (s) =>
+  String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const fmtTime = (sec) => {
+  const s = Math.max(0, Math.floor(Number(sec) || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;
+};
+
+let state = Store.loadState();
+const api = new Api(() => state.config.proxy);
+const persist = () => Store.saveState(state);
+
+/* ------------------------------------------------------------------ */
+/*  Toast                                                              */
+/* ------------------------------------------------------------------ */
+let toastTimer = null;
+function toast(msg, ms = 2600) {
+  const el = $('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), ms);
+}
+
+function setNet(ok) {
+  const dot = $('netDot');
+  dot.classList.toggle('ok', !!ok);
+  dot.classList.toggle('bad', ok === false);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Player + queue                                                     */
+/* ------------------------------------------------------------------ */
+let currentTrack = null;
+let playToken = 0;
+let loading = false;
+let prefetch = { trackId: '', stream: null };
+let queue = { tracks: [], index: -1, kind: 'search' };
+let waveQueue = [];
+let waveExtending = false;
+let searchResults = [];
+let catalogView = { playlistId: null };
+let catalogTracks = [];
+
+const player = new Player({
+  onPlay: () => { loading = false; syncPlayBtn(); },
+  onPause: () => syncPlayBtn(),
+  onWaiting: (w) => { loading = !!w && !!currentTrack; syncPlayBtn(); },
+  onTime: (time, dur) => onTimeUpdate(time, dur),
+  onDuration: () => {},
+  onEnded: () => onTrackEnded(),
+  onError: (err) => {
+    loading = false;
+    syncPlayBtn();
+    if (err && err.name === 'NotAllowedError') {
+      toast('Нажми Play ещё раз — iOS требует жест', 2600);
+      return;
+    }
+    toast('Ошибка потока: ' + (err && err.message ? err.message : err), 4000);
+  },
+  onNext: () => manualNext(),
+  onPrev: () => manualPrev(),
+});
+
+function syncPlayBtn() {
+  const btn = $('pPlay');
+  if (loading) btn.textContent = '\u2026';
+  else btn.textContent = player.paused ? '\u25B6' : '\u23F8';
+}
+
+function setSeekPct(pct) {
+  $('pSeek').style.setProperty('--seek-pct', `${Math.max(0, Math.min(100, pct))}%`);
+}
+
+let seekDragging = false;
+function onTimeUpdate(time, dur) {
+  if (seekDragging) return;
+  const total = Number(dur) || (currentTrack ? (currentTrack.durationMs || 0) / 1000 : 0);
+  const ratio = total > 0 ? Math.min(1, Math.max(0, time / total)) : 0;
+  $('pSeek').value = String(Math.round(ratio * 1000));
+  setSeekPct(ratio * 100);
+}
+
+function updatePlayerBar(track, { isLoading = false } = {}) {
+  loading = isLoading;
+  if (!track) return;
+  $('pTitle').textContent = track.title || 'Без названия';
+  $('pArtist').textContent = isLoading ? 'Загрузка…' : track.artist || '';
+  $('pCover').style.backgroundImage = track.cover ? `url("${String(track.cover).replace(/"/g, '%22')}")` : '';
+  $('pSeek').value = '0';
+  setSeekPct(0);
+  syncPlayBtn();
+  highlightCurrent();
+}
+
+function highlightCurrent() {
+  document.querySelectorAll('.row-item[data-track-id]').forEach((el) => {
+    el.classList.toggle('current', !!currentTrack && el.getAttribute('data-track-id') === currentTrack.id);
+  });
+}
+
+function trackFromSearch(r) {
+  return {
+    id: `sc:${r.providerId}`,
+    source: 'soundcloud',
+    sourceKey: String(r.providerId),
+    title: r.title || '',
+    artist: r.artist || '',
+    album: '',
+    durationMs: (Number(r.durationSec) || 0) * 1000,
+    cover: r.cover || '',
+    permalink: r.permalink || '',
+  };
+}
+
+/** Resolve a SoundCloud stream for any track (online or catalog). */
+async function getStream(track) {
+  let providerId = '';
+  if (track.source === 'soundcloud' && track.sourceKey) providerId = String(track.sourceKey);
+  if (!providerId) {
+    const mapped = state.sourceMap[track.id];
+    if (mapped && mapped.providerId) providerId = String(mapped.providerId);
+  }
+  if (!providerId) {
+    const q = `${track.artist || ''} ${track.title || ''}`.trim();
+    if (q.length < 2) throw new Error('пустое название трека');
+    const results = await api.scSearch(q, 20);
+    const { best, score } = pickBest(track, results, 0.72);
+    if (!best) throw new Error(`не найдено на SoundCloud (лучший матч ${Number(score).toFixed(2)})`);
+    providerId = String(best.providerId);
+    state.sourceMap[track.id] = { providerId, score, at: Date.now() };
+    persist();
+  } else if (!state.sourceMap[track.id] || state.sourceMap[track.id].providerId !== providerId) {
+    state.sourceMap[track.id] = { providerId, score: track.source === 'soundcloud' ? 1 : state.sourceMap[track.id]?.score || 0, at: Date.now() };
+    persist();
+  }
+  setNet(true);
+  return api.scStream(providerId);
+}
+
+function prefetchNext() {
+  if (queue.index < 0) return;
+  const next = queue.tracks[queue.index + 1];
+  if (!next || next.id === currentTrack?.id) return;
+  if (prefetch.trackId === next.id) return;
+  prefetch = { trackId: next.id, stream: null };
+  getStream(next)
+    .then((stream) => {
+      if (prefetch.trackId === next.id) prefetch.stream = stream;
+    })
+    .catch(() => {
+      if (prefetch.trackId === next.id) prefetch = { trackId: '', stream: null };
+    });
+}
+
+async function playQueue(index, { userGesture = false } = {}) {
+  if (index < 0 || index >= queue.tracks.length) return;
+  if (userGesture) player.unlock();
+  const token = ++playToken;
+  queue.index = index;
+  const track = queue.tracks[index];
+  currentTrack = track;
+
+  // stats
+  const st = state.waveStats[track.id] || { plays: 0, completions: 0, skips: 0, lastPlayedAt: 0 };
+  st.plays = (st.plays || 0) + 1;
+  st.lastPlayedAt = Date.now();
+  state.waveStats[track.id] = st;
+  persist();
+
+  const ready = prefetch.trackId === track.id && prefetch.stream ? prefetch.stream : null;
+  prefetch = { trackId: '', stream: null };
+  updatePlayerBar(track, { isLoading: !ready });
+  renderWave();
+
+  try {
+    const stream = ready || (await getStream(track));
+    if (token !== playToken) return;
+    prefetch = { trackId: '', stream: null };
+    updatePlayerBar(track, { isLoading: false });
+    player.load(stream, track);
+    setMediaMeta(track);
+    prefetchNext();
+  } catch (e) {
+    if (token !== playToken) return;
+    setNet(false);
+    loading = false;
+    syncPlayBtn();
+    $('pArtist').textContent = 'Не удалось запустить';
+    toast('Не удалось запустить: ' + e.message, 4200);
+  }
+}
+
+function setMediaMeta(track) {
+  player.setMediaSession(track);
+}
+
+function markSkipIfEarly() {
+  if (!currentTrack) return;
+  const dur = player.duration || (currentTrack.durationMs || 0) / 1000;
+  if (dur > 20 && player.currentTime < dur - 5) {
+    Store.bumpStats(state, currentTrack.id, 'skips');
+    persist();
+  }
+}
+
+async function onTrackEnded() {
+  if (currentTrack) {
+    Store.bumpStats(state, currentTrack.id, 'completions');
+    persist();
+  }
+  await advance(1, true);
+}
+
+async function advance(delta, fromEnded) {
+  if (!queue.tracks.length) return;
+  if (queue.kind === 'wave') await ensureWaveQueue();
+  let next = queue.index + delta;
+  if (next >= queue.tracks.length) {
+    if (queue.kind === 'wave') {
+      await ensureWaveQueue(true);
+      next = queue.index + delta;
+    }
+    if (next >= queue.tracks.length) {
+      player.stop();
+      currentTrack = null;
+      $('pTitle').textContent = 'Очередь закончилась';
+      $('pArtist').textContent = 'Выбери трек';
+      syncPlayBtn();
+      return;
+    }
+  }
+  if (next < 0) {
+    player.seek(0);
+    return;
+  }
+  await playQueue(next, { userGesture: false });
+}
+
+function manualNext() {
+  markSkipIfEarly();
+  advance(1, false);
+}
+
+function manualPrev() {
+  if (player.currentTime > 3) {
+    player.seek(0);
+    return;
+  }
+  advance(-1, false);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Wave                                                               */
+/* ------------------------------------------------------------------ */
+function waveData() {
+  return {
+    tracks: state.catalog,
+    favorites: state.favorites,
+    playlists: state.playlists,
+    waveStats: state.waveStats,
+  };
+}
+
+async function discoverForWave() {
+  const all = Object.values(state.catalog).filter((t) => t && t.artist);
+  if (!all.length) return [];
+  const seeds = state.favorites.map((id) => state.catalog[id]).filter((t) => t && t.artist && t.source !== 'soundcloud');
+  const pool = seeds.length ? seeds : all;
+  const seed = pool[Math.floor(Math.random() * pool.length)];
+  const res = await api.scSearch(seed.artist, 15);
+  const known = new Set();
+  for (const id of Object.keys(state.catalog)) if (id.startsWith('sc:')) known.add(id.slice(3));
+  for (const m of Object.values(state.sourceMap)) if (m && m.providerId) known.add(String(m.providerId));
+  const out = [];
+  for (const r of res) {
+    if (!r.providerId || known.has(String(r.providerId))) continue;
+    if (artistScore(seed.artist, r.artist) < 0.6) continue;
+    out.push(trackFromSearch(r));
+    if (out.length >= 2) break;
+  }
+  for (const t of out) Store.addCatalogTrack(state, t);
+  if (out.length) persist();
+  return out;
+}
+
+function newWaveBatch(count, excludeIds) {
+  const ids = buildWave(waveData(), { count, exclude: excludeIds });
+  return ids.map((id) => state.catalog[id]).filter(Boolean).map((t) => ({ ...t }));
+}
+
+function buildWavePreview(count = 20) {
+  if (queue.kind === 'wave' && queue.tracks.length) return;
+  waveQueue = newWaveBatch(count, []);
+  $('waveHint').textContent = waveQueue.length
+    ? 'Листай — волна бесконечная, по пути подтянет похожие треки из SoundCloud.'
+    : 'Каталог пуст: добавь треки в избранное, найди их в поиске или импортируй плейлисты в настройках.';
+  renderWave();
+}
+
+function renderWave() {
+  const list = queue.kind === 'wave' && queue.tracks.length ? queue.tracks : waveQueue;
+  $('waveList').innerHTML = list
+    .map((t, i) => {
+      const cur = queue.kind === 'wave' && i === queue.index;
+      return rowHtml(t, i, { current: cur, durationSec: (t.durationMs || 0) / 1000 });
+    })
+    .join('');
+  highlightCurrent();
+  $('wavePlay').textContent = queue.kind === 'wave' && !player.paused ? 'Играет' : 'Включить волну';
+}
+
+async function ensureWaveQueue(force = false) {
+  if (queue.kind !== 'wave' || waveExtending) return;
+  const ahead = queue.tracks.length - queue.index;
+  if (!force && ahead >= 6) return;
+  waveExtending = true;
+  try {
+    const exclude = queue.tracks.slice(Math.max(0, queue.index - 12)).map((t) => t.id);
+    const local = newWaveBatch(12, exclude);
+    const seen = new Set(queue.tracks.map((t) => t.id));
+    for (const t of local) if (!seen.has(t.id)) queue.tracks.push(t);
+    waveQueue = queue.tracks;
+    renderWave();
+    const discovered = await discoverForWave().catch(() => []);
+    const seenNow = new Set(queue.tracks.map((t) => t.id));
+    let added = 0;
+    for (const t of discovered) {
+      if (!seenNow.has(t.id)) {
+        queue.tracks.push(t);
+        seenNow.add(t.id);
+        added++;
+      }
+    }
+    if (added) {
+      waveQueue = queue.tracks;
+      renderWave();
+      prefetchNext();
+    }
+  } finally {
+    waveExtending = false;
+  }
+}
+
+async function playWaveFrom(index = 0, { userGesture = false } = {}) {
+  if (userGesture) player.unlock();
+  if (queue.kind !== 'wave') {
+    if (!waveQueue.length) buildWavePreview();
+    if (!waveQueue.length) {
+      toast('Каталог пуст — добавь треки или импортируй плейлисты');
+      return;
+    }
+    queue = { tracks: waveQueue.slice(), index: -1, kind: 'wave' };
+  }
+  await playQueue(index, { userGesture });
+  ensureWaveQueue();
+}
+
+function refreshWaveStart() {
+  queue = { tracks: [], index: -1, kind: 'wave' };
+  waveQueue = newWaveBatch(20, []);
+  if (!waveQueue.length) buildWavePreview();
+  else renderWave();
+  if (waveQueue.length) {
+    queue.tracks = waveQueue.slice();
+    playQueue(0, { userGesture: true });
+    ensureWaveQueue();
+  } else {
+    buildWavePreview();
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Rendering: rows                                                    */
+/* ------------------------------------------------------------------ */
+function coverHtml(cover, cls = '') {
+  if (cover) {
+    const url = String(cover).replace(/"/g, '%22');
+    return `<div class="cover ${cls}" style="background-image:url('${url}')"></div>`;
+  }
+  return `<div class="cover ${cls}">\u266A</div>`;
+}
+
+function rowHtml(track, idx, { current = false, durationSec = null, cover = null } = {}) {
+  const dur = durationSec !== null ? durationSec : (track.durationMs || 0) / 1000;
+  const fav = Store.isFavorite(state, track.id);
+  return `<div class="row-item${current ? ' current' : ''}" data-idx="${idx}" data-track-id="${esc(track.id)}">
+    ${coverHtml(cover !== null ? cover : track.cover)}
+    <div class="meta">
+      <div class="t-title">${esc(track.title || 'Без названия')}</div>
+      <div class="t-sub">${esc(track.artist || '')}</div>
+    </div>
+    ${dur > 0 ? `<div class="t-dur">${fmtTime(dur)}</div>` : ''}
+    <button class="icon-btn${fav ? ' fav' : ''}" data-act="fav" data-idx="${idx}" aria-label="В избранное">\u2665</button>
+  </div>`;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Search                                                             */
+/* ------------------------------------------------------------------ */
+function renderSearch() {
+  $('searchResults').innerHTML = searchResults.map((t, i) => rowHtml(t, i)).join('');
+  highlightCurrent();
+}
+
+async function doSearch(ev) {
+  if (ev) ev.preventDefault();
+  const q = $('searchInput').value.trim();
+  if (q.length < 2) {
+    toast('Введи хотя бы 2 символа');
+    return;
+  }
+  $('searchBtn').disabled = true;
+  $('searchHint').textContent = 'Ищу в SoundCloud…';
+  try {
+    const res = await api.scSearch(q, 25);
+    searchResults = res.map(trackFromSearch);
+    renderSearch();
+    $('searchHint').textContent = searchResults.length
+      ? `Найдено: ${searchResults.length}. Тап — играть, ♥ — в избранное.`
+      : 'Ничего не нашлось';
+    setNet(true);
+  } catch (e) {
+    $('searchHint').textContent = 'Ошибка поиска: ' + e.message;
+    setNet(false);
+  } finally {
+    $('searchBtn').disabled = false;
+  }
+}
+
+function playFromSearch(idx) {
+  if (!searchResults[idx]) return;
+  queue = { tracks: searchResults.slice(), index: idx, kind: 'search' };
+  playQueue(idx, { userGesture: true });
+}
+
+/* ------------------------------------------------------------------ */
+/*  Catalog                                                            */
+/* ------------------------------------------------------------------ */
+function getPlaylist(id) {
+  if (id === '_fav') {
+    return {
+      id: '_fav',
+      title: '\u2665 Избранное',
+      source: 'local',
+      cover: state.favorites.length ? state.catalog[state.favorites[0]]?.cover || '' : '',
+      trackIds: state.favorites,
+    };
+  }
+  return state.playlists.find((p) => p.id === id) || null;
+}
+
+function allPlaylists() {
+  const list = state.playlists.slice();
+  const favIds = state.favorites;
+  if (favIds.length) {
+    list.unshift({
+      id: '_fav',
+      title: '\u2665 Избранное',
+      source: 'local',
+      cover: state.catalog[favIds[0]]?.cover || '',
+      trackIds: favIds,
+    });
+  }
+  return list;
+}
+
+function renderCatalog() {
+  const root = $('catalogRoot');
+  if (catalogView.playlistId) {
+    const pl = getPlaylist(catalogView.playlistId);
+    if (!pl) {
+      catalogView = { playlistId: null };
+      return renderCatalog();
+    }
+    catalogTracks = pl.trackIds.map((id) => state.catalog[id]).filter(Boolean);
+    const rows = catalogTracks
+      .map((t, i) => rowHtml(t, i, { cover: t.cover || pl.cover || '' }))
+      .join('');
+    root.innerHTML = `
+      <button class="btn ghost back-btn" data-act="back">\u2190 Назад</button>
+      <div class="section-title">${esc(pl.title)} <span class="t-dur">${catalogTracks.length}</span></div>
+      <div class="row wrap" style="margin:0 0 10px">
+        <button class="btn primary" data-act="playAll" ${catalogTracks.length ? '' : 'disabled'}>\u25B6 Играть всё</button>
+      </div>
+      <div class="list" id="catalogTracks">${rows || '<div class="empty">В плейлисте нет треков</div>'}</div>`;
+    highlightCurrent();
+    return;
+  }
+
+  const playlists = allPlaylists();
+  if (!playlists.length) {
+    root.innerHTML = `<div class="empty">Каталог пуст.<br>Импортируй плейлисты VK или Яндекса в «Настройках»<br>или добавь треки из поиска в избранное.</div>`;
+    return;
+  }
+  root.innerHTML =
+    `<div class="section-title">Плейлисты <span class="t-dur">${playlists.length}</span></div>` +
+    playlists
+      .map((p) => {
+        const cover = p.cover || state.catalog[p.trackIds?.[0]]?.cover || '';
+        return `<div class="playlist-item" data-playlist="${esc(p.id)}">
+          ${coverHtml(cover, 'big')}
+          <div class="meta">
+            <div class="t-title">${esc(p.title)}</div>
+            <div class="t-sub">${(p.trackIds || []).length} треков${p.source === 'yandex' ? ' · Яндекс' : p.source === 'vk' ? ' · VK' : ''}</div>
+          </div>
+          <div class="t-dur">\u203A</div>
+        </div>`;
+      })
+      .join('');
+}
+
+function openPlaylist(id) {
+  catalogView = { playlistId: id };
+  renderCatalog();
+  window.scrollTo(0, 0);
+}
+
+function playCatalogAt(idx) {
+  if (!catalogTracks[idx]) return;
+  queue = { tracks: catalogTracks.slice(), index: idx, kind: 'playlist', playlistId: catalogView.playlistId };
+  playQueue(idx, { userGesture: true });
+}
+
+/* ------------------------------------------------------------------ */
+/*  Favorites                                                          */
+/* ------------------------------------------------------------------ */
+function toggleFavTrack(track) {
+  if (!track) return;
+  const on = Store.toggleFavorite(state, track);
+  persist();
+  toast(on ? 'Добавлено в избранное' : 'Убрано из избранного', 1500);
+  renderSearch();
+  renderCatalog();
+  renderWave();
+  if (queue.kind !== 'wave') buildWavePreview();
+}
+
+/* ------------------------------------------------------------------ */
+/*  Settings                                                           */
+/* ------------------------------------------------------------------ */
+async function checkHealth() {
+  const st = $('proxyState');
+  try {
+    await api.health();
+    setNet(true);
+    st.textContent = `Прокси отвечает: ${api.base()}`;
+    st.className = 'status ok';
+    return true;
+  } catch (e) {
+    setNet(false);
+    st.textContent = `Прокси недоступен: ${e.message}`;
+    st.className = 'status err';
+    return false;
+  }
+}
+
+function saveProxy() {
+  state.config.proxy = $('proxyInput').value.trim().replace(/\/+$/, '');
+  persist();
+  checkHealth();
+}
+
+/* --- Yandex --- */
+let ymPollTimer = null;
+let ymRunning = false;
+
+function renderYmUI() {
+  const logged = !!state.config.yandexToken;
+  $('ymStatus').textContent = logged
+    ? `Подключён${state.config.yandexName ? ': ' + state.config.yandexName : ''}`
+    : 'Не подключён';
+  $('ymStatus').className = 'status' + (logged ? ' ok' : '');
+  $('ymLoginBtn').hidden = logged;
+  $('ymImportBtn').hidden = !logged;
+  $('ymLogoutBtn').hidden = !logged;
+}
+
+function ymLog(text) {
+  const pre = $('ymLog');
+  pre.hidden = false;
+  pre.textContent += (pre.textContent ? '\n' : '') + text;
+  pre.scrollTop = pre.scrollHeight;
+}
+
+async function ymLogin() {
+  clearTimeout(ymPollTimer);
+  try {
+    const auth = await Yandex.startDeviceAuth(api);
+    $('ymCode').textContent = auth.userCode;
+    $('ymLink').href = auth.verificationUrl;
+    $('ymCodeBox').hidden = false;
+    $('ymPollState').textContent = 'Жду подтверждения на сайте Яндекса…';
+    $('ymPollState').className = 'status';
+    const deadline = Date.now() + auth.expiresIn * 1000;
+    const interval = Math.max(2, auth.interval) * 1000;
+    const poll = async () => {
+      if (Date.now() > deadline) {
+        $('ymCodeBox').hidden = true;
+        $('ymStatus').textContent = 'Код истёк, попробуй снова';
+        $('ymStatus').className = 'status err';
+        return;
+      }
+      try {
+        const res = await Yandex.pollDeviceAuth(api, auth.deviceCode);
+        if (res.pending) {
+          ymPollTimer = setTimeout(poll, interval);
+          return;
+        }
+        state.config.yandexToken = res.token;
+        state.config.yandexRefresh = res.refreshToken || '';
+        persist();
+        $('ymCodeBox').hidden = true;
+        toast('Яндекс подключён');
+        renderYmUI();
+        await runYmImport();
+      } catch (e) {
+        $('ymPollState').textContent = 'Ошибка: ' + e.message;
+        $('ymPollState').className = 'status err';
+      }
+    };
+    poll();
+  } catch (e) {
+    $('ymStatus').textContent = 'Ошибка входа: ' + e.message;
+    $('ymStatus').className = 'status err';
+  }
+}
+
+function cancelYmLogin() {
+  clearTimeout(ymPollTimer);
+  $('ymCodeBox').hidden = true;
+}
+
+async function runYmImport() {
+  if (ymRunning) return;
+  if (!state.config.yandexToken) return;
+  ymRunning = true;
+  $('ymLog').hidden = false;
+  $('ymLog').textContent = '';
+  $('ymImportBtn').disabled = true;
+  $('ymStatus').textContent = 'Импортирую…';
+  $('ymStatus').className = 'status';
+  try {
+    const result = await Yandex.importYandex(api, state.config.yandexToken, ymLog);
+    Store.mergeImport(state, result);
+    if (result.profile) {
+      state.config.yandexUid = String(result.profile.id);
+      state.config.yandexName = result.profile.name || '';
+    }
+    persist();
+    $('ymStatus').textContent = `Импортировано: ${result.tracks.length} треков, ${result.playlists.length} плейлистов`;
+    $('ymStatus').className = 'status ok';
+    renderYmUI();
+    $('ymStatus').textContent = `Импортировано: ${result.tracks.length} треков, ${result.playlists.length} плейлистов`;
+    $('ymStatus').className = 'status ok';
+    renderCatalog();
+    if (queue.kind !== 'wave') buildWavePreview();
+    toast('Импорт Яндекса завершён');
+  } catch (e) {
+    ymLog('ОШИБКА: ' + e.message);
+    $('ymStatus').textContent = 'Ошибка импорта: ' + e.message;
+    $('ymStatus').className = 'status err';
+  } finally {
+    ymRunning = false;
+    $('ymImportBtn').disabled = false;
+  }
+}
+
+function ymLogout() {
+  cancelYmLogin();
+  state.config.yandexToken = '';
+  state.config.yandexRefresh = '';
+  state.config.yandexUid = '';
+  state.config.yandexName = '';
+  persist();
+  $('ymLog').hidden = true;
+  $('ymLog').textContent = '';
+  renderYmUI();
+}
+
+/* --- VK --- */
+let vkRunning = false;
+
+function vkLog(text) {
+  const pre = $('vkLog');
+  pre.hidden = false;
+  pre.textContent += (pre.textContent ? '\n' : '') + text;
+  pre.scrollTop = pre.scrollHeight;
+}
+
+async function runVkImport() {
+  if (vkRunning) return;
+  const token = $('vkTokenInput').value.trim() || state.config.vkToken;
+  if (!token) {
+    $('vkStatus').textContent = 'Нужен access_token VK';
+    $('vkStatus').className = 'status err';
+    return;
+  }
+  vkRunning = true;
+  state.config.vkToken = token;
+  persist();
+  $('vkLog').hidden = false;
+  $('vkLog').textContent = '';
+  $('vkImportBtn').disabled = true;
+  $('vkStatus').textContent = 'Импортирую VK…';
+  $('vkStatus').className = 'status';
+  try {
+    const result = await Vk.importVk(api, token, vkLog);
+    Store.mergeImport(state, result);
+    persist();
+    $('vkStatus').textContent = `Импортировано: ${result.tracks.length} треков, ${result.playlists.length} плейлистов`;
+    $('vkStatus').className = 'status ok';
+    renderCatalog();
+    if (queue.kind !== 'wave') buildWavePreview();
+    toast('Импорт VK завершён');
+  } catch (e) {
+    vkLog('ОШИБКА: ' + e.message);
+    $('vkStatus').textContent = 'Ошибка импорта: ' + e.message;
+    $('vkStatus').className = 'status err';
+  } finally {
+    vkRunning = false;
+    $('vkImportBtn').disabled = false;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Tabs + wiring                                                      */
+/* ------------------------------------------------------------------ */
+function setTab(name) {
+  document.querySelectorAll('.tab').forEach((sec) => {
+    sec.hidden = sec.id !== `view-${name}`;
+  });
+  document.querySelectorAll('.tab-btn').forEach((btn) => {
+    btn.classList.toggle('active', btn.dataset.tab === name);
+  });
+  if (name === 'catalog') renderCatalog();
+  if (name === 'wave') renderWave();
+  if (name === 'settings') checkHealth();
+}
+
+function wireEvents() {
+  // tabs
+  $('tabbar').addEventListener('click', (e) => {
+    const btn = e.target.closest('.tab-btn');
+    if (btn) setTab(btn.dataset.tab);
+  });
+
+  // search
+  $('searchForm').addEventListener('submit', doSearch);
+  $('searchResults').addEventListener('click', (e) => {
+    const favBtn = e.target.closest('[data-act="fav"]');
+    const row = e.target.closest('.row-item');
+    if (!row) return;
+    const idx = Number(row.dataset.idx);
+    if (favBtn) {
+      toggleFavTrack(searchResults[idx]);
+      return;
+    }
+    playFromSearch(idx);
+  });
+
+  // wave
+  $('wavePlay').addEventListener('click', () => {
+    if (queue.kind === 'wave' && currentTrack) {
+      player.toggle();
+      return;
+    }
+    playWaveFrom(0, { userGesture: true });
+  });
+  $('waveRefresh').addEventListener('click', refreshWaveStart);
+  $('waveList').addEventListener('click', (e) => {
+    const favBtn = e.target.closest('[data-act="fav"]');
+    const row = e.target.closest('.row-item');
+    if (!row) return;
+    const idx = Number(row.dataset.idx);
+    const list = queue.kind === 'wave' && queue.tracks.length ? queue.tracks : waveQueue;
+    if (favBtn) {
+      toggleFavTrack(list[idx]);
+      return;
+    }
+    if (queue.kind === 'wave' && queue.tracks.length) {
+      playQueue(idx, { userGesture: true });
+    } else {
+      playWaveFrom(idx, { userGesture: true });
+    }
+  });
+
+  // catalog
+  $('catalogRoot').addEventListener('click', (e) => {
+    const plItem = e.target.closest('[data-playlist]');
+    if (plItem) {
+      openPlaylist(plItem.dataset.playlist);
+      return;
+    }
+    const back = e.target.closest('[data-act="back"]');
+    if (back) {
+      catalogView = { playlistId: null };
+      renderCatalog();
+      return;
+    }
+    const playAll = e.target.closest('[data-act="playAll"]');
+    if (playAll) {
+      if (catalogTracks.length) playCatalogAt(0);
+      return;
+    }
+    const favBtn = e.target.closest('[data-act="fav"]');
+    const row = e.target.closest('.row-item');
+    if (row) {
+      const idx = Number(row.dataset.idx);
+      if (favBtn) {
+        toggleFavTrack(catalogTracks[idx]);
+        return;
+      }
+      playCatalogAt(idx);
+    }
+  });
+
+  // player
+  $('pPlay').addEventListener('click', () => {
+    if (!currentTrack) {
+      toast('Сначала выбери трек');
+      return;
+    }
+    player.unlock();
+    player.toggle();
+  });
+  $('pNext').addEventListener('click', manualNext);
+  $('pPrev').addEventListener('click', manualPrev);
+  const seek = $('pSeek');
+  seek.addEventListener('input', () => {
+    seekDragging = true;
+    setSeekPct(Number(seek.value) / 10);
+  });
+  seek.addEventListener('change', () => {
+    seekDragging = false;
+    const dur = player.duration || (currentTrack ? (currentTrack.durationMs || 0) / 1000 : 0);
+    player.seek((Number(seek.value) / 1000) * dur);
+  });
+
+  // settings
+  $('proxySave').addEventListener('click', saveProxy);
+  $('ymLoginBtn').addEventListener('click', ymLogin);
+  $('ymCancelBtn').addEventListener('click', cancelYmLogin);
+  $('ymImportBtn').addEventListener('click', runYmImport);
+  $('ymLogoutBtn').addEventListener('click', ymLogout);
+  $('vkImportBtn').addEventListener('click', runVkImport);
+  $('clearMapBtn').addEventListener('click', () => {
+    state.sourceMap = {};
+    persist();
+    toast('Кэш сопоставлений очищен');
+  });
+  $('resetBtn').addEventListener('click', () => {
+    if (!window.confirm('Сбросить каталог, плейлисты, избранное, токены и настройки?')) return;
+    localStorage.removeItem('vkmu_pwa_v1');
+    location.reload();
+  });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') syncPlayBtn();
+  });
+}
+
+function init() {
+  $('versionLabel').textContent = `VK Music Uncensored PWA v${APP_VERSION} · треки играют через SoundCloud HLS`;
+  $('proxyInput').value = state.config.proxy || '';
+  $('vkTokenInput').value = state.config.vkToken || '';
+  renderYmUI();
+  if (state.config.volume) player.setVolume(state.config.volume);
+  wireEvents();
+  player.setupMediaSession();
+  syncPlayBtn();
+  setTab('search');
+  renderYmUI();
+  checkHealth();
+  buildWavePreview();
+
+  if ('serviceWorker' in navigator) {
+    window.addEventListener('load', () => {
+      navigator.serviceWorker.register('./sw.js').catch(() => {});
+    });
+  }
+}
+
+init();

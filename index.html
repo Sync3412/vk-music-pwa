@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>VK Music Uncensored</title>
+  <meta name="theme-color" content="#0d0d12">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="VK Music">
+  <meta name="format-detection" content="telephone=no">
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
+  <link rel="icon" href="./icons/icon-192.png">
+  <link rel="stylesheet" href="./css/styles.css">
+</head>
+<body>
+  <div id="app">
+    <header class="topbar">
+      <div class="brand">VK Music <span>Uncensored</span></div>
+      <div id="netDot" class="net-dot" title="Прокси"></div>
+    </header>
+
+    <main id="view">
+      <!-- Поиск -->
+      <section class="tab" id="view-search">
+        <form id="searchForm" class="search-form" autocomplete="off">
+          <input id="searchInput" type="search" placeholder="Трек, исполнитель…" enterkeyhint="search" />
+          <button id="searchBtn" type="submit">Найти</button>
+        </form>
+        <div id="searchHint" class="hint">Поиск по SoundCloud. Нажми на трек — заиграет сразу, без VK и Яндекса.</div>
+        <div id="searchResults" class="list"></div>
+      </section>
+
+      <!-- Волна -->
+      <section class="tab" id="view-wave" hidden>
+        <div class="wave-card">
+          <div class="wave-title">Моя волна</div>
+          <div id="waveHint" class="hint">Собирается из избранного, каталога и истории прослушиваний. Бесконечная.</div>
+          <div class="wave-actions">
+            <button id="wavePlay" class="btn primary">Включить волну</button>
+            <button id="waveRefresh" class="btn">Пересобрать</button>
+          </div>
+        </div>
+        <div id="waveList" class="list"></div>
+      </section>
+
+      <!-- Каталог -->
+      <section class="tab" id="view-catalog" hidden>
+        <div id="catalogRoot"></div>
+      </section>
+
+      <!-- Настройки -->
+      <section class="tab" id="view-settings" hidden>
+        <div class="card">
+          <h2>Прокси</h2>
+          <p class="hint">Адрес Cloudflare Worker. Пусто — локальный сервер <code>/api</code>.</p>
+          <div class="row">
+            <input id="proxyInput" type="url" placeholder="https://vkmu-proxy.xxx.workers.dev" autocapitalize="off" autocomplete="off" spellcheck="false" />
+            <button id="proxySave" class="btn">Сохранить</button>
+          </div>
+          <div id="proxyState" class="status"></div>
+        </div>
+
+        <div class="card">
+          <h2>Яндекс Музыка</h2>
+          <p class="hint">Только импорт каталога (плейлисты и «Мне нравится»). Звук идёт из SoundCloud.</p>
+          <div id="ymStatus" class="status">Не подключён</div>
+          <div class="row wrap">
+            <button id="ymLoginBtn" class="btn">Войти по коду</button>
+            <button id="ymImportBtn" class="btn" hidden>Импортировать заново</button>
+            <button id="ymLogoutBtn" class="btn ghost" hidden>Выйти</button>
+          </div>
+          <div id="ymCodeBox" class="code-box" hidden>
+            <div class="hint">Открой <a id="ymLink" href="https://ya.ru/device" target="_blank" rel="noopener">ya.ru/device</a> и введи код:</div>
+            <div id="ymCode" class="code"></div>
+            <div id="ymPollState" class="status"></div>
+            <button id="ymCancelBtn" class="btn ghost">Отмена</button>
+          </div>
+          <pre id="ymLog" class="log" hidden></pre>
+        </div>
+
+        <div class="card">
+          <h2>VK</h2>
+          <p class="hint">Вставь access_token из VK (web_token). Без токена VK-импорт не работает — API не отдаёт cookies браузеру.</p>
+          <textarea id="vkTokenInput" rows="2" placeholder="vk access_token" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+          <div class="row wrap">
+            <button id="vkImportBtn" class="btn">Импортировать VK</button>
+          </div>
+          <div id="vkStatus" class="status"></div>
+          <pre id="vkLog" class="log" hidden></pre>
+        </div>
+
+        <div class="card">
+          <h2>Обслуживание</h2>
+          <div class="row wrap">
+            <button id="clearMapBtn" class="btn">Очистить кэш сопоставлений</button>
+            <button id="resetBtn" class="btn ghost danger">Сбросить всё</button>
+          </div>
+          <div id="versionLabel" class="hint"></div>
+        </div>
+      </section>
+    </main>
+
+    <div id="playerBar" class="player-bar">
+      <input id="pSeek" class="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Перемотка" />
+      <div class="player-row">
+        <div id="pCover" class="p-cover"></div>
+        <div class="p-meta">
+          <div id="pTitle" class="p-title">Ничего не играет</div>
+          <div id="pArtist" class="p-artist">Выбери трек</div>
+        </div>
+        <div class="p-controls">
+          <button id="pPrev" class="p-btn" aria-label="Назад">&#x23EE;</button>
+          <button id="pPlay" class="p-btn play" aria-label="Играть">&#x25B6;</button>
+          <button id="pNext" class="p-btn" aria-label="Вперёд">&#x23ED;</button>
+        </div>
+      </div>
+    </div>
+
+    <nav id="tabbar" class="tabbar">
+      <button class="tab-btn active" data-tab="search">Поиск</button>
+      <button class="tab-btn" data-tab="wave">Волна</button>
+      <button class="tab-btn" data-tab="catalog">Каталог</button>
+      <button class="tab-btn" data-tab="settings">Настройки</button>
+    </nav>
+
+    <div id="toast" class="toast"></div>
+  </div>
+
+  <script src="./vendor/hls.min.js"></script>
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

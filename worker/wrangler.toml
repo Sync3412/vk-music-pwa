@@ -1,0 +1,7 @@
+name = "vkmu-proxy"
+main = "worker.js"
+compatibility_date = "2026-12-01"
+workers_dev = true
+# Optional: pin a SoundCloud web client_id if scraping is blocked from Cloudflare egress:
+# [vars]
+# SC_CLIENT_ID = "xxxxxxxxxxxxxxxxxxxxxxxxxxxx"
