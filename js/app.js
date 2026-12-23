@@ -54,7 +54,7 @@ let searchResults = [];
 let catalogView = { playlistId: null };
 let catalogTracks = [];
 let currentStreamProvider = '';
-let playbackRetry = { trackId: '', token: 0, sameTried: false, errors: 0, total: 0, active: false };
+let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, active: false };
 
 const player = new Player({
   onPlay: () => { loading = false; syncPlayBtn(); },
@@ -222,9 +222,9 @@ async function getStream(track, { skip = [] } = {}) {
   return { ...resolved.stream, provider: resolved.provider };
 }
 
-const MAX_RETRY_ERRORS = 3;
-const MAX_ONLINE_RETRIES = 4;
-const MAX_TOTAL_RETRIES = 5;
+const MAX_RETRY_ERRORS = 6;
+const MAX_ONLINE_RETRIES = 5;
+const YT_SAME_SOURCE_RETRIES = 4;
 
 function failPlayback(message) {
   setNet(false);
@@ -253,27 +253,31 @@ function handlePlaybackError(err) {
     // The YouTube proxy can reject one request while the next one lands on a
     // clean Worker egress. Reloading the same /yt/stream URL usually plays.
     playbackRetry.errors++;
-    playbackRetry.total++;
     toast('Поток не открылся — пробую ещё раз…', 1200);
     retryStream(track, [], playToken);
     return;
   }
-  if (playbackRetry.errors >= MAX_RETRY_ERRORS || playbackRetry.total >= MAX_TOTAL_RETRIES) {
+  if (playbackRetry.errors >= MAX_RETRY_ERRORS) {
     failPlayback(errMsg);
     return;
   }
   const failed =
     currentStreamProvider ||
     (state.sourceMap[track.id] && state.sourceMap[track.id].provider === 'youtube' ? 'youtube' : 'soundcloud');
-  const sameRetry = !playbackRetry.sameTried;
-  playbackRetry.sameTried = true;
+  // The YouTube proxy alternates between clean and bot-flagged Worker egress;
+  // a few same-URL reloads normally land on a clean one before we give up on
+  // the provider and fall back like the Windows resolver does.
+  const sameLimit = failed === 'youtube' ? YT_SAME_SOURCE_RETRIES : 1;
   playbackRetry.errors++;
-  playbackRetry.total++;
-  toast(
-    sameRetry ? 'Поток не открылся — пробую свежую ссылку…' : 'Источник не сработал — пробую другой…',
-    1800
-  );
-  retryStream(track, sameRetry ? [] : [failed], playToken);
+  if (playbackRetry.sameAttempts < sameLimit) {
+    playbackRetry.sameAttempts++;
+    toast('Поток не открылся — пробую свежую ссылку…', 1800);
+    retryStream(track, [], playToken);
+    return;
+  }
+  playbackRetry.sameAttempts = 0;
+  toast('Источник не сработал — пробую другой…', 1800);
+  retryStream(track, [failed], playToken);
 }
 
 async function retryStream(track, skip, token, delayMs = 0) {
@@ -289,9 +293,8 @@ async function retryStream(track, skip, token, delayMs = 0) {
     const stream = await getStream(track, { skip });
     if (token !== playToken || currentTrack !== track) return;
     if (stream.provider && stream.provider !== currentStreamProvider) {
-      // Switched to the other source: reset similar to the Windows controller.
-      playbackRetry.sameTried = false;
-      playbackRetry.errors = 0;
+      // Switched to the other source: it gets its own same-source retry budget.
+      playbackRetry.sameAttempts = 0;
     }
     currentStreamProvider = stream.provider || '';
     loading = false;
@@ -302,15 +305,12 @@ async function retryStream(track, skip, token, delayMs = 0) {
     if (token !== playToken || currentTrack !== track) return;
     const canRetry = isOnlineTrack(track)
       ? playbackRetry.errors < MAX_ONLINE_RETRIES
-      : skip.length === 0 &&
-        playbackRetry.errors < MAX_RETRY_ERRORS &&
-        playbackRetry.total < MAX_TOTAL_RETRIES;
+      : skip.length === 0 && playbackRetry.errors < MAX_RETRY_ERRORS;
     if (canRetry) {
       const failed =
         currentStreamProvider ||
         (state.sourceMap[track.id] && state.sourceMap[track.id].provider === 'youtube' ? 'youtube' : 'soundcloud');
       playbackRetry.errors++;
-      playbackRetry.total++;
       nextSkip = isOnlineTrack(track) ? [] : [failed];
     } else {
       failPlayback(e.message);
@@ -346,7 +346,7 @@ async function playQueue(index, { userGesture = false } = {}) {
   const track = queue.tracks[index];
   currentTrack = track;
   currentStreamProvider = '';
-  playbackRetry = { trackId: track.id, token, sameTried: false, errors: 0, total: 0, active: false };
+  playbackRetry = { trackId: track.id, token, sameAttempts: 0, errors: 0, active: false };
 
   // stats
   const st = state.waveStats[track.id] || { plays: 0, completions: 0, skips: 0, lastPlayedAt: 0 };
