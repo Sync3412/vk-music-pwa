@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { Api } from '../js/api.js';
-import { importVk } from '../js/vk.js';
+import { importVk, normalizeVkCookies } from '../js/vk.js';
 
 const jsonResponse = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
@@ -78,6 +78,42 @@ async function withFetchMock(mock, fn) {
   assert.deepEqual(ids, ['vk:my:1', 'vk:pl:1:5']);
   assert.equal(result.tracks.length, 2);
   assert.ok(calls.some((c) => c.method === 'audio.getPlaylists' && String(c.params.owner_id) === '1'));
+}
+
+// Cookie session: vkCall POSTs p/remixsid to /vkweb, proxy mints web_token
+{
+  const calls = [];
+  const api = new Api(() => 'https://proxy.test');
+  api.setVkCookies({ p: 'P_VALUE', remixsid: 'R_VALUE', remixnsid: '' });
+  await withFetchMock(
+    async (url, opts) => {
+      calls.push({ url: String(url), opts });
+      return jsonResponse({ response: [{ id: 99 }] });
+    },
+    async () => {
+      const user = await api.vkCall('', 'users.get', { fields: 'photo_100' });
+      assert.equal(user[0].id, 99);
+    }
+  );
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, 'https://proxy.test/vkweb/users.get');
+  assert.equal(calls[0].opts.method, 'POST');
+  const body = JSON.parse(calls[0].opts.body);
+  assert.equal(body.p, 'P_VALUE');
+  assert.equal(body.remixsid, 'R_VALUE');
+  assert.equal(body.params.fields, 'photo_100');
+  assert.equal(body.v, '5.282');
+}
+
+// Cookie normalization accepts separate values, name=value pairs, or one header
+{
+  assert.deepEqual(normalizeVkCookies('P1', 'R1', ''), { p: 'P1', remixsid: 'R1', remixnsid: '' });
+  assert.deepEqual(normalizeVkCookies('p=P2', 'remixsid=R2', ''), { p: 'P2', remixsid: 'R2', remixnsid: '' });
+  assert.deepEqual(normalizeVkCookies('p=P3; remixsid=R3; remixnsid=N3', '', ''), {
+    p: 'P3',
+    remixsid: 'R3',
+    remixnsid: 'N3',
+  });
 }
 
 console.log('vk-api.test.mjs: PASS');

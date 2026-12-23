@@ -34,6 +34,11 @@ export class Api {
   /** @param {() => string} getConfiguredProxy */
   constructor(getConfiguredProxy) {
     this.getConfiguredProxy = getConfiguredProxy;
+    this.vkCookies = null;
+  }
+
+  setVkCookies(cookies) {
+    this.vkCookies = cookies && cookies.p && cookies.remixsid ? { ...cookies } : null;
   }
 
   base() {
@@ -97,11 +102,27 @@ export class Api {
     return data;
   }
 
+  async vkWebCall(cookies, method, params = {}, version = '5.282') {
+    const data = await this.request(`/vkweb/${encodeURIComponent(method)}`, {
+      method: 'POST',
+      body: {
+        p: cookies.p,
+        remixsid: cookies.remixsid,
+        remixnsid: cookies.remixnsid || '',
+        params,
+        v: version,
+      },
+    });
+    return data ? data.response : null;
+  }
+
   async vkCall(token, method, params = {}, version = '5.131') {
+    if (this.vkCookies) return this.vkWebCall(this.vkCookies, method, params, '5.282');
     return this._vk('vkkate', token, method, params, version);
   }
 
   async vkLegacyCall(method, token, params = {}, version = '5.131') {
+    if (this.vkCookies) return this.vkWebCall(this.vkCookies, method, params, '5.282');
     return this._vk('vklegacy', token, method, params, version);
   }
 

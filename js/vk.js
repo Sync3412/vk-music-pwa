@@ -11,6 +11,34 @@ export const VK_REDIRECT_URI = 'https://oauth.vk.com/blank.html';
 export const VK_SCOPE = 'audio,offline';
 export const VK_API_VERSION = '5.131';
 
+/**
+ * Accept two pasted cookie values (p and remixsid), with or without their
+ * "name=" prefix, or one whole "p=...; remixsid=..." Cookie header in either box.
+ * @returns {{p:string, remixsid:string, remixnsid:string}}
+ */
+export function normalizeVkCookies(pRaw, remixRaw, nsidRaw = '') {
+  const all = [pRaw, remixRaw, nsidRaw].map((x) => String(x ?? '').trim()).join('; ');
+  const grab = (name) => {
+    const m = all.match(new RegExp(`(?:^|[;\\s])${name}=([^;\\s]+)`));
+    return m ? m[1] : '';
+  };
+  const clean = (raw, name) => {
+    const s = String(raw ?? '').trim().replace(/^["']|["']$/g, '');
+    if (!s) return grab(name);
+    if (new RegExp(`(?:^|[;\\s])${name}=`).test(s)) return grab(name);
+    if (/^[a-zA-Z0-9_]+=/.test(s) || s.includes(';')) {
+      const only = s.split(';')[0].trim();
+      return only.startsWith(`${name}=`) ? only.slice(name.length + 1) : '';
+    }
+    return s;
+  };
+  return {
+    p: clean(pRaw, 'p'),
+    remixsid: clean(remixRaw, 'remixsid'),
+    remixnsid: clean(nsidRaw, 'remixnsid') || grab('remixnsid'),
+  };
+}
+
 export function vkAuthUrl() {
   const qs = new URLSearchParams({
     client_id: VK_CLIENT_ID,

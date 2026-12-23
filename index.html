@@ -83,7 +83,7 @@
 
         <div class="card">
           <h2>VK</h2>
-          <p class="hint">Импорт плейлистов, «Моей музыки» и недавних треков (только метаданные). Вход — по токену VK.</p>
+          <p class="hint">Импорт плейлистов, «Моей музыки» и недавних треков. Вход — по двум cookies из браузера: прокси сам меняет их на web_token и сразу подтягивает аудио.</p>
           <div id="vkStatus" class="status">Не подключён</div>
           <div class="row wrap">
             <a id="vkLoginLink" class="btn" href="#" target="_blank" rel="noopener">Войти через VK (старый способ)</a>
@@ -91,29 +91,37 @@
             <button id="vkLogoutBtn" class="btn ghost" hidden>Выйти</button>
           </div>
           <details class="guide" open>
-            <summary>Как получить токен через web_token (с ПК)</summary>
-            <p class="hint">Если после «Войти через VK» или вставки адреса появляется <code>invalid access_token</code>, токен из браузерной ссылки не подходит. Рабочий токен для PWA получается один раз на компьютере:</p>
+            <summary>Где взять cookie p и remixsid (Chrome на ПК)</summary>
             <ol>
               <li>Открой в Chrome на компьютере <code>https://vk.com</code> и войди в свой аккаунт VK.</li>
-              <li>Нажми <b>F12</b> (DevTools) → вкладка <b>Application</b> (в русском Chrome — «Приложение») → слева <b>Storage → Cookies → https://vk.com</b>.</li>
-              <li>Найди cookies <code>p</code> и <code>remixsid</code> и скопируй их значения из колонки <b>Value</b> целиком. Если в списке для vk.com их нет, проверь также домен <code>https://vk.ru</code> — VK хранит сессию и там. Совсем нет строк — обнови вкладку и открой DevTools заново. Из консоли браузера эти cookies не читаются: они HttpOnly.</li>
-              <li>Открой <b>PowerShell</b> (Win+R → <code>powershell</code> → Enter), подставь скопированные значения в первые две строки и выполни блок целиком:
-<pre class="cmd"><code>$p = "ВСТАВЬ_СЮДА_ЗНАЧЕНИЕ_p"
-$remixsid = "ВСТАВЬ_СЮДА_ЗНАЧЕНИЕ_remixsid"
-curl.exe -s "https://login.vk.ru/?act=web_token" -H "Cookie: p=$p; remixsid=$remixsid" -H "User-Agent: Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/20100101 Firefox/153.0" -H "Origin: https://vk.ru" -H "Referer: https://vk.ru/" --data "version=1&amp;app_id=6287487"</code></pre>
-              </li>
-              <li>В ответе будет JSON. Нужно значение <code>data.access_token</code> — строка, начинающаяся с <code>vk1.a.</code>. Если вместо него <code>"type":"error"</code>, cookies устарели или скопированы не полностью: обнови vk.com и повтори шаги 2–3.</li>
-              <li>Скопируй <code>access_token</code>, вставь его в поле ниже и нажми <b>«Подключить»</b>.</li>
+              <li>Нажми <b>F12</b> (DevTools) → вкладка <b>Application</b> (в русском Chrome — «Приложение») → слева <b>Storage → Cookies → https://vk.com</b>. Если для vk.com пусто, проверь домен <code>https://vk.ru</code>.</li>
+              <li>Найди строки <code>p</code> и <code>remixsid</code> и скопируй их значения из колонки <b>Value</b> целиком. Из консоли браузера они не читаются: cookies HttpOnly.</li>
+              <li>Вставь значения в два поля ниже и нажми <b>«Подключить и импортировать»</b>. Прокси сам получит <code>data.access_token</code> на своём IP, проверит вход и запустит импорт — вручную ничего запускать не нужно.</li>
             </ol>
-            <p class="hint">Токен долгоживущий — повторять с ПК приходится редко. Никому его не показывай.</p>
+            <p class="hint">Можно вставить и целую строку <code>p=…; remixsid=…</code> в любое из полей — значения разберутся. Токены больше не привязаны к IP твоего телефона: все запросы к VK идут через прокси.</p>
           </details>
           <div id="vkCodeBox" class="code-box">
-            <div class="hint">Вставь полученный <code>access_token</code> (или адрес с <code>#access_token=…</code>) сюда:</div>
-            <textarea id="vkTokenInput" rows="2" placeholder="vk1.a.… или https://oauth.vk.com/blank.html#access_token=…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+            <label class="field-label" for="vkPInput">Cookie <code>p</code></label>
+            <input id="vkPInput" type="text" placeholder="значение cookie p" autocapitalize="off" autocomplete="off" spellcheck="false" />
+            <label class="field-label" for="vkRemixsidInput">Cookie <code>remixsid</code></label>
+            <input id="vkRemixsidInput" type="text" placeholder="значение cookie remixsid" autocapitalize="off" autocomplete="off" spellcheck="false" />
+            <details class="guide">
+              <summary>Необязательно: remixnsid</summary>
+              <label class="field-label" for="vkRemixnsidInput">Cookie <code>remixnsid</code>, если есть</label>
+              <input id="vkRemixnsidInput" type="text" placeholder="можно оставить пустым" autocapitalize="off" autocomplete="off" spellcheck="false" />
+            </details>
             <div class="row wrap">
-              <button id="vkTokenApplyBtn" class="btn primary">Подключить</button>
+              <button id="vkCookieApplyBtn" class="btn primary" type="button">Подключить и импортировать</button>
             </div>
           </div>
+          <details id="vkLegacyBox" class="guide">
+            <summary>Старый способ: вставить access_token вручную</summary>
+            <p class="hint">Оставлен как запасной. Токен из <code>web_token</code>, полученный на другом IP, VK обычно отклоняет — сначала пробуй cookies выше.</p>
+            <textarea id="vkTokenInput" rows="2" placeholder="vk1.a.… или https://oauth.vk.com/blank.html#access_token=…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+            <div class="row wrap">
+              <button id="vkTokenApplyBtn" class="btn" type="button">Подключить токен</button>
+            </div>
+          </details>
           <pre id="vkLog" class="log" hidden></pre>
         </div>
 

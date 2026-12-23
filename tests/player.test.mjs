@@ -57,14 +57,25 @@ try {
   // Lock screen gets previous/next track controls, not ±10s seek buttons.
   assert.equal(typeof actions.nexttrack, 'function');
   assert.equal(typeof actions.previoustrack, 'function');
-  assert.equal(actions.seekforward, undefined);
-  assert.equal(actions.seekbackward, undefined);
+  assert.equal(actions.seekforward, null);
+  assert.equal(actions.seekbackward, null);
   assert.equal(typeof actions.seekto, 'function');
 
   actions.nexttrack();
   actions.previoustrack();
   assert.equal(next, 1);
   assert.equal(prev, 1);
+
+  // Handlers are re-registered on "playing" so iOS sees them after the
+  // audio element becomes the active Now Playing item.
+  actions.nexttrack = null;
+  actions.seekforward = undefined;
+  player.audio.listeners.playing.forEach((fn) => fn());
+  assert.equal(typeof actions.nexttrack, 'function');
+  assert.equal(actions.seekforward, null);
+  assert.equal(actions.seekbackward, null);
+  actions.nexttrack();
+  assert.equal(next, 2);
 
   // Lock screen scrubbing forwards to the audio element.
   player.audio.duration = 200;

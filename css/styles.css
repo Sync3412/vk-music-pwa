@@ -159,6 +159,15 @@ a { color: var(--accent); }
   -webkit-appearance: none; appearance: none;
 }
 .card textarea { resize: vertical; margin-top: 4px; }
+.code-box input {
+  flex: 1; min-width: 0; width: 100%;
+  background: var(--bg2); border: 1px solid rgba(255,255,255,0.12);
+  border-radius: 10px; padding: 10px 12px; outline: none; margin-top: 4px;
+  -webkit-appearance: none; appearance: none;
+}
+.code-box input:focus { border-color: var(--accent2); }
+.field-label { display: block; font-size: 12px; color: var(--muted); margin-top: 10px; }
+.code-box .guide { margin: 10px 0 0; }
 .status { font-size: 13px; color: var(--muted); margin-top: 8px; word-break: break-word; }
 .status.ok { color: var(--ok); }
 .status.err { color: var(--err); }

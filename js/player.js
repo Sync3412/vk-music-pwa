@@ -28,7 +28,12 @@ export class Player {
       emit('onPause');
     });
     this.audio.addEventListener('waiting', () => emit('onWaiting', true));
-    this.audio.addEventListener('playing', () => emit('onWaiting', false));
+    this.audio.addEventListener('playing', () => {
+      emit('onWaiting', false);
+      // iOS only swaps the ±10s lock-screen skip buttons for previous/next
+      // when those handlers are (re)registered after the element is "Now Playing".
+      this.setupMediaSession();
+    });
     this.audio.addEventListener('canplay', () => emit('onWaiting', false));
     this.audio.addEventListener('loadedmetadata', () => {
       emit('onDuration', this.audio.duration);
@@ -150,8 +155,10 @@ export class Player {
     safe('seekto', (d) => {
       if (d && Number.isFinite(d.seekTime)) this.seek(d.seekTime);
     });
-    // Do not register seekforward/seekbackward: on iOS the lock screen shows
-    // ±10s buttons instead of previous/next track while those handlers exist.
+    // Explicitly clear skip handlers: leaving them unset still lets iOS draw
+    // its default ±10s buttons instead of previous/next track controls.
+    safe('seekforward', null);
+    safe('seekbackward', null);
   }
 
   /**

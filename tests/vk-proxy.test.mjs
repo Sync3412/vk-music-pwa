@@ -112,4 +112,97 @@ async function withFetchMock(mock, fn) {
   assert.equal(calls.length, 1);
 }
 
+// web_token cookies flow: exchange on the proxy egress IP, then call api.vk.ru
+{
+  const calls = [];
+  await withFetchMock(
+    async (url, opts) => {
+      calls.push({ url: String(url), opts });
+      if (String(url).startsWith('https://login.vk.ru/')) {
+        return jsonResponse({ type: 'ok', data: { access_token: 'vk1.a.MINTED', expires: 3600 } });
+      }
+      if (String(url).startsWith('https://api.vk.ru/method/users.get')) {
+        return jsonResponse({ response: [{ id: 42, first_name: 'Test' }] });
+      }
+      throw new Error('unexpected fetch ' + url);
+    },
+    async () => {
+      const req = new Request('https://proxy.test/vkweb/users.get', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ p: 'P123', remixsid: 'R456', params: { fields: 'photo_100' } }),
+      });
+      const res = await handle(req);
+      const body = await res.json();
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('x-vk-profile'), 'web-token');
+      assert.equal(body.response[0].id, 42);
+    }
+  );
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].url, 'https://login.vk.ru/?act=web_token');
+  assert.equal(calls[0].opts.method, 'POST');
+  assert.equal(calls[0].opts.headers.cookie, 'p=P123; remixsid=R456');
+  assert.equal(calls[0].opts.headers.origin, 'https://vk.ru');
+  assert.match(calls[0].opts.headers['user-agent'], /Firefox\/153/);
+  assert.equal(calls[0].opts.body, 'version=1&app_id=6287487');
+  const apiUrl = new URL(calls[1].url);
+  assert.equal(apiUrl.origin + apiUrl.pathname, 'https://api.vk.ru/method/users.get');
+  assert.equal(apiUrl.searchParams.get('access_token'), 'vk1.a.MINTED');
+  assert.equal(apiUrl.searchParams.get('client_id'), '6287487');
+  assert.equal(apiUrl.searchParams.get('v'), '5.282');
+  assert.equal(new URLSearchParams(calls[1].opts.body).get('fields'), 'photo_100');
+}
+
+// Expired / IP-bound web_token error code 5 re-mints the token once and retries
+{
+  const calls = [];
+  let logins = 0;
+  let apiCalls = 0;
+  await withFetchMock(
+    async (url, opts) => {
+      calls.push({ url: String(url), opts });
+      if (String(url).startsWith('https://login.vk.ru/')) {
+        logins++;
+        return jsonResponse({ type: 'ok', data: { access_token: `vk1.a.T${logins}`, expires: 3600 } });
+      }
+      apiCalls++;
+      if (apiCalls === 1) {
+        return jsonResponse({
+          error: { error_code: 5, error_msg: 'User authorization failed: access_token was given to another ip address.' },
+        });
+      }
+      return jsonResponse({ response: [{ id: 7 }] });
+    },
+    async () => {
+      const res = await handle(
+        new Request('https://proxy.test/vkweb/users.get', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ p: 'P_RETRY', remixsid: 'R_RETRY', params: {} }),
+        })
+      );
+      const body = await res.json();
+      assert.equal(res.status, 200);
+      assert.equal(body.response[0].id, 7);
+    }
+  );
+  assert.equal(logins, 2);
+  assert.equal(apiCalls, 2);
+  const secondApi = new URL(calls[3].url);
+  assert.equal(secondApi.searchParams.get('access_token'), 'vk1.a.T2');
+}
+
+// Cookies are required for /vkweb/
+{
+  const res = await handle(
+    new Request('https://proxy.test/vkweb/users.get', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ p: '', remixsid: '' }),
+    })
+  );
+  assert.equal(res.status, 400);
+}
+
 console.log('vk-proxy.test.mjs: PASS');

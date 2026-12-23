@@ -26,6 +26,12 @@ const VK_WEB_API = 'https://api.vk.ru/method/';
 const VK_KATE_API = 'https://api.vk.com/method/';
 const VK_LEGACY_API = 'https://api.vk.com/method/';
 const VK_KATE_VERSION = '5.131';
+const VK_WEB_TOKEN_URL = 'https://login.vk.ru/?act=web_token';
+const VK_WEB_APP_ID = '6287487';
+const VK_WEB_VERSION = '5.282';
+// Cache web_token per cookie set inside the isolate. VK binds the token to the
+// egress IP that exchanged it, so it must be minted and used by this Worker.
+const vkWebTokenCache = new Map();
 
 const CORS_HEADERS = {
   'access-control-allow-origin': '*',
@@ -287,6 +293,163 @@ function vkErrorCode(text) {
   }
 }
 
+async function vkWebCacheKey(cookies) {
+  const data = new TextEncoder().encode(`${cookies.p}\n${cookies.remixsid}\n${cookies.remixnsid || ''}`);
+  const digest = await crypto.subtle.digest('SHA-256', data);
+  return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function exchangeVkWebToken(cookies) {
+  const cookie = [
+    `p=${cookies.p}`,
+    `remixsid=${cookies.remixsid}`,
+    cookies.remixnsid ? `remixnsid=${cookies.remixnsid}` : '',
+  ]
+    .filter(Boolean)
+    .join('; ');
+  let res;
+  try {
+    res = await fetchWithTimeout(
+      VK_WEB_TOKEN_URL,
+      {
+        method: 'POST',
+        headers: {
+          'user-agent': VK_WEB_UA,
+          'content-type': 'application/x-www-form-urlencoded',
+          origin: 'https://vk.ru',
+          referer: 'https://vk.ru/',
+          cookie,
+        },
+        body: `version=1&app_id=${VK_WEB_APP_ID}`,
+      },
+      15000
+    );
+  } catch (e) {
+    throw new Error(`VK web_token: сеть недоступна (${e && e.message ? e.message : e})`);
+  }
+  const text = await res.text();
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    throw new Error(`VK web_token: ответ не JSON (HTTP ${res.status})`);
+  }
+  const inner = data && typeof data === 'object' && data.data && typeof data.data === 'object' ? data.data : null;
+  const token = inner ? String(inner.access_token || '') : '';
+  if (!data || data.type === 'error' || !token) {
+    const info = String((data && (data.error_info || data.error || data.message)) || 'cookies не подошли').slice(0, 220);
+    throw new Error(`VK web_token: ${info}`);
+  }
+  const expires = inner && Number(inner.expires) > 0 ? Number(inner.expires) : 0;
+  return { token, expiresAt: expires ? Date.now() + expires * 1000 : 0 };
+}
+
+async function getVkWebToken(cookies, force = false) {
+  const key = await vkWebCacheKey(cookies);
+  const cached = vkWebTokenCache.get(key);
+  if (!force && cached && cached.expiresAt > Date.now() + 60000) return cached.token;
+  try {
+    const fresh = await exchangeVkWebToken(cookies);
+    vkWebTokenCache.set(key, {
+      token: fresh.token,
+      expiresAt: fresh.expiresAt || Date.now() + 30 * 60 * 1000,
+    });
+    if (vkWebTokenCache.size > 64) {
+      const oldest = vkWebTokenCache.keys().next().value;
+      vkWebTokenCache.delete(oldest);
+    }
+    return fresh.token;
+  } catch (e) {
+    vkWebTokenCache.delete(key);
+    throw e;
+  }
+}
+
+async function callVkWebMethod(method, token, params, version) {
+  const qs = new URLSearchParams();
+  qs.set('v', version);
+  qs.set('access_token', token);
+  qs.set('client_id', VK_WEB_APP_ID);
+  qs.set('lang', 'ru');
+  qs.set('https', '1');
+  const body = new URLSearchParams();
+  for (const [k, v] of Object.entries(params || {})) {
+    if (v !== undefined && v !== null && v !== '') body.set(k, String(v));
+  }
+  try {
+    const res = await fetchWithTimeout(
+      `${VK_WEB_API}${method}?${qs.toString()}`,
+      {
+        method: 'POST',
+        headers: {
+          'user-agent': VK_WEB_UA,
+          'content-type': 'application/x-www-form-urlencoded',
+          accept: 'application/json',
+          origin: 'https://vk.ru',
+          referer: 'https://vk.ru/',
+        },
+        body: body.toString(),
+      },
+      25000
+    );
+    return { status: res.status, text: await res.text() };
+  } catch (e) {
+    return { status: 502, text: JSON.stringify({ error: e && e.message ? e.message : String(e) }) };
+  }
+}
+
+async function handleVkWeb(request, url) {
+  if (request.method !== 'POST') return fail('POST required', 405);
+  const method = url.pathname.replace(/^\/vkweb\//, '').replace(/[^a-zA-Z0-9._]/g, '');
+  if (!method) return fail('missing method', 400);
+  const raw = await readBodyText(request);
+  let payload = null;
+  try {
+    payload = JSON.parse(raw || '{}');
+  } catch {
+    return fail('bad json body', 400);
+  }
+  if (!payload || typeof payload !== 'object') return fail('bad json body', 400);
+  const cookies = {
+    p: String(payload.p || '').trim(),
+    remixsid: String(payload.remixsid || '').trim(),
+    remixnsid: String(payload.remixnsid || '').trim(),
+  };
+  if (
+    !cookies.p ||
+    !cookies.remixsid ||
+    cookies.p.length > 4096 ||
+    cookies.remixsid.length > 4096 ||
+    cookies.remixnsid.length > 4096
+  ) {
+    return fail('нужны cookies VK p и remixsid', 400);
+  }
+  const params =
+    payload.params && typeof payload.params === 'object' && !Array.isArray(payload.params) ? payload.params : {};
+  const version = String(payload.v || VK_WEB_VERSION).replace(/[^0-9.]/g, '') || VK_WEB_VERSION;
+  let token;
+  try {
+    token = await getVkWebToken(cookies, false);
+  } catch (e) {
+    return fail(e && e.message ? e.message : e, 400);
+  }
+  let out = await callVkWebMethod(method, token, params, version);
+  // Token could be bound to a previous egress IP or expired: mint again once.
+  if (out.status >= 200 && out.status < 300 && vkErrorCode(out.text) === 5) {
+    try {
+      token = await getVkWebToken(cookies, true);
+    } catch (e) {
+      return fail(e && e.message ? e.message : e, 400);
+    }
+    out = await callVkWebMethod(method, token, params, version);
+  }
+  const headers = { 'content-type': 'application/json; charset=utf-8', ...CORS_HEADERS };
+  if (out.status >= 200 && out.status < 300 && vkErrorCode(out.text) === 0) {
+    headers['x-vk-profile'] = 'web-token';
+  }
+  return new Response(out.text, { status: out.status, headers });
+}
+
 async function handleVk(request, url) {
   const kateFirst = url.pathname.startsWith('/vkkate/');
   const legacyFirst = url.pathname.startsWith('/vklegacy/');
@@ -378,6 +541,7 @@ export async function handle(request, env = {}) {
     if (url.pathname === '/ym/device' && request.method === 'POST') return await handleYmDevice();
     if (url.pathname === '/ym/token' && request.method === 'POST') return await handleYmToken(request);
     if (url.pathname.startsWith('/ym/api/')) return await handleYmApi(request, url);
+    if (url.pathname.startsWith('/vkweb/')) return await handleVkWeb(request, url);
     if (url.pathname.startsWith('/vk/') || url.pathname.startsWith('/vklegacy/') || url.pathname.startsWith('/vkkate/')) {
       return await handleVk(request, url);
     }

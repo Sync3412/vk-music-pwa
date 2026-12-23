@@ -759,24 +759,88 @@ function vkLog(text) {
   pre.scrollTop = pre.scrollHeight;
 }
 
+function vkHasCookies() {
+  return !!(state.config.vkP && state.config.vkRemixsid);
+}
+
+function syncVkApiCookies() {
+  if (vkHasCookies()) {
+    api.setVkCookies({
+      p: state.config.vkP,
+      remixsid: state.config.vkRemixsid,
+      remixnsid: state.config.vkRemixnsid || '',
+    });
+  } else {
+    api.setVkCookies(null);
+  }
+}
+
 function vkTokenAlive() {
+  if (vkHasCookies()) return true;
   if (!state.config.vkToken) return false;
   const exp = Number(state.config.vkExpiresAt) || 0;
   return !exp || exp > Date.now();
 }
 
 function renderVkUI() {
-  const logged = !!state.config.vkToken;
+  const logged = vkHasCookies() || !!state.config.vkToken;
   const alive = vkTokenAlive();
   const expired = logged && !alive;
   $('vkStatus').textContent = logged
-    ? `Подключён${state.config.vkName ? ': ' + state.config.vkName : ''}${expired ? ' · токен истёк, войди заново' : ''}`
+    ? `Подключён${state.config.vkName ? ': ' + state.config.vkName : ''}${vkHasCookies() ? ' · cookies → web_token через прокси' : ''}${expired ? ' · токен истёк, войди заново' : ''}`
     : 'Не подключён';
   $('vkStatus').className = 'status' + (logged && alive ? ' ok' : expired ? ' err' : '');
   $('vkLoginLink').textContent = logged ? 'Войти заново (старый способ)' : 'Войти через VK (старый способ)';
   $('vkImportBtn').hidden = !logged;
   $('vkLogoutBtn').hidden = !logged;
   $('vkCodeBox').hidden = logged && alive;
+}
+
+async function applyVkCookies() {
+  const c = Vk.normalizeVkCookies(
+    $('vkPInput').value,
+    $('vkRemixsidInput').value,
+    $('vkRemixnsidInput') ? $('vkRemixnsidInput').value : ''
+  );
+  if (!c.p || !c.remixsid) {
+    $('vkStatus').textContent = 'Нужны обе cookie: p и remixsid. Скопируй значения из Chrome и вставь в оба поля.';
+    $('vkStatus').className = 'status err';
+    return;
+  }
+  $('vkCookieApplyBtn').disabled = true;
+  $('vkStatus').textContent = 'Получаю web_token через прокси и проверяю вход…';
+  $('vkStatus').className = 'status';
+  try {
+    const users = await api.vkWebCall(c, 'users.get', { fields: 'photo_100' });
+    const user = Array.isArray(users) ? users[0] : users;
+    if (!user || !user.id) throw new Error('VK не вернул профиль');
+    const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || `id${user.id}`;
+    state.config.vkP = c.p;
+    state.config.vkRemixsid = c.remixsid;
+    state.config.vkRemixnsid = c.remixnsid || '';
+    state.config.vkToken = '';
+    state.config.vkExpiresAt = 0;
+    state.config.vkUid = String(user.id);
+    state.config.vkName = name;
+    syncVkApiCookies();
+    persist();
+    $('vkPInput').value = '';
+    $('vkRemixsidInput').value = '';
+    if ($('vkRemixnsidInput')) $('vkRemixnsidInput').value = '';
+    toast(`VK подключён: ${name}`);
+    renderVkUI();
+    await runVkImport();
+  } catch (e) {
+    syncVkApiCookies();
+    const hint =
+      e.code === 5 || /web_token|invalid|cookie/i.test(e.message)
+        ? ' Проверь, что скопированы именно cookies p и remixsid для vk.com (или vk.ru), и попробуй снова.'
+        : '';
+    $('vkStatus').textContent = 'VK не принял cookies: ' + e.message + hint;
+    $('vkStatus').className = 'status err';
+  } finally {
+    $('vkCookieApplyBtn').disabled = false;
+  }
 }
 
 async function applyVkToken() {
@@ -790,6 +854,10 @@ async function applyVkToken() {
   $('vkStatus').textContent = 'Проверяю токен…';
   $('vkStatus').className = 'status';
   try {
+    state.config.vkP = '';
+    state.config.vkRemixsid = '';
+    state.config.vkRemixnsid = '';
+    syncVkApiCookies();
     const users = await api.vkCall(parsed.token, 'users.get', { fields: 'photo_100' });
     const user = Array.isArray(users) ? users[0] : users;
     if (!user || !user.id) throw new Error('VK не вернул профиль');
@@ -806,7 +874,7 @@ async function applyVkToken() {
   } catch (e) {
     const hint =
       e.code === 5 || /invalid access_token/i.test(e.message)
-        ? ' Токен не принят VK. Получи новый через web_token (инструкция выше) и вставь именно data.access_token.'
+        ? ' Токен привязан к IP и не подошёл. Используй cookies p и remixsid выше — прокси сам получит web_token.'
         : '';
     $('vkStatus').textContent = 'Токен не подошёл: ' + e.message + hint;
     $('vkStatus').className = 'status err';
@@ -817,13 +885,15 @@ async function applyVkToken() {
 
 async function runVkImport() {
   if (vkRunning) return;
+  syncVkApiCookies();
+  const hasCookies = vkHasCookies();
   let token = state.config.vkToken || '';
-  if (!token) {
+  if (!hasCookies && !token) {
     const parsed = Vk.parseVkTokenInput($('vkTokenInput').value);
     if (parsed) token = parsed.token;
   }
-  if (!token) {
-    $('vkStatus').textContent = 'Сначала войди через VK или вставь access_token';
+  if (!hasCookies && !token) {
+    $('vkStatus').textContent = 'Вставь cookies p и remixsid и нажми «Подключить»';
     $('vkStatus').className = 'status err';
     return;
   }
@@ -836,7 +906,7 @@ async function runVkImport() {
   $('vkStatus').textContent = 'Импортирую VK…';
   $('vkStatus').className = 'status';
   try {
-    const result = await Vk.importVk(api, token, vkLog);
+    const result = await Vk.importVk(api, token || 'web-cookies', vkLog);
     Store.mergeImport(state, result);
     if (result.profile) {
       state.config.vkUid = state.config.vkUid || String(result.profile.id);
@@ -852,12 +922,18 @@ async function runVkImport() {
   } catch (e) {
     vkLog('ОШИБКА: ' + e.message);
     if (e.code === 5 || e.code === 6) {
-      state.config.vkToken = '';
-      state.config.vkExpiresAt = 0;
-      persist();
-      renderVkUI();
-      $('vkStatus').textContent = 'Токен отклонён VK — войди заново';
-      $('vkStatus').className = 'status err';
+      if (hasCookies) {
+        $('vkStatus').textContent =
+          'VK отклонил сессию: ' + e.message + '. Открой vk.com в Chrome, скопируй свежие cookies p и remixsid и вставь заново.';
+        $('vkStatus').className = 'status err';
+      } else {
+        state.config.vkToken = '';
+        state.config.vkExpiresAt = 0;
+        persist();
+        renderVkUI();
+        $('vkStatus').textContent = 'Токен отклонён VK — войди заново';
+        $('vkStatus').className = 'status err';
+      }
     } else {
       $('vkStatus').textContent = 'Ошибка импорта: ' + e.message;
       $('vkStatus').className = 'status err';
@@ -870,9 +946,13 @@ async function runVkImport() {
 
 function vkLogout() {
   state.config.vkToken = '';
+  state.config.vkP = '';
+  state.config.vkRemixsid = '';
+  state.config.vkRemixnsid = '';
   state.config.vkUid = '';
   state.config.vkName = '';
   state.config.vkExpiresAt = 0;
+  syncVkApiCookies();
   persist();
   $('vkLog').hidden = true;
   $('vkLog').textContent = '';
@@ -1025,6 +1105,7 @@ function wireEvents() {
   $('ymCancelBtn').addEventListener('click', cancelYmLogin);
   $('ymImportBtn').addEventListener('click', runYmImport);
   $('ymLogoutBtn').addEventListener('click', ymLogout);
+  $('vkCookieApplyBtn').addEventListener('click', applyVkCookies);
   $('vkTokenApplyBtn').addEventListener('click', applyVkToken);
   $('vkImportBtn').addEventListener('click', runVkImport);
   $('vkLogoutBtn').addEventListener('click', vkLogout);
@@ -1047,6 +1128,7 @@ function init() {
   $('versionLabel').textContent = `VK Music Uncensored PWA v${APP_VERSION} · треки играют через SoundCloud HLS`;
   $('proxyInput').value = state.config.proxy || '';
   $('vkLoginLink').href = Vk.vkAuthUrl();
+  syncVkApiCookies();
   renderVkUI();
   renderYmUI();
   if (state.config.volume) player.setVolume(state.config.volume);
@@ -1057,6 +1139,9 @@ function init() {
   renderYmUI();
   checkHealth();
   buildWavePreview();
+  if (vkHasCookies() && !state.playlists.some((p) => p && p.source === 'vk')) {
+    setTimeout(() => runVkImport(), 800);
+  }
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
