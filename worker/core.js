@@ -994,6 +994,29 @@ async function ytSearchHtml(q, lim) {
   return ytCollectSearch(data, lim);
 }
 
+async function ytSearchInnerTube(q, lim, clientVersion) {
+  const res = await ytPost(
+    YT_SEARCH_URL,
+    {
+      context: { client: { clientName: 'WEB', clientVersion, hl: 'ru', gl: 'RU' } },
+      query: q,
+    },
+    {
+      'user-agent': YT_CHROME_UA,
+      'x-youtube-client-name': '1',
+      'x-youtube-client-version': clientVersion,
+    },
+    6000
+  );
+  if (!res.ok) {
+    if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+    throw new Error(`HTTP ${res.status}`);
+  }
+  const collection = ytCollectSearch(await res.json(), lim);
+  if (!collection.length) throw new Error('0 результатов');
+  return collection;
+}
+
 async function handleYtSearch(url) {
   const q = String(url.searchParams.get('q') || '').trim();
   if (q.length < 2) return json({ collection: [], query: q }, 200, { 'cache-control': 'public, max-age=60' });
@@ -1007,45 +1030,47 @@ async function handleYtSearch(url) {
   ).padStart(2, '0')}`;
   const clientVersion = `2.${ymd}.08.00`;
   const errors = [];
-  try {
-    const res = await ytPost(
-      YT_SEARCH_URL,
-      {
-        context: { client: { clientName: 'WEB', clientVersion, hl: 'ru', gl: 'RU' } },
-        query: q,
-      },
-      {
-        'user-agent': YT_CHROME_UA,
-        'x-youtube-client-name': '1',
-        'x-youtube-client-version': clientVersion,
-      },
-      8000
-    );
-    if (res.ok) {
-      const collection = ytCollectSearch(await res.json(), lim);
-      if (collection.length) {
-        const payload = { collection, query: q };
-        cacheSet(ytSearchCache, cacheKey, payload);
-        return json(payload, 200, { 'cache-control': 'public, max-age=120' });
-      }
-      errors.push('InnerTube: 0 результатов');
-    } else {
-      if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
-      errors.push(`InnerTube HTTP ${res.status}`);
+  const run = async (name, fn) => {
+    try {
+      return await fn();
+    } catch (e) {
+      errors.push(`${name}: ${e && e.message ? e.message : e}`);
+      return null;
     }
-  } catch (e) {
-    errors.push(`InnerTube: ${e && e.message ? e.message : e}`);
-  }
-  try {
-    const collection = await ytSearchHtml(q, lim);
-    if (collection.length) {
-      const payload = { collection, query: q };
-      cacheSet(ytSearchCache, cacheKey, payload);
-      return json(payload, 200, { 'cache-control': 'public, max-age=120' });
+  };
+  // InnerTube and the HTML results page are raced: whichever answers with a
+  // non-empty list first wins, so a slow/bot-blocked InnerTube never adds its
+  // full timeout to the user's search.
+  const tasks = [
+    run('InnerTube', () => ytSearchInnerTube(q, lim, clientVersion)),
+    run('HTML', () =>
+      ytSearchHtml(q, lim).then((collection) => {
+        if (!collection.length) throw new Error('0 результатов');
+        return collection;
+      })
+    ),
+  ];
+  const collection = await new Promise((resolve) => {
+    let remaining = tasks.length;
+    let settled = false;
+    for (const task of tasks) {
+      task.then((col) => {
+        remaining--;
+        if (settled) return;
+        if (col) {
+          settled = true;
+          resolve(col);
+        } else if (remaining === 0) {
+          settled = true;
+          resolve(null);
+        }
+      });
     }
-    errors.push('HTML: 0 результатов');
-  } catch (e) {
-    errors.push(`HTML: ${e && e.message ? e.message : e}`);
+  });
+  if (collection) {
+    const payload = { collection, query: q };
+    cacheSet(ytSearchCache, cacheKey, payload);
+    return json(payload, 200, { 'cache-control': 'public, max-age=120' });
   }
   return fail(`YouTube search: ${errors.join('; ')}`);
 }
