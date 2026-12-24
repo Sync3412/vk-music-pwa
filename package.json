@@ -1,6 +1,6 @@
 {
   "name": "vk-music-pwa",
-  "version": "0.1.3",
+  "version": "0.1.4",
   "private": true,
   "type": "module",
   "description": "PWA-порт VK Music Uncensored: каталог из VK/Яндекса, звук из SoundCloud, установка на iPhone через GitHub Pages",

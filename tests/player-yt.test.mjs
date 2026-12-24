@@ -197,6 +197,50 @@ try {
   dispatchYt({}, { event: 'onError', info: 150 });
   assert.equal(events.some((e) => e.startsWith('error:')), false);
   player.stop();
+
+  // Persistent iframe: prewarm, reuse, synchronous play, and no force-pause timer.
+  events.length = 0;
+  const frameCount = frames.length;
+  const persistent = frames[frames.length - 1];
+  const beforePrewarm = persistent.messages.length;
+  player.prewarmYouTube('cueVid55555', track);
+  assert.equal(frames.length, frameCount, 'prewarm reuses the single hidden iframe');
+  const prewarmMsgs = persistent.messages.slice(beforePrewarm);
+  assert.ok(
+    prewarmMsgs.some((m) => m.event === 'command' && m.func === 'cueVideoById' && m.args[0] === 'cueVid55555'),
+    'prewarm cues the next video without starting it'
+  );
+  assert.equal(
+    prewarmMsgs.filter((m) => m.event === 'command' && m.func === 'playVideo').length,
+    0,
+    'prewarm never starts playback'
+  );
+  const beforeTap = persistent.messages.length;
+  player.loadYouTube('cueVid55555', track);
+  assert.equal(frames.length, frameCount, 'load reuses the persistent iframe');
+  assert.ok(
+    persistent.messages.slice(beforeTap).some((m) => m.event === 'command' && m.func === 'playVideo'),
+    'tap posts playVideo synchronously on the ready widget'
+  );
+  assert.equal(player._yt && player._yt.autoplayTimer, undefined, 'no 4s force-pause timer exists');
+  assert.equal(player._yt.widget.frame, persistent);
+
+  // Switching tracks on the reused iframe issues loadVideoById + playVideo.
+  player.stop();
+  const beforeSwitch = persistent.messages.length;
+  player.loadYouTube('switchVid66', track);
+  assert.equal(frames.length, frameCount, 'track switch does not recreate the iframe');
+  const switchCmds = persistent.messages.slice(beforeSwitch).filter((m) => m.event === 'command');
+  assert.ok(switchCmds.some((m) => m.func === 'loadVideoById' && m.args[0] === 'switchVid66'));
+  assert.ok(switchCmds.some((m) => m.func === 'playVideo'));
+
+  // A slow widget that is still buffering must stay pending (no forced pause).
+  events.length = 0;
+  dispatchYt(persistent.contentWindow, { event: 'onStateChange', info: 3 });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  assert.equal(player._yt.state, 3);
+  assert.equal(events.includes('pause'), false, 'buffering must not be forced into paused');
+  player.stop();
 } finally {
   globalThis.Audio = saved.Audio;
   if (saved.window === undefined) delete globalThis.window;

@@ -804,6 +804,9 @@ const YT_PLAYER_URL = 'https://www.youtube.com/youtubei/v1/player?prettyPrint=fa
 const YT_SEARCH_URL = 'https://www.youtube.com/youtubei/v1/search?prettyPrint=false';
 const YT_PROFILES = [
   {
+    // VISIONOS returns progressive googlevideo URLs without the ~1 MiB range
+    // gate that IOS/ANDROID URLs carry from Cloudflare egress (verified 206
+    // for mid-file and full ranges), so it is the primary extractor.
     name: 'VISIONOS',
     version: '1.02',
     clientId: 101,
@@ -818,13 +821,8 @@ const YT_PROFILES = [
     },
   },
   {
-    name: 'ANDROID',
-    version: '20.10.38',
-    clientId: 3,
-    ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip',
-    extra: { androidSdkVersion: 34, osName: 'Android', osVersion: '14', hl: 'en', gl: 'US' },
-  },
-  {
+    // IOS usually answers OK from Cloudflare egress once the visitor session
+    // is sent; kept as fallback when VISIONOS is challenged.
     name: 'IOS',
     version: '20.10.4',
     clientId: 5,
@@ -837,6 +835,13 @@ const YT_PROFILES = [
       hl: 'en',
       gl: 'US',
     },
+  },
+  {
+    name: 'ANDROID',
+    version: '20.10.38',
+    clientId: 3,
+    ua: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14; en_US) gzip',
+    extra: { androidSdkVersion: 34, osName: 'Android', osVersion: '14', hl: 'en', gl: 'US' },
   },
   {
     name: 'ANDROID_VR',
@@ -855,9 +860,51 @@ const YT_PROFILES = [
   },
 ];
 const ytAudioCache = new Map();
+let ytSessionCache = { at: 0, visitorData: '', cookie: '' };
 
-function ytClient(profile) {
-  return { clientName: profile.name, clientVersion: profile.version, ...profile.extra };
+// Cloudflare egress is often bot-checked by YouTube's InnerTube API. Sending
+// the visitorData + cookies from a real youtube.com HTML visit turns the same
+// request into an accepted session from the same IP (verified with IOS/ANDROID
+// profiles). Cache the visitor session briefly to keep stream startup fast.
+async function ytGetVisitor() {
+  if (ytSessionCache.visitorData && Date.now() - ytSessionCache.at < 20 * 60 * 1000) {
+    return ytSessionCache;
+  }
+  try {
+    const res = await fetchWithTimeout(
+      'https://www.youtube.com/',
+      {
+        headers: {
+          'user-agent': YT_CHROME_UA,
+          'accept-language': 'en-US,en;q=0.9',
+          accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        },
+      },
+      8000
+    );
+    const html = res.ok ? await res.text() : '';
+    if (!res.ok && res.body && res.body.cancel) res.body.cancel().catch(() => {});
+    const m = html.match(/"visitorData":"([^"]+)"/);
+    let cookie = '';
+    try {
+      const list = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+      cookie = list.map((x) => String(x).split(';')[0]).filter(Boolean).join('; ');
+    } catch {
+      cookie = '';
+    }
+    if (m && m[1]) {
+      ytSessionCache = { at: Date.now(), visitorData: m[1], cookie };
+    }
+  } catch {
+    // Resolve without the visitor session; profile retries still apply.
+  }
+  return ytSessionCache;
+}
+
+function ytClient(profile, session = null) {
+  const client = { clientName: profile.name, clientVersion: profile.version, ...profile.extra };
+  if (session && session.visitorData) client.visitorData = session.visitorData;
+  return client;
 }
 
 async function ytPost(url, body, headers, timeoutMs = 12000) {
@@ -1152,6 +1199,7 @@ function ytCacheAudio(videoId, format, profile, ua) {
     ua,
     profile,
     itag: format.itag,
+    contentLength: Math.max(0, Number(format.contentLength) || 0),
     expiresAt,
   };
   ytAudioCache.set(videoId, entry);
@@ -1164,14 +1212,15 @@ function ytCacheAudio(videoId, format, profile, ua) {
 // ytInitialPlayerResponse with direct googlevideo audio formats, so it is the
 // last resolver fallback before giving up.
 async function ytResolveAudioHtml(videoId, excluded = new Set()) {
+  const session = await ytGetVisitor();
+  const htmlHeaders = {
+    'user-agent': YT_CHROME_UA,
+    'accept-language': 'ru-RU,ru;q=0.9,en;q=0.8',
+  };
+  if (session && session.cookie) htmlHeaders.cookie = session.cookie;
   const res = await fetchWithTimeout(
     `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&bpctr=9999999999&has_verified=1`,
-    {
-      headers: {
-        'user-agent': YT_CHROME_UA,
-        'accept-language': 'ru-RU,ru;q=0.9,en;q=0.8',
-      },
-    },
+    { headers: htmlHeaders },
     12000
   );
   if (!res.ok) {
@@ -1192,24 +1241,31 @@ async function ytResolveAudioHtml(videoId, excluded = new Set()) {
 
 const YT_PROFILE_ROUNDS = 2;
 
-async function ytResolveAudio(videoId, { excludeUrls = null } = {}) {
+async function ytResolveAudio(videoId, { excludeUrls = null, skipProfiles = null } = {}) {
   const excluded = excludeUrls instanceof Set ? excludeUrls : new Set();
+  const skipped = skipProfiles instanceof Set ? skipProfiles : new Set();
   const cached = ytAudioCache.get(videoId);
-  if (cached && !excluded.has(cached.url) && cached.expiresAt > Date.now() + 60000) return cached;
+  if (cached && !excluded.has(cached.url) && !skipped.has(cached.profile) && cached.expiresAt > Date.now() + 60000) {
+    return cached;
+  }
+  const session = await ytGetVisitor();
   const errors = [];
   for (let round = 0; round < YT_PROFILE_ROUNDS; round++) {
     // YouTube's bot check hits Cloudflare egress in bursts; a second pass a
     // moment later, starting from a different client, usually goes through.
     if (round > 0) await new Promise((resolve) => setTimeout(resolve, 250 * round));
     const offset = round % YT_PROFILES.length;
-    const profiles = YT_PROFILES.slice(offset).concat(YT_PROFILES.slice(0, offset));
+    const profiles = YT_PROFILES.slice(offset)
+      .concat(YT_PROFILES.slice(0, offset))
+      .filter((profile) => !skipped.has(profile.name));
+    if (!profiles.length) break;
     let hardRejected = 0;
     for (const profile of profiles) {
       try {
         const res = await ytPost(
           YT_PLAYER_URL,
           {
-            context: { client: ytClient(profile) },
+            context: { client: ytClient(profile, session) },
             videoId,
             contentCheckOk: true,
             racyCheckOk: true,
@@ -1218,6 +1274,8 @@ async function ytResolveAudio(videoId, { excludeUrls = null } = {}) {
             'user-agent': profile.ua,
             'x-youtube-client-name': String(profile.clientId),
             'x-youtube-client-version': profile.version,
+            ...(session && session.visitorData ? { 'x-goog-visitor-id': session.visitorData } : {}),
+            ...(session && session.cookie ? { cookie: session.cookie } : {}),
           },
           10000
         );
@@ -1272,6 +1330,7 @@ async function ytResolveAudio(videoId, { excludeUrls = null } = {}) {
           ua: profile.ua,
           profile: profile.name,
           itag: format.itag,
+          contentLength: Math.max(0, Number(format.contentLength) || 0),
           expiresAt,
         };
         ytAudioCache.set(videoId, entry);
@@ -1293,61 +1352,266 @@ async function ytResolveAudio(videoId, { excludeUrls = null } = {}) {
   throw err;
 }
 
+// One upstream fetch stays bounded (usually 1 MiB): googlevideo throttles
+// open-ended/large requests starting at 0 to a crawl, while bounded chunks
+// answer in ~1s. Client Range requests are satisfied from a stream of bounded
+// chunks under one 206 response.
+const YT_STREAM_CHUNK = 1024 * 1024;
+
+function ytParseByteRange(header) {
+  if (!header) return { start: 0, end: null, suffix: null };
+  const m = /^bytes=(\d*)-(\d*)$/i.exec(String(header).trim());
+  if (!m) return null;
+  const a = m[1];
+  const b = m[2];
+  if (a === '' && b === '') return null;
+  if (a === '') {
+    const n = Number(b);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return { start: null, end: null, suffix: Math.floor(n) };
+  }
+  const start = Number(a);
+  if (!Number.isFinite(start) || start < 0) return null;
+  if (b === '') return { start: Math.floor(start), end: null, suffix: null };
+  const end = Number(b);
+  if (!Number.isFinite(end) || end < start) return null;
+  return { start: Math.floor(start), end: Math.floor(end), suffix: null };
+}
+
+function ytParseContentRange(header) {
+  const m = /^bytes\s+(\d+)-(\d+)\/(\d+|\*)$/i.exec(String(header || '').trim());
+  if (!m) return null;
+  return {
+    start: Number(m[1]),
+    end: Number(m[2]),
+    total: m[3] === '*' ? 0 : Number(m[3]),
+  };
+}
+
+function ytRange416(total) {
+  return new Response(null, {
+    status: 416,
+    headers: {
+      'content-range': `bytes */${total || 0}`,
+      'accept-ranges': 'bytes',
+      'cache-control': 'no-store',
+      ...CORS_HEADERS,
+    },
+  });
+}
+
 async function handleYtStream(request, url) {
   const id = String(url.searchParams.get('id') || '').trim();
   if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return fail('bad video id', 400);
   if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
-  const range = request.headers.get('range') || 'bytes=0-';
-  const fetchUpstream = async (audio) =>
-    fetchWithTimeout(
-      audio.url,
-      {
-        method: 'GET',
-        headers: {
-          'user-agent': audio.ua,
-          referer: 'https://www.youtube.com/',
-          origin: 'https://www.youtube.com',
-          range,
+  const parsedRange = ytParseByteRange(request.headers.get('range'));
+  if (!parsedRange) return ytRange416(0);
+
+  const excluded = new Set();
+  const skipProfiles = new Set();
+  let entry = null;
+
+  async function openChunk(rangeStart, rangeEnd, { allowSwitchProfile = true, tries = 0 } = {}) {
+    const maxTries = tries || YT_PROFILES.length + 1;
+    for (let attempt = 0; attempt < maxTries; attempt++) {
+      if (!entry) entry = await ytResolveAudio(id, { excludeUrls: excluded, skipProfiles });
+      const res = await fetchWithTimeout(
+        entry.url,
+        {
+          method: 'GET',
+          headers: {
+            'user-agent': entry.ua,
+            referer: 'https://www.youtube.com/',
+            origin: 'https://www.youtube.com',
+            range: `bytes=${rangeStart}-${rangeEnd}`,
+          },
         },
-      },
-      20000
-    );
-  let upstream;
-  let entry;
-  try {
-    const excluded = new Set();
-    for (let attempt = 0; attempt < 3; attempt++) {
-      entry = await ytResolveAudio(id, { excludeUrls: excluded });
-      upstream = await fetchUpstream(entry);
-      if (upstream.status !== 403 && upstream.status !== 404 && upstream.status !== 410) break;
-      if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
-      excluded.add(entry.url);
-      ytAudioCache.delete(id);
-      upstream = null;
+        20000
+      );
+      if (res.status === 200 || res.status === 206) return res;
+      if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+      // 403 past ~1 MiB means the cached client URL is range-gated; skip that
+      // profile on the next resolve. During playback, a fresh URL for the same
+      // profile is tried first because the old link may simply have expired.
+      if (res.status === 403 || res.status === 404 || res.status === 410) {
+        excluded.add(entry.url);
+        if (allowSwitchProfile && entry.profile) skipProfiles.add(entry.profile);
+        ytAudioCache.delete(id);
+        entry = null;
+        continue;
+      }
+      return res;
     }
+    return null;
+  }
+
+  try {
+    entry = await ytResolveAudio(id, { excludeUrls: excluded, skipProfiles });
   } catch (e) {
     return fail(`YouTube stream: ${e && e.message ? e.message : e}`, 502);
   }
-  if (!upstream) return fail('YouTube stream: все форматы отклонили запрос', 502);
-  if (upstream.status !== 200 && upstream.status !== 206) {
-    if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
-    return fail(`YouTube stream HTTP ${upstream.status}`, 502);
+
+  let total = Math.max(0, Number(entry.contentLength) || 0);
+  let desiredStart = parsedRange.start == null ? 0 : parsedRange.start;
+  let desiredEnd = parsedRange.end;
+
+  if (parsedRange.suffix != null) {
+    if (!total) {
+      const probe = await openChunk(0, 0, { allowSwitchProfile: true });
+      if (!probe) return fail('YouTube stream: все форматы отклонили запрос', 502);
+      if (probe.status === 416) {
+        const t = ytParseContentRange(probe.headers.get('content-range'));
+        if (probe.body && probe.body.cancel) probe.body.cancel().catch(() => {});
+        return ytRange416(t ? t.total : 0);
+      }
+      if (probe.status !== 200 && probe.status !== 206) {
+        if (probe.body && probe.body.cancel) probe.body.cancel().catch(() => {});
+        return fail(`YouTube stream HTTP ${probe.status}`, 502);
+      }
+      const cr = ytParseContentRange(probe.headers.get('content-range'));
+      total = (cr && cr.total) || Number(probe.headers.get('content-length')) || 0;
+      if (probe.body && probe.body.cancel) probe.body.cancel().catch(() => {});
+      if (!total) return fail('YouTube stream: неизвестный размер потока', 502);
+    }
+    desiredStart = Math.max(0, total - parsedRange.suffix);
+    desiredEnd = total - 1;
+  } else if (total) {
+    if (desiredStart >= total) return ytRange416(total);
+    if (desiredEnd != null) desiredEnd = Math.min(desiredEnd, total - 1);
+    else desiredEnd = total - 1;
   }
+
+  let first;
+  try {
+    const firstEndRequested =
+      desiredEnd != null
+        ? Math.min(desiredStart + YT_STREAM_CHUNK - 1, desiredEnd)
+        : desiredStart + YT_STREAM_CHUNK - 1;
+    first = await openChunk(desiredStart, firstEndRequested, { allowSwitchProfile: true });
+  } catch (e) {
+    return fail(`YouTube stream: ${e && e.message ? e.message : e}`, 502);
+  }
+  if (!first) return fail('YouTube stream: все форматы отклонили запрос', 502);
+  if (first.status === 416) {
+    const cr = ytParseContentRange(first.headers.get('content-range'));
+    if (first.body && first.body.cancel) first.body.cancel().catch(() => {});
+    return ytRange416((cr && cr.total) || total);
+  }
+  if (first.status !== 200 && first.status !== 206) {
+    if (first.body && first.body.cancel) first.body.cancel().catch(() => {});
+    return fail(`YouTube stream HTTP ${first.status}`, 502);
+  }
+
+  const contentType = first.headers.get('content-type') || entry.mimeType || 'audio/mp4';
+  if (request.method === 'HEAD') {
+    if (first.body && first.body.cancel) first.body.cancel().catch(() => {});
+    const cr = ytParseContentRange(first.headers.get('content-range'));
+    if (cr && cr.total) total = cr.total;
+    if (!total) total = Number(first.headers.get('content-length')) || 0;
+    if (!total) return fail('YouTube stream: неизвестный размер потока', 502);
+    const end = desiredEnd != null ? Math.min(desiredEnd, total - 1) : total - 1;
+    if (desiredStart >= total) return ytRange416(total);
+    return new Response(null, {
+      status: 206,
+      headers: {
+        'content-type': contentType,
+        'accept-ranges': 'bytes',
+        'content-length': String(end - desiredStart + 1),
+        'content-range': `bytes ${desiredStart}-${end}/${total}`,
+        'cache-control': 'no-store',
+        ...CORS_HEADERS,
+      },
+    });
+  }
+
+  let firstBuf;
+  try {
+    firstBuf = new Uint8Array(await first.arrayBuffer());
+  } catch (e) {
+    return fail(`YouTube stream: ${e && e.message ? e.message : e}`, 502);
+  }
+  const cr = ytParseContentRange(first.headers.get('content-range'));
+  if (first.status === 200) {
+    if (!total || firstBuf.length > total) total = firstBuf.length;
+  } else if (cr && cr.total) {
+    total = cr.total;
+  }
+  if (!total) total = desiredEnd != null ? desiredEnd + 1 : desiredStart + firstBuf.length;
+  if (desiredEnd == null) desiredEnd = total - 1;
+  desiredEnd = Math.min(desiredEnd, total - 1);
+  if (desiredStart >= total || desiredEnd < desiredStart) return ytRange416(total);
+
+  if (first.status === 200) {
+    // Upstream ignored Range and returned the whole file: keep only the slice.
+    const from = desiredStart;
+    const to = Math.min(desiredEnd + 1, firstBuf.length);
+    firstBuf = firstBuf.slice(from, to);
+  }
+  const maxFirst = desiredEnd - desiredStart + 1;
+  if (firstBuf.length > maxFirst) firstBuf = firstBuf.slice(0, maxFirst);
+  if (!firstBuf.length) return fail('YouTube stream: пустой ответ', 502);
+
+  const status = 206;
   const headers = {
-    'content-type': upstream.headers.get('content-type') || entry.mimeType,
-    'accept-ranges': upstream.headers.get('accept-ranges') || 'bytes',
+    'content-type': contentType,
+    'accept-ranges': 'bytes',
+    'content-length': String(maxFirst),
+    'content-range': `bytes ${desiredStart}-${desiredEnd}/${total}`,
     'cache-control': 'no-store',
     ...CORS_HEADERS,
   };
-  const len = upstream.headers.get('content-length');
-  if (len) headers['content-length'] = len;
-  const cr = upstream.headers.get('content-range');
-  if (cr) headers['content-range'] = cr;
-  if (request.method === 'HEAD') {
-    if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
-    return new Response(null, { status: upstream.status, headers });
-  }
-  return new Response(upstream.body, { status: upstream.status, headers });
+
+  let sentFirst = false;
+  let nextOffset = desiredStart;
+  let cancelled = false;
+  const body = new ReadableStream({
+    async pull(controller) {
+      try {
+        if (cancelled) return;
+        if (sentFirst && nextOffset > desiredEnd) {
+          controller.close();
+          return;
+        }
+        let bytes;
+        if (!sentFirst) {
+          sentFirst = true;
+          bytes = firstBuf;
+        } else {
+          const end = Math.min(nextOffset + YT_STREAM_CHUNK - 1, desiredEnd);
+          const res = await openChunk(nextOffset, end, { allowSwitchProfile: false, tries: 4 });
+          if (!res) {
+            controller.error(new Error('YouTube stream: все форматы отклонили запрос'));
+            return;
+          }
+          if (res.status !== 200 && res.status !== 206) {
+            if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+            controller.error(new Error(`YouTube stream HTTP ${res.status}`));
+            return;
+          }
+          bytes = new Uint8Array(await res.arrayBuffer());
+          if (res.status === 200) {
+            if (nextOffset > 0) bytes = bytes.slice(nextOffset);
+          }
+          const remaining = desiredEnd - nextOffset + 1;
+          if (bytes.length > remaining) bytes = bytes.slice(0, remaining);
+        }
+        if (cancelled) return;
+        if (!bytes || !bytes.length) {
+          controller.error(new Error('YouTube stream: пустой фрагмент'));
+          return;
+        }
+        controller.enqueue(bytes);
+        nextOffset += bytes.length;
+        if (nextOffset > desiredEnd) controller.close();
+      } catch (e) {
+        controller.error(e);
+      }
+    },
+    cancel() {
+      cancelled = true;
+    },
+  });
+  return new Response(body, { status, headers });
 }
 
 export async function handle(request, env = {}) {

@@ -118,6 +118,12 @@ async function withFetchMock(mock, fn) {
   await withFetchMock(
     async (url, opts = {}) => {
       const u = String(url);
+      if (u === 'https://www.youtube.com/') {
+        return new Response('<html>"visitorData":"vd-test-123"</html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
       if (u === 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false') {
         playerCalls++;
         return jsonResponse({

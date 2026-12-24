@@ -405,7 +405,10 @@ async function getStream(track, { skip = [] } = {}) {
     };
     try {
       const out = await probeStream(stream, {
-        timeoutMs: /\/yt\/stream(?:\?|$)/.test(String((stream && stream.url) || '')) ? 2200 : 8000,
+        // IOS/visitor-session extraction in the proxy works but a cold resolve
+        // plus mobile RTT can exceed 2s; do not fall back to the iframe too early
+        // or iPhone loses native background audio.
+        timeoutMs: /\/yt\/stream(?:\?|$)/.test(String((stream && stream.url) || '')) ? 5500 : 8000,
       });
       trace('probe', 'ok', { ...info, ms: Date.now() - probeStarted });
       return out;
@@ -683,6 +686,7 @@ function prefetchNext() {
       if (prefetch.trackId === next.id) {
         prefetch.stream = stream;
         trace('prefetch', 'ready', { track: next.id, provider: stream.provider || '', embed: !!stream.embed });
+        if (stream.embed && stream.videoId) player.prewarmYouTube(stream.videoId, next, { liked: Store.isFavorite(state, next.id) });
       }
     })
     .catch((e) => {
@@ -759,7 +763,19 @@ async function playQueue(index, { userGesture = false } = {}) {
   // silent source inside the user gesture: clearing src after unlock would lose
   // the iOS gesture grant before the async resolver hands back a real stream.
   player.stop();
-  if (userGesture) player.unlock();
+  if (userGesture) {
+    player.unlock();
+    // Known YouTube ids (online results / cached catalog matches) prewarm the
+    // persistent embed iframe inside the tap so its slow bootstrap starts now.
+    const mapped = state.sourceMap[track.id];
+    const ytId =
+      track.source === 'youtube'
+        ? track.sourceKey || track.providerId || ''
+        : mapped && mapped.provider === 'youtube'
+          ? mapped.providerId || ''
+          : '';
+    if (ytId) player.prewarmYouTube(ytId, track, { liked: Store.isFavorite(state, track.id) });
+  }
   updatePlayerBar(track, { isLoading: true });
   renderWave();
   const res = await startStream(track, token);
@@ -1032,6 +1048,13 @@ function applySearchView({ query, soundcloud = [], youtube = [], errors = {}, ca
     $('searchHint').textContent =
       `SoundCloud ${scTracks.length} · YouTube ${ytTracks.length} · ${timing}. Тап — играть, ♥ — в избранное.`;
     setNet(true);
+    // Pre-create/cue the persistent hidden iframe for the top YouTube result
+    // while the user reads the list; tapping it then posts playVideo at once.
+    const topYt = searchResults.find((t) => t.source === 'youtube' && t.sourceKey);
+    if (topYt) {
+      trace('prefetch', 'prewarm-embed', { track: topYt.id, videoId: topYt.sourceKey });
+      player.prewarmYouTube(topYt.sourceKey, topYt, { liked: Store.isFavorite(state, topYt.id) });
+    }
     // Warm the first result when nothing is playing so the first tap starts
     // immediately; never steal the prefetch slot of an active queue.
     if (!currentTrack && searchResults[0] && prefetch.trackId !== searchResults[0].id) {
@@ -1040,7 +1063,13 @@ function applySearchView({ query, soundcloud = [], youtube = [], errors = {}, ca
       trace('prefetch', 'warm', { track: first.id, title: first.title || '', source: first.source || '' });
       getStream(first)
         .then((stream) => {
-          if (prefetch.trackId === first.id) prefetch.stream = stream;
+          if (prefetch.trackId === first.id) {
+            prefetch.stream = stream;
+            if (stream.embed && stream.videoId) {
+              trace('prefetch', 'prewarm-embed', { track: first.id, videoId: stream.videoId });
+              player.prewarmYouTube(stream.videoId, first, { liked: Store.isFavorite(state, first.id) });
+            }
+          }
         })
         .catch((e) => {
           trace('prefetch', 'warm-failed', {

@@ -23,6 +23,12 @@ async function withFetchMock(mock, fn) {
     async (url, opts = {}) => {
       const u = String(url);
       calls.push(u);
+      if (u === 'https://www.youtube.com/') {
+        return new Response('<html>"visitorData":"vd-test-123"</html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
       if (u === 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false') {
         playerCalls++;
         if (playerCalls <= 4) {
@@ -76,6 +82,12 @@ async function withFetchMock(mock, fn) {
   await withFetchMock(
     async (url) => {
       const u = String(url);
+      if (u === 'https://www.youtube.com/') {
+        return new Response('<html>"visitorData":"vd-test-123"</html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
       if (u === 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false') {
         playerCalls++;
         return jsonResponse({
@@ -128,6 +140,12 @@ async function withFetchMock(mock, fn) {
   let playerCalls = 0;
   await withFetchMock(
     async (url) => {
+      if (String(url) === 'https://www.youtube.com/') {
+        return new Response('<html>"visitorData":"vd-test-123"</html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
       if (String(url) === 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false') {
         playerCalls++;
         return jsonResponse({ playabilityStatus: { status: 'UNPLAYABLE', reason: 'Видео недоступно' } });
