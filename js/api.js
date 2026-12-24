@@ -1,4 +1,4 @@
-import { PROXY_URL } from './config.js';
+import { PROXY_URL, PROXY_URLS } from './config.js';
 
 async function parseResponse(res, { allowError = false } = {}) {
   const text = await res.text();
@@ -15,6 +15,7 @@ async function parseResponse(res, { allowError = false } = {}) {
       `HTTP ${res.status}`;
     const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
     err.status = res.status;
+    if (res.status >= 500) err.retryable = true;
     throw err;
   }
   if (data && data.error && !allowError) {
@@ -36,19 +37,161 @@ export class Api {
   constructor(getConfiguredProxy) {
     this.getConfiguredProxy = getConfiguredProxy;
     this.vkCookies = null;
+    this.activeBase = '';
+    this._pendingHealth = null;
   }
 
   setVkCookies(cookies) {
     this.vkCookies = cookies && cookies.p && cookies.remixsid ? { ...cookies } : null;
   }
 
+  /** Candidate proxy bases in preference order (configured, same-origin, defaults). */
+  candidates() {
+    const list = [];
+    const add = (value) => {
+      const base = String(value || '').trim().replace(/\/+$/, '');
+      if (base && !list.includes(base)) list.push(base);
+    };
+    add(this.getConfiguredProxy());
+    // When the app is served by the combined Worker, its own origin is a proxy
+    // too; the /health race below only selects it if it actually answers.
+    if (
+      typeof location !== 'undefined' &&
+      location &&
+      /^https?:$/.test(location.protocol || '') &&
+      location.origin
+    ) {
+      add(location.origin);
+    }
+    for (const url of PROXY_URLS) add(url);
+    add(PROXY_URL);
+    add('./api');
+    return list;
+  }
+
   base() {
-    const configured = String(this.getConfiguredProxy() || '').trim();
+    if (this.activeBase) return this.activeBase;
+    const configured = String(this.getConfiguredProxy() || '').trim().replace(/\/+$/, '');
     const base = configured || PROXY_URL || './api';
     return base.replace(/\/+$/, '');
   }
 
-  async request(path, { method = 'GET', body, headers = {}, allowError = false, timeoutMs = 15000 } = {}) {
+  clearActive() {
+    this.activeBase = '';
+    this._pendingHealth = null;
+  }
+
+  async _raceHealth(timeoutMs = 4000) {
+    const bases = this.candidates();
+    if (!bases.length) throw new Error('список прокси пуст');
+    const controllers = [];
+    const startTimers = [];
+    const probe = (base, index) =>
+      new Promise((resolve, reject) => {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        if (controller) controllers.push(controller);
+        let timer = null;
+        const start = () => {
+          timer = setTimeout(() => {
+            if (controller) {
+              try {
+                controller.abort();
+              } catch {
+                // already aborted
+              }
+            }
+            reject(new Error(`health timeout ${timeoutMs}ms`));
+          }, timeoutMs);
+          fetch(`${base}/health`, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: controller ? controller.signal : undefined,
+          })
+            .then(async (res) => {
+              if (!res.ok) throw new Error(`HTTP ${res.status}`);
+              const data = await res.json();
+              if (!data || data.ok !== true) throw new Error('bad health response');
+              clearTimeout(timer);
+              resolve({ base, data });
+            })
+            .catch((e) => {
+              clearTimeout(timer);
+              reject(e);
+            });
+        };
+        // Small stagger keeps the preferred candidate ahead when several
+        // proxies are healthy while still reaching a backup fast when it is dark.
+        const delay = index === 0 ? 0 : Math.min(600, index * 120);
+        if (delay === 0) start();
+        else startTimers.push(setTimeout(start, delay));
+      });
+    try {
+      const winner = await Promise.any(bases.map((base, i) => probe(base, i)));
+      this.activeBase = winner.base;
+      return winner;
+    } catch {
+      this.activeBase = '';
+      throw new Error(`прокси не ответил (проверено адресов: ${bases.length})`);
+    } finally {
+      for (const t of startTimers) clearTimeout(t);
+      for (const c of controllers) {
+        try {
+          c.abort();
+        } catch {
+          // already settled
+        }
+      }
+    }
+  }
+
+  async health() {
+    const pending = this._raceHealth();
+    this._pendingHealth = pending;
+    try {
+      const winner = await pending;
+      return winner.data;
+    } finally {
+      if (this._pendingHealth === pending) this._pendingHealth = null;
+    }
+  }
+
+  async request(path, { method = 'GET', body, headers = {}, allowError = false, timeoutMs = 20000 } = {}) {
+    if (!this.activeBase && this._pendingHealth) {
+      try {
+        await this._pendingHealth;
+      } catch {
+        // health race failed; request() still walks every candidate below.
+      }
+    }
+    const bases = [];
+    if (this.activeBase) bases.push(this.activeBase);
+    for (const b of this.candidates()) if (!bases.includes(b)) bases.push(b);
+    let lastError = null;
+    for (let i = 0; i < bases.length; i++) {
+      const base = bases[i];
+      // Walking multiple candidates before a winner is known: keep each
+      // attempt bounded so a blocked domain does not stall a search for 20 s.
+      const attemptTimeout = bases.length > 1 && !this.activeBase ? Math.min(timeoutMs, 6000) : timeoutMs;
+      try {
+        const data = await this._requestBase(base, path, {
+          method,
+          body,
+          headers,
+          allowError,
+          timeoutMs: attemptTimeout,
+        });
+        this.activeBase = base;
+        return data;
+      } catch (e) {
+        lastError = e;
+        if (this.activeBase === base && e && e.retryable) this.activeBase = '';
+        if (!e || !e.retryable || i === bases.length - 1) throw e;
+      }
+    }
+    throw lastError || new Error('прокси недоступен');
+  }
+
+  async _requestBase(base, path, { method, body, headers, allowError, timeoutMs }) {
     const opts = { method, headers: { ...headers } };
     if (body !== undefined && body !== null) {
       if (typeof body === 'string' || body instanceof URLSearchParams || body instanceof FormData) {
@@ -67,19 +210,19 @@ export class Api {
     let res;
     try {
       try {
-        res = await fetch(this.base() + path, opts);
+        res = await fetch(base + path, opts);
       } catch (e) {
-        if (e && e.name === 'AbortError') throw new Error(`прокси не ответил за ${Math.round(timeoutMs / 1000)} с`);
-        throw new Error(`сеть/прокси недоступны (${e && e.message ? e.message : e})`);
+        const err =
+          e && e.name === 'AbortError'
+            ? new Error(`прокси не ответил за ${Math.round(timeoutMs / 1000)} с`)
+            : new Error(`сеть/прокси недоступны (${e && e.message ? e.message : e})`);
+        err.retryable = true;
+        throw err;
       }
       return await parseResponse(res, { allowError });
     } finally {
       if (timer) clearTimeout(timer);
     }
-  }
-
-  async health() {
-    return this.request('/health');
   }
 
   async scSearch(query, limit = 20) {
