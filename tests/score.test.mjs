@@ -42,4 +42,18 @@ assert.equal(durationFits(200000, 211), false);
 assert.ok(titleScore('Устрой дестрой', 'Устрой дестрой') > 0.9);
 assert.ok(artistScore('Noize MC', 'Noize MC') > 0.9);
 
+// Cross-provider match: artist is only in the uploader's title, not in the
+// uploader field; the artistInTitle option recovers the match.
+{
+  const track = { title: 'Song A B', artist: 'X Y', durationMs: 200000 };
+  const cand = { providerId: 'c1', title: 'X Y Song A', artist: 'uploader', durationSec: 200 };
+  assert.equal(pickBest(track, [cand], 0.72).best, null);
+  const cross = pickBest(track, [cand], 0.72, { artistInTitle: true });
+  assert.equal(cross.best && cross.best.providerId, 'c1');
+  assert.ok(cross.score >= 0.72);
+}
+
+// feat / ft normalize to the same token
+assert.equal(titleScore('Song ft. Guest', 'Song feat Guest'), 1);
+
 console.log('score.test.mjs: PASS');

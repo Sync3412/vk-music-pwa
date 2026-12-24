@@ -6,6 +6,7 @@ import {
   isOnlineTrack,
   interleaveResults,
   probeStream,
+  soundcloudQueries,
   SC_THRESHOLD,
   YT_THRESHOLD,
 } from '../js/resolver.js';
@@ -167,7 +168,7 @@ assert.equal(YT_THRESHOLD, 0.7);
   assert.equal(res.fromSourceMap, false);
   assert.deepEqual(
     calls.map((c) => c.fn),
-    ['scSearch', 'scStream']
+    ['scSearch', 'scSearch', 'scStream']
   );
 }
 
@@ -265,7 +266,7 @@ assert.equal(YT_THRESHOLD, 0.7);
   );
   assert.deepEqual(
     calls.map((c) => c.fn),
-    ['scStream', 'scSearch', 'ytSearch']
+    ['scStream', 'scSearch', 'scSearch', 'ytSearch']
   );
 }
 
@@ -358,7 +359,7 @@ assert.equal(YT_THRESHOLD, 0.7);
   assert.deepEqual(probedUrls, ['https://sc.test/555', 'https://proxy.test/yt/stream?id=dQw4w9WgXcQ']);
   assert.deepEqual(
     calls.map((c) => c.fn),
-    ['scStream', 'scSearch', 'ytSearch', 'ytStream']
+    ['scStream', 'scSearch', 'scSearch', 'ytSearch', 'ytStream']
   );
 }
 
@@ -397,7 +398,7 @@ assert.equal(YT_THRESHOLD, 0.7);
   assert.equal(res.stream.url, 'https://sc.test/808');
   assert.deepEqual(
     calls.map((c) => c.fn),
-    ['ytStream', 'scSearch', 'scStream']
+    ['ytStream', 'scSearch', 'scSearch', 'scStream']
   );
 
   // When one provider is already marked failed, the online track goes straight
@@ -424,6 +425,89 @@ assert.equal(YT_THRESHOLD, 0.7);
     calls2.map((c) => c.fn),
     ['ytSearch', 'ytStream']
   );
+}
+
+// SoundCloud queries drop promo noise and the redundant artist prefix
+{
+  assert.deepEqual(
+    soundcloudQueries({ title: 'Taylor Swift - Shake It Off (Official Video)', artist: 'Taylor Swift' }),
+    ['Taylor Swift - Shake It Off', 'Shake It Off']
+  );
+  assert.deepEqual(
+    soundcloudQueries({ title: 'Rammstein - Deutschland (Official Video)', artist: 'Rammstein Official' }),
+    ['Rammstein - Deutschland', 'Deutschland']
+  );
+  assert.deepEqual(soundcloudQueries({ title: 'Get Lucky', artist: 'Daft Punk' }), [
+    'Daft Punk Get Lucky',
+    'Get Lucky',
+  ]);
+  assert.deepEqual(soundcloudQueries({ title: 'Track X', artist: 'Artist' }), ['Artist Track X', 'Track X']);
+}
+
+// Online YouTube: the SoundCloud fallback races the failing native probe, so
+// the SoundCloud match starts without waiting for /yt/stream to time out, and
+// a fan upload whose title carries the artist still matches.
+{
+  const scCand = {
+    provider: 'soundcloud',
+    providerId: '909',
+    title: 'X Y Song A',
+    artist: 'uploader',
+    durationSec: 200,
+  };
+  const { api, calls } = fakeApi({
+    scSearch: async (q, limit) => {
+      calls.push({ fn: 'scSearch', q, limit });
+      return [scCand];
+    },
+  });
+  const track = {
+    id: 'online:youtube:SongAB12345',
+    source: 'youtube',
+    sourceKey: 'SongAB12345',
+    title: 'Song A B (Official Video)',
+    artist: 'X Y',
+    durationMs: 200000,
+  };
+  const started = Date.now();
+  const res = await resolveTrackStream(api, track, {
+    probe: async (stream) => {
+      if (stream.url.includes('/yt/stream')) {
+        await new Promise((r) => setTimeout(r, 400));
+        throw new Error('YouTube stream HTTP 502');
+      }
+      return stream;
+    },
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(res.provider, 'soundcloud');
+  assert.equal(res.providerId, '909');
+  assert.ok(elapsed < 300, `SoundCloud fallback waited for the native probe (${elapsed}ms)`);
+  assert.deepEqual(
+    calls.map((c) => c.fn),
+    ['ytStream', 'scSearch', 'scSearch', 'scStream']
+  );
+}
+
+// Online YouTube: a native stream that answers first wins the race even when
+// the SoundCloud search is still pending.
+{
+  const { api } = fakeApi({
+    scSearch: () => new Promise(() => {}),
+  });
+  const track = {
+    id: 'online:youtube:goodVidId1',
+    source: 'youtube',
+    sourceKey: 'goodVidId1',
+    title: 'Song A B',
+    artist: 'X Y',
+    durationMs: 200000,
+  };
+  const started = Date.now();
+  const res = await resolveTrackStream(api, track, { probe: async (stream) => stream });
+  assert.equal(res.provider, 'youtube');
+  assert.equal(res.stream.embed, undefined);
+  assert.ok(Date.now() - started < 200);
 }
 
 console.log('resolver.test.mjs: PASS');

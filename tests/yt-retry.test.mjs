@@ -14,15 +14,14 @@ async function withFetchMock(mock, fn) {
   }
 }
 
-// First full profile round is rejected by YouTube's bot check; the next round
-// a beat later succeeds and the stream is proxied with Range intact.
+// Profiles race in parallel; one challenged client must not stall the stream
+// when another profile answers OK in the same round.
 {
-  let playerCalls = 0;
-  const calls = [];
+  const playerClients = [];
+  let googlevideoCalls = 0;
   await withFetchMock(
     async (url, opts = {}) => {
       const u = String(url);
-      calls.push(u);
       if (u === 'https://www.youtube.com/') {
         return new Response('<html>"visitorData":"vd-test-123"</html>', {
           status: 200,
@@ -30,13 +29,11 @@ async function withFetchMock(mock, fn) {
         });
       }
       if (u === 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false') {
-        playerCalls++;
-        if (playerCalls <= 4) {
+        const client = JSON.parse(opts.body).context.client.clientName;
+        playerClients.push(client);
+        if (client === 'VISIONOS' || client === 'ANDROID') {
           return jsonResponse({
-            playabilityStatus: {
-              status: 'LOGIN_REQUIRED',
-              reason: "Sign in to confirm you’re not a bot",
-            },
+            playabilityStatus: { status: 'LOGIN_REQUIRED', reason: 'Sign in to confirm you’re not a bot' },
           });
         }
         return jsonResponse({
@@ -54,6 +51,7 @@ async function withFetchMock(mock, fn) {
         });
       }
       if (u.startsWith('https://rr1.googlevideo.com/videoplayback')) {
+        googlevideoCalls++;
         return new Response(new Uint8Array([1, 2]), {
           status: 206,
           headers: { 'content-type': 'audio/mp4', 'content-range': 'bytes 0-1/2' },
@@ -70,12 +68,12 @@ async function withFetchMock(mock, fn) {
       assert.equal((await res.arrayBuffer()).byteLength, 2);
     }
   );
-  assert.equal(playerCalls, 5, 'expected one retry round after the first four profiles');
-  assert.equal(calls.filter((u) => u.startsWith('https://rr1.googlevideo.com')).length, 1);
+  assert.deepEqual(playerClients, ['VISIONOS', 'IOS', 'ANDROID', 'ANDROID_VR']);
+  assert.equal(googlevideoCalls, 1);
 }
 
 // When every InnerTube profile is bot-checked, the watch page's
-// ytInitialPlayerResponse provides a direct audio format as the final fallback.
+// ytInitialPlayerResponse races on the same tick and can still win.
 {
   let playerCalls = 0;
   let watchCalls = 0;
@@ -130,12 +128,11 @@ async function withFetchMock(mock, fn) {
       assert.equal((await res.arrayBuffer()).byteLength, 2);
     }
   );
-  assert.equal(playerCalls, 8, 'two InnerTube rounds should run before HTML fallback');
+  assert.equal(playerCalls, 4, 'one parallel round of all profiles');
   assert.equal(watchCalls, 1);
 }
 
-// A video that is genuinely unavailable stops after a single round instead of
-// burning all retries.
+// A video that is genuinely unavailable fails after the single parallel round.
 {
   let playerCalls = 0;
   await withFetchMock(

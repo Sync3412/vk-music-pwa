@@ -405,10 +405,10 @@ async function getStream(track, { skip = [] } = {}) {
     };
     try {
       const out = await probeStream(stream, {
-        // IOS/visitor-session extraction in the proxy works but a cold resolve
-        // plus mobile RTT can exceed 2s; do not fall back to the iframe too early
-        // or iPhone loses native background audio.
-        timeoutMs: /\/yt\/stream(?:\?|$)/.test(String((stream && stream.url) || '')) ? 5500 : 8000,
+        // SoundCloud fallback for a bot-checked YouTube video resolves in
+        // parallel, so the native /yt/stream probe only needs to bound the
+        // worst case before the embed iframe takes over.
+        timeoutMs: /\/yt\/stream(?:\?|$)/.test(String((stream && stream.url) || '')) ? 4500 : 8000,
       });
       trace('probe', 'ok', { ...info, ms: Date.now() - probeStarted });
       return out;

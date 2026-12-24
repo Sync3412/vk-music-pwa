@@ -8,6 +8,7 @@ export function norm(value) {
     .toLowerCase()
     .replace(/ё/g, 'е')
     .replace(/\[[^\]]*\]|\([^)]*\)/g, ' ')
+    .replace(/\b(?:feat\.?|featuring|ft\.?)\b/g, 'feat')
     .replace(/[^\p{L}\p{N}]+/gu, ' ')
     .trim();
 }
@@ -108,23 +109,30 @@ export function durationFits(wantedMs, candidateSec, toleranceSec = DURATION_TOL
   return Math.abs(wanted / 1000 - cand) <= toleranceSec;
 }
 
-export function scoreCandidate(track, candidate) {
+export function scoreCandidate(track, candidate, opts = {}) {
   const t = titleScore(track.title, candidate.title || '');
-  const a = artistScore(track.artist, candidate.artist || '');
+  let a = artistScore(track.artist, candidate.artist || '');
+  if (opts.artistInTitle) {
+    // Cross-provider matches (YouTube rows backed by a SoundCloud track):
+    // uploaders often put the artist into the title instead of the author
+    // field ("Artist - Song" uploaded by a fan account).
+    const inTitle = artistScore(track.artist, candidate.title || '');
+    if (inTitle > a) a = Number((inTitle * 0.9).toFixed(4));
+  }
   const d = durationScore(track.durationMs, candidate.durationSec);
   if (t < 0.45) return { score: Number((t * 0.4).toFixed(4)), title: t, artist: a, duration: d };
   const score = t * 0.6 + a * 0.25 + d * 0.15;
   return { score: Number(Math.max(0, Math.min(1, score)).toFixed(4)), title: t, artist: a, duration: d };
 }
 
-export function pickBest(track, candidates, threshold = 0.7) {
+export function pickBest(track, candidates, threshold = 0.7, opts = {}) {
   let best = null;
   let rejectedVersion = 0;
   let rejectedDuration = 0;
   for (const cand of candidates || []) {
     if (isBadVersion(track.title, cand.title || '')) { rejectedVersion++; continue; }
     if (!durationFits(track.durationMs, cand.durationSec)) { rejectedDuration++; continue; }
-    const s = scoreCandidate(track, cand);
+    const s = scoreCandidate(track, cand, opts);
     if (!best || s.score > best.s.score) best = { candidate: cand, s };
   }
   const rejected = { version: rejectedVersion, duration: rejectedDuration };

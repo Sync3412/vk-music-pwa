@@ -59,7 +59,7 @@ const botCheck = async (stream) => {
   assert.deepEqual(probed, ['https://proxy.test/yt/stream?id=xKpzH5bxYsk']);
   assert.deepEqual(
     calls.map((c) => c.fn),
-    ['ytStream', 'scSearch']
+    ['ytStream', 'scSearch', 'scSearch']
   );
 }
 
@@ -85,7 +85,7 @@ const botCheck = async (stream) => {
   assert.equal(res.stream.url, 'https://sc.test/808');
   assert.deepEqual(
     calls.map((c) => c.fn),
-    ['ytStream', 'scSearch', 'scStream']
+    ['ytStream', 'scSearch', 'scSearch', 'scStream']
   );
 }
 
@@ -115,7 +115,7 @@ const botCheck = async (stream) => {
   assert.deepEqual(probed, ['https://proxy.test/yt/stream?id=dQw4w9WgXcQ']);
   assert.deepEqual(
     calls.map((c) => c.fn),
-    ['scSearch', 'ytSearch', 'ytStream']
+    ['scSearch', 'scSearch', 'ytSearch', 'ytStream']
   );
   assert.ok(res.providerErrors.some((line) => line.includes('LOGIN_REQUIRED')));
 }
@@ -136,7 +136,7 @@ const botCheck = async (stream) => {
   );
   assert.deepEqual(
     calls.map((c) => c.fn),
-    ['scSearch']
+    ['scSearch', 'scSearch']
   );
 }
 
@@ -172,7 +172,7 @@ const botCheck = async (stream) => {
   assert.equal(res.stream.embed, true);
   assert.deepEqual(
     calls.map((c) => c.fn),
-    ['ytStream', 'scSearch', 'ytSearch']
+    ['ytStream', 'scSearch', 'scSearch', 'ytSearch']
   );
 }
 

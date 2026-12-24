@@ -147,7 +147,9 @@ async function withFetchMock(mock, fn) {
   assert.ok(visitorCall, 'fetches YouTube visitorData once per session');
   const playerCalls = calls.filter((c) => c.url === 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false');
   const googlevideoCalls = calls.filter((c) => c.url.startsWith('https://rr1.googlevideo.com/'));
-  assert.equal(playerCalls.length, 1);
+  // All client profiles (and the HTML page) race in parallel; the first OK
+  // entry wins without waiting for slower/challenged clients.
+  assert.equal(playerCalls.length, 4);
   assert.equal(googlevideoCalls.length, 1);
   const playerCall = playerCalls[0];
   const playerBody = JSON.parse(playerCall.opts.body);
@@ -315,7 +317,8 @@ async function withFetchMock(mock, fn) {
   const playerClients = calls
     .filter((c) => c.url.includes('/youtubei/v1/player'))
     .map((c) => JSON.parse(c.opts.body).context.client.clientName);
-  assert.deepEqual(playerClients, ['VISIONOS', 'IOS']);
+  assert.equal(playerClients[0], 'VISIONOS');
+  assert.ok(playerClients.includes('IOS'));
   const gvUrls = calls.filter((c) => c.url.startsWith('https://rr1.googlevideo.com/'));
   assert.ok(gvUrls.some((c) => c.url.includes('g=gated')));
   assert.equal(gvUrls[gvUrls.length - 1].url.includes('g=ungated'), true);

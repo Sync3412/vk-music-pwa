@@ -1221,7 +1221,7 @@ async function ytResolveAudioHtml(videoId, excluded = new Set()) {
   const res = await fetchWithTimeout(
     `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&bpctr=9999999999&has_verified=1`,
     { headers: htmlHeaders },
-    12000
+    3500
   );
   if (!res.ok) {
     if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
@@ -1239,8 +1239,62 @@ async function ytResolveAudioHtml(videoId, excluded = new Set()) {
   return ytCacheAudio(videoId, ranked[0], 'HTML', YT_CHROME_UA);
 }
 
-const YT_PROFILE_ROUNDS = 2;
+const ytNegativeCache = new Map();
 
+async function ytPlayerProfile(videoId, profile, session, excluded) {
+  const res = await ytPost(
+    YT_PLAYER_URL,
+    {
+      context: { client: ytClient(profile, session) },
+      videoId,
+      contentCheckOk: true,
+      racyCheckOk: true,
+    },
+    {
+      'user-agent': profile.ua,
+      'x-youtube-client-name': String(profile.clientId),
+      'x-youtube-client-version': profile.version,
+      ...(session && session.visitorData ? { 'x-goog-visitor-id': session.visitorData } : {}),
+      ...(session && session.cookie ? { cookie: session.cookie } : {}),
+    },
+    10000
+  );
+  if (!res.ok) {
+    if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+    throw new Error(`${profile.name}: HTTP ${res.status}`);
+  }
+  const data = await res.json();
+  const playability = (data && data.playabilityStatus) || {};
+  const status = String(playability.status || '');
+  if (status !== 'OK') {
+    throw new Error(`${profile.name}: ${status || 'no status'} ${playability.reason || ''}`.trim());
+  }
+  const streaming = (data && data.streamingData) || {};
+  const formats = [
+    ...(Array.isArray(streaming.adaptiveFormats) ? streaming.adaptiveFormats : []),
+    ...(Array.isArray(streaming.formats) ? streaming.formats : []),
+  ];
+  const ranked = formats
+    .filter(
+      (f) =>
+        f &&
+        typeof f.url === 'string' &&
+        f.url.startsWith('https://') &&
+        !excluded.has(f.url) &&
+        ytAudioRank(f) > 0
+    )
+    .sort((a, b) => ytAudioRank(b) - ytAudioRank(a));
+  if (!ranked.length) {
+    throw new Error(`${profile.name}: нет прямого аудио-потока (форматов ${formats.length})`);
+  }
+  return ytCacheAudio(videoId, ranked[0], profile.name, profile.ua);
+}
+
+// Resolve the audio URL as fast as possible: race every client profile and the
+// watch-page HTML in parallel and take the first OK entry, instead of walking
+// clients one by one (which stalled every tap ~2 s when YouTube bot-checked the
+// Cloudflare egress). A short negative cache keeps repeated taps instant when
+// every profile is challenged.
 async function ytResolveAudio(videoId, { excludeUrls = null, skipProfiles = null } = {}) {
   const excluded = excludeUrls instanceof Set ? excludeUrls : new Set();
   const skipped = skipProfiles instanceof Set ? skipProfiles : new Set();
@@ -1248,108 +1302,64 @@ async function ytResolveAudio(videoId, { excludeUrls = null, skipProfiles = null
   if (cached && !excluded.has(cached.url) && !skipped.has(cached.profile) && cached.expiresAt > Date.now() + 60000) {
     return cached;
   }
+  const neg = ytNegativeCache.get(videoId);
+  if (neg && neg.until > Date.now()) {
+    const err = new Error(neg.message);
+    err.status = 502;
+    throw err;
+  }
   const session = await ytGetVisitor();
-  const errors = [];
-  for (let round = 0; round < YT_PROFILE_ROUNDS; round++) {
-    // YouTube's bot check hits Cloudflare egress in bursts; a second pass a
-    // moment later, starting from a different client, usually goes through.
-    if (round > 0) await new Promise((resolve) => setTimeout(resolve, 250 * round));
-    const offset = round % YT_PROFILES.length;
-    const profiles = YT_PROFILES.slice(offset)
-      .concat(YT_PROFILES.slice(0, offset))
-      .filter((profile) => !skipped.has(profile.name));
-    if (!profiles.length) break;
-    let hardRejected = 0;
-    for (const profile of profiles) {
-      try {
-        const res = await ytPost(
-          YT_PLAYER_URL,
-          {
-            context: { client: ytClient(profile, session) },
-            videoId,
-            contentCheckOk: true,
-            racyCheckOk: true,
-          },
-          {
-            'user-agent': profile.ua,
-            'x-youtube-client-name': String(profile.clientId),
-            'x-youtube-client-version': profile.version,
-            ...(session && session.visitorData ? { 'x-goog-visitor-id': session.visitorData } : {}),
-            ...(session && session.cookie ? { cookie: session.cookie } : {}),
-          },
-          10000
-        );
-        if (!res.ok) {
-          if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
-          errors.push(`${profile.name}: HTTP ${res.status}`);
-          continue;
-        }
-        const data = await res.json();
-        const playability = (data && data.playabilityStatus) || {};
-        const status = String(playability.status || '');
-        if (status !== 'OK') {
-          if (status === 'UNPLAYABLE' || status === 'ERROR') hardRejected++;
-          errors.push(`${profile.name}: ${status || 'no status'} ${playability.reason || ''}`.trim());
-          continue;
-        }
-        const streaming = (data && data.streamingData) || {};
-        const formats = [
-          ...(Array.isArray(streaming.adaptiveFormats) ? streaming.adaptiveFormats : []),
-          ...(Array.isArray(streaming.formats) ? streaming.formats : []),
-        ];
-        const ranked = formats
-          .filter(
-            (f) =>
-              f &&
-              typeof f.url === 'string' &&
-              f.url.startsWith('https://') &&
-              !excluded.has(f.url) &&
-              ytAudioRank(f) > 0
-          )
-          .sort((a, b) => ytAudioRank(b) - ytAudioRank(a));
-        if (!ranked.length) {
-          errors.push(`${profile.name}: нет прямого аудио-потока (форматов ${formats.length})`);
-          continue;
-        }
-        // No server-side probe: /yt/stream itself fetches googlevideo with the
-        // client's Range and retries on 403. Probing here added a full round trip
-        // (and extra bot-check exposure) before the first byte reached the phone.
-        const format = ranked[0];
-        let expiresAt = Date.now() + 25 * 60 * 1000;
-        try {
-          const expire = Number(new URL(format.url).searchParams.get('expire')) * 1000;
-          if (Number.isFinite(expire) && expire > Date.now()) {
-            expiresAt = Math.min(expire - 60000, Date.now() + 25 * 60 * 1000);
-          }
-        } catch {
-          // Keep conservative TTL for unusual URLs.
-        }
-        const entry = {
-          url: format.url,
-          mimeType: String(format.mimeType || 'audio/mp4'),
-          ua: profile.ua,
-          profile: profile.name,
-          itag: format.itag,
-          contentLength: Math.max(0, Number(format.contentLength) || 0),
-          expiresAt,
-        };
-        ytAudioCache.set(videoId, entry);
-        if (ytAudioCache.size > 128) ytAudioCache.delete(ytAudioCache.keys().next().value);
-        return entry;
-      } catch (e) {
-        errors.push(`${profile.name}: ${e && e.message ? e.message : e}`);
-      }
-    }
-    if (hardRejected >= profiles.length) break;
+  const tasks = [];
+  for (const profile of YT_PROFILES) {
+    if (skipped.has(profile.name)) continue;
+    tasks.push(ytPlayerProfile(videoId, profile, session, excluded));
+  }
+  if (!skipped.has('HTML')) tasks.push(ytResolveAudioHtml(videoId, excluded));
+  if (!tasks.length) {
+    const err = new Error('YouTube: все профили пропущены');
+    err.status = 502;
+    throw err;
   }
   try {
-    return await ytResolveAudioHtml(videoId, excluded);
-  } catch (e) {
-    errors.push(`HTML: ${e && e.message ? e.message : e}`);
+    const entry = await Promise.any(tasks);
+    ytNegativeCache.delete(videoId);
+    return entry;
+  } catch (agg) {
+    const errors = (agg && Array.isArray(agg.errors) ? agg.errors : [agg]).map((e) =>
+      e && e.message ? e.message : String(e)
+    );
+    const message = `YouTube: не удалось получить аудио (${errors.slice(0, 8).join('; ')})`;
+    ytNegativeCache.set(videoId, { until: Date.now() + 15000, message });
+    if (ytNegativeCache.size > 128) ytNegativeCache.delete(ytNegativeCache.keys().next().value);
+    const err = new Error(message);
+    err.status = 502;
+    throw err;
   }
-  const err = new Error(`YouTube: не удалось получить аудио (${errors.slice(-8).join('; ')})`);
-  err.status = 502;
-  throw err;
+}
+
+async function handleYtResolve(url) {
+  const id = String(url.searchParams.get('id') || '').trim();
+  if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return json({ ok: false, error: 'bad video id' }, 400);
+  try {
+    const entry = await ytResolveAudio(id);
+    return json(
+      {
+        ok: true,
+        videoId: id,
+        profile: entry.profile,
+        mimeType: entry.mimeType,
+        contentLength: entry.contentLength,
+      },
+      200,
+      { 'cache-control': 'no-store' }
+    );
+  } catch (e) {
+    return json(
+      { ok: false, videoId: id, error: String(e && e.message ? e.message : e).slice(0, 300) },
+      200,
+      { 'cache-control': 'no-store' }
+    );
+  }
 }
 
 // One upstream fetch stays bounded (usually 1 MiB): googlevideo throttles
@@ -1631,6 +1641,7 @@ export async function handle(request, env = {}) {
     if (url.pathname === '/ym/token' && request.method === 'POST') return await handleYmToken(request);
     if (url.pathname.startsWith('/ym/api/')) return await handleYmApi(request, url);
     if (url.pathname === '/yt/search') return await handleYtSearch(url);
+    if (url.pathname === '/yt/resolve') return await handleYtResolve(url);
     if (url.pathname === '/yt/stream') return await handleYtStream(request, url);
     if (url.pathname.startsWith('/vkweb/')) return await handleVkWeb(request, url);
     if (url.pathname.startsWith('/vk/') || url.pathname.startsWith('/vklegacy/') || url.pathname.startsWith('/vkkate/')) {

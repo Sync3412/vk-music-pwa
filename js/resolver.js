@@ -151,6 +151,90 @@ function youtubeEmbedResult(track, providerId, extra = {}) {
   };
 }
 
+function stripPromoForQuery(value) {
+  return String(value || '')
+    .replace(
+      /[\(\[\{][^\)\]\}]*?(?:official|video|audio|lyric|visualizer|hd|hq|4k|remaster|m\/v|clip|premiere|explicit|clean|color coded|sub|субтитр)[^\)\]\}]*[\)\]\}]/gi,
+      ' '
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+/** Artist name stripped of channel noise ("- Topic", "Official", "VEVO"). */
+function cleanArtistName(value) {
+  return String(value || '')
+    .replace(/\s*-\s*topic\s*$/i, '')
+    .replace(/\b(?:official|vevo|topic)\b/gi, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function escapeRegExp(value) {
+  return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * Queries tried against SoundCloud for a track, cleaned of promo noise.
+ * When the title already carries the artist ("Artist - Song"), the title
+ * itself is the primary query and the bare song name is the backup; otherwise
+ * "artist title" goes first with the title alone behind it.
+ */
+export function soundcloudQueries(track) {
+  const title = stripPromoForQuery(track && track.title);
+  const rawTitle = String((track && track.title) || '').replace(/\s+/g, ' ').trim();
+  const artist = cleanArtistName(track && track.artist);
+  const rawArtist = String((track && track.artist) || '').replace(/\s+/g, ' ').trim();
+  const artistTokens = artist.toLowerCase().split(/\s+/).filter(Boolean);
+  const titleLower = title.toLowerCase();
+  const titleHasArtist = artistTokens.length > 0 && artistTokens.every((tok) => titleLower.includes(tok));
+  const out = [];
+  const add = (value) => {
+    const q = String(value || '').replace(/\s+/g, ' ').trim();
+    if (q.length < 2) return;
+    if (out.some((x) => x.toLowerCase() === q.toLowerCase())) return;
+    out.push(q);
+  };
+  if (titleHasArtist) {
+    add(title);
+    const bare = title.replace(new RegExp(`^\\s*${escapeRegExp(artist)}\\s*[-–—:|]\\s*`, 'i'), '').trim();
+    add(bare.length >= 2 ? bare : `${artist} ${title}`);
+  } else {
+    add(`${artist} ${title}`);
+    add(title);
+    add(`${rawArtist} ${rawTitle}`);
+  }
+  return out.slice(0, 2);
+}
+
+async function soundcloudCandidates(api, track, failedScId) {
+  const queries = soundcloudQueries(track);
+  if (!queries.length) return [];
+  const settled = await Promise.allSettled(queries.map((q) => api.scSearch(q, SEARCH_LIMIT)));
+  const merged = [];
+  const seen = new Set();
+  let firstError = null;
+  let fulfilled = 0;
+  for (const s of settled) {
+    if (s.status !== 'fulfilled') {
+      if (!firstError) firstError = s.reason;
+      continue;
+    }
+    fulfilled++;
+    const list = Array.isArray(s.value) ? s.value : [];
+    for (const cand of list) {
+      if (!cand) continue;
+      const id = String(cand.providerId || '');
+      if (failedScId && id === failedScId) continue;
+      if (id && seen.has(id)) continue;
+      if (id) seen.add(id);
+      merged.push(cand);
+    }
+  }
+  if (!fulfilled && firstError) throw firstError;
+  return merged;
+}
+
 async function streamFor(api, provider, providerId) {
   if (provider === 'youtube') {
     return { ...api.ytStream(providerId), provider: 'youtube', providerId };
@@ -232,6 +316,42 @@ export async function resolveTrackStream(
     const provider = track.source === 'youtube' ? 'youtube' : 'soundcloud';
     const providerId = String(track.sourceKey || track.providerId);
     if (!skipped.has(provider)) {
+      if (provider === 'youtube' && typeof probe === 'function' && !skipped.has('soundcloud')) {
+        // YouTube's native stream is bot-checked on the proxy for most music
+        // videos; race the native probe against a SoundCloud match so a tap
+        // either starts the exact YouTube audio or the same song as native
+        // SoundCloud audio (keeps playing in the background on iPhone)
+        // without paying for both waits in sequence.
+        const ytAttempt = (async () => {
+          const stream = await probe(await streamFor(api, 'youtube', providerId));
+          return {
+            provider: 'youtube',
+            providerId,
+            score: 1,
+            matchTitle: track.title || '',
+            matchArtist: track.artist || '',
+            stream,
+            fromSourceMap: false,
+          };
+        })();
+        const scAttempt = resolveCatalogTrack(api, track, {
+          sourceMap,
+          preferredSource: '',
+          skip: new Set([...skipped, 'youtube']),
+          probe,
+        });
+        try {
+          return await Promise.any([ytAttempt, scAttempt]);
+        } catch (agg) {
+          const errs = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
+          const ytError = errs[0] || new Error('YouTube не ответил');
+          const scError = errs[1] || new Error('SoundCloud: нет совпадения');
+          const scErrors = scError && Array.isArray(scError.providerErrors) ? scError.providerErrors : [scError];
+          const embed = youtubeEmbedResult(track, providerId, { score: 1 });
+          embed.providerErrors = [ytError, ...scErrors];
+          return embed;
+        }
+      }
       try {
         let stream = await streamFor(api, provider, providerId);
         if (typeof probe === 'function') stream = await probe(stream);
@@ -337,12 +457,12 @@ export async function resolveCatalogTrack(
 
   if ((!forced || forced === 'soundcloud') && !skipped.has('soundcloud')) {
     try {
-      const results = await api.scSearch(q, SEARCH_LIMIT);
-      const list = Array.isArray(results) ? results : [];
-      const candidates = failedScId
-        ? list.filter((c) => String((c && c.providerId) || '') !== failedScId)
-        : list;
-      const { best, score } = pickBest(track, candidates, SC_THRESHOLD);
+      const candidates = await soundcloudCandidates(api, track, failedScId);
+      const cleanTrack =
+        cleanArtistName(track && track.artist) && cleanArtistName(track && track.artist) !== track.artist
+          ? { ...track, artist: cleanArtistName(track.artist) }
+          : track;
+      const { best, score } = pickBest(cleanTrack, candidates, SC_THRESHOLD, { artistInTitle: true });
       if (best) {
         const providerId = String(best.providerId);
         try {
