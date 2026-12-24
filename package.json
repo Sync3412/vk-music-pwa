@@ -1,13 +1,12 @@
 {
   "name": "vk-music-pwa",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "type": "module",
   "description": "PWA-РїРѕСЂС‚ VK Music Uncensored: РєР°С‚Р°Р»РѕРі РёР· VK/РЇРЅРґРµРєСЃР°, Р·РІСѓРє РёР· SoundCloud, СѓСЃС‚Р°РЅРѕРІРєР° РЅР° iPhone С‡РµСЂРµР· GitHub Pages",
   "scripts": {
     "start": "node server.mjs --lan",
     "start:local": "node server.mjs",
-    "test": "node tests/score.test.mjs && node tests/wave.test.mjs && node tests/vk-token.test.mjs && node tests/vk-proxy.test.mjs && node tests/vk-api.test.mjs && node tests/player.test.mjs && node tests/youtube.test.mjs && node tests/resolver.test.mjs && node tests/sc-hls.test.mjs && node tests/yt-retry.test.mjs && node tests/online-fav.test.mjs && node tests/proxy-speed.test.mjs && node tests/ym-auth.test.mjs && node tests/proxy-fallback.test.mjs && node tests/yt-alt.test.mjs && node tests/yt-direct.test.mjs && node tests/source.test.mjs && node tests/yt-embed.test.mjs && node tests/player-yt.test.mjs && node tests/delete.test.mjs && node tests/log.test.mjs && node tests/yt-hls.test.mjs && node tests/yt-proxy-hls.test.mjs && node tests/player-stall.test.mjs"
+    "test": "node tests/score.test.mjs && node tests/wave.test.mjs && node tests/vk-token.test.mjs && node tests/vk-proxy.test.mjs && node tests/vk-api.test.mjs && node tests/player.test.mjs && node tests/youtube.test.mjs && node tests/resolver.test.mjs && node tests/sc-hls.test.mjs && node tests/yt-retry.test.mjs && node tests/online-fav.test.mjs && node tests/proxy-speed.test.mjs && node tests/ym-auth.test.mjs && node tests/proxy-fallback.test.mjs && node tests/yt-alt.test.mjs && node tests/yt-direct.test.mjs && node tests/source.test.mjs && node tests/yt-embed.test.mjs && node tests/player-yt.test.mjs && node tests/delete.test.mjs && node tests/log.test.mjs && node tests/yt-hls.test.mjs && node tests/yt-proxy-hls.test.mjs && node tests/player-stall.test.mjs && node tests/yt-invidious.test.mjs"
   }
 }
-

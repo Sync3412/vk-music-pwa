@@ -505,9 +505,9 @@ async function getStream(track, { skip = [] } = {}) {
         // little more room: it extracts the stream on Cloudflare and may try
         // a second proxy origin when one egress is bot-checked.
         timeoutMs: /\/yt\/stream(?:\?|$)/.test(streamUrl)
-          ? 4500
+          ? 9500
           : /\/yt\/hls(?:\?|$)/.test(streamUrl)
-            ? 6500
+            ? 9500
             : 8000,
       });
       trace('probe', 'ok', { ...info, ms: Date.now() - probeStarted });

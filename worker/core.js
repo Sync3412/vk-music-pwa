@@ -1211,13 +1211,13 @@ function ytCacheAudio(videoId, format, profile, ua) {
 // client profile at once. The public watch page still exposes
 // ytInitialPlayerResponse with direct googlevideo audio formats, so it is the
 // last resolver fallback before giving up.
-async function ytResolveAudioHtml(videoId, excluded = new Set()) {
-  const session = await ytGetVisitor();
+async function ytResolveAudioHtml(videoId, excluded = new Set(), session = null) {
+  const visitor = session || (await ytGetVisitor());
   const htmlHeaders = {
     'user-agent': YT_CHROME_UA,
     'accept-language': 'ru-RU,ru;q=0.9,en;q=0.8',
   };
-  if (session && session.cookie) htmlHeaders.cookie = session.cookie;
+  if (visitor && visitor.cookie) htmlHeaders.cookie = visitor.cookie;
   const res = await fetchWithTimeout(
     `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&bpctr=9999999999&has_verified=1`,
     { headers: htmlHeaders },
@@ -1239,6 +1239,366 @@ async function ytResolveAudioHtml(videoId, excluded = new Set()) {
   return ytCacheAudio(videoId, ranked[0], 'HTML', YT_CHROME_UA);
 }
 
+// Public Invidious instances reachable from Cloudflare egress. They proxy
+// YouTube's audio fMP4 through their own network, so `local=true` media URLs
+// keep playing when youtube.com bot-checks the Worker's IP. Hosts are raced in
+// parallel; each candidate URL is validated with a real bytes=0-65535 range
+// request before it is cached for the HLS/stream handlers.
+const YT_INVIDIOUS_HOSTS = [
+  'https://invidious.darkness.services',
+  'https://invi.susurrando.com',
+  'https://y.com.sb',
+  'https://echostreamz.com',
+];
+const YT_INVIDIOUS_API_TIMEOUT_MS = 4000;
+const YT_INVIDIOUS_PROBE_TIMEOUT_MS = 4500;
+const YT_INVIDIOUS_TOTAL_TIMEOUT_MS = 7000;
+const YT_INVIDIOUS_HOST_BUDGET_MS = 6500;
+const YT_RESOLVE_TOTAL_TIMEOUT_MS = 8500;
+const YT_EDGE_CACHE_PREFIX = 'https://yt-audio.vkmu.internal/v1/';
+
+function ytBytesToBase64(bytes) {
+  let binary = '';
+  const step = 0x8000;
+  for (let i = 0; i < bytes.length; i += step) {
+    binary += String.fromCharCode.apply(null, bytes.subarray(i, Math.min(bytes.length, i + step)));
+  }
+  return btoa(binary);
+}
+
+function ytBase64ToBytes(value) {
+  try {
+    const binary = atob(String(value || ''));
+    const out = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
+    return out;
+  } catch {
+    return null;
+  }
+}
+
+function ytEdgeCache() {
+  try {
+    return typeof caches !== 'undefined' && caches && caches.default ? caches.default : null;
+  } catch {
+    return null;
+  }
+}
+
+async function ytLoadEdgeEntry(videoId) {
+  const cache = ytEdgeCache();
+  if (!cache) return null;
+  try {
+    const res = await cache.match(
+      new Request(YT_EDGE_CACHE_PREFIX + encodeURIComponent(videoId), { method: 'GET' })
+    );
+    if (!res || !res.ok) return null;
+    const data = await res.json();
+    if (!data || typeof data.url !== 'string' || !/^https:\/\//i.test(data.url)) return null;
+    if (!(Number(data.expiresAt) > Date.now() + 60000)) return null;
+    const entry = { ...data };
+    delete entry.firstBytesB64;
+    delete entry.firstEnd;
+    if (typeof data.firstBytesB64 === 'string') {
+      const bytes = ytBase64ToBytes(data.firstBytesB64);
+      if (bytes && bytes.length) {
+        entry.firstBytes = bytes;
+        entry.firstEnd = bytes.length - 1;
+      }
+    }
+    return entry;
+  } catch {
+    return null;
+  }
+}
+
+async function ytStoreEdgeEntry(videoId, entry) {
+  const cache = ytEdgeCache();
+  if (!cache || !entry) return;
+  try {
+    const ttl = Math.max(
+      0,
+      Math.min(600, Math.floor((Number(entry.expiresAt) - Date.now() - 60000) / 1000))
+    );
+    if (ttl < 60) return;
+    const copy = { ...entry };
+    if (copy.firstBytes) {
+      copy.firstBytesB64 = ytBytesToBase64(copy.firstBytes);
+      delete copy.firstBytes;
+    }
+    delete copy.firstEnd;
+    await cache.put(
+      new Request(YT_EDGE_CACHE_PREFIX + encodeURIComponent(videoId), { method: 'GET' }),
+      new Response(JSON.stringify(copy), {
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': `public, max-age=${ttl}`,
+        },
+      })
+    );
+  } catch {
+    // Edge cache is an optimisation; resolve still works from memory/upstream.
+  }
+}
+
+function ytInvidiousCandidates(host, data, videoId) {
+  const formats = Array.isArray(data && data.adaptiveFormats) ? data.adaptiveFormats : [];
+  const mp4 = [];
+  const urls = new Set();
+  for (const f of formats) {
+    if (!f || typeof f.url !== 'string' || !f.url) continue;
+    const type = String(f.type || f.mimeType || '');
+    if (!/^audio\/mp4(\s*;|$)/i.test(type)) continue;
+    let url;
+    try {
+      url = new URL(f.url, host + '/').toString();
+    } catch {
+      continue;
+    }
+    if (!/^https:\/\//i.test(url) || urls.has(url)) continue;
+    urls.add(url);
+    mp4.push({
+      url,
+      itag: String(f.itag || ''),
+      mimeType: type || 'audio/mp4',
+      contentLength: Math.max(0, Number(f.clen || f.contentLength) || 0),
+      bitrate: Number(f.bitrate) || 0,
+    });
+  }
+  const rank = (c) =>
+    (c.itag === '140' ? 400000 : c.itag === '139' ? 300000 : 0) + Math.min(99999, c.bitrate);
+  mp4.sort((a, b) => rank(b) - rank(a));
+  const preferred = [];
+  for (const itag of ['140', '139', '234', '233']) {
+    const hit = mp4.find((c) => c.itag === itag);
+    if (hit) preferred.push(hit);
+  }
+  for (const c of mp4) if (!preferred.includes(c)) preferred.push(c);
+  const out = [];
+  const seen = new Set();
+  const add = (c) => {
+    if (!c || !c.url || seen.has(c.url) || !/^https:\/\//i.test(c.url)) return;
+    seen.add(c.url);
+    out.push(c);
+  };
+  for (const c of preferred.slice(0, 2)) {
+    add(c);
+    if (c.itag === '140' || c.itag === '139') {
+      add({
+        url: `${host}/latest_version?id=${encodeURIComponent(videoId)}&itag=${c.itag}&local=true`,
+        itag: c.itag,
+        mimeType: c.mimeType,
+        contentLength: 0,
+        bitrate: c.bitrate,
+      });
+    }
+  }
+  if (!out.length) {
+    add({
+      url: `${host}/latest_version?id=${encodeURIComponent(videoId)}&itag=140&local=true`,
+      itag: '140',
+      mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+      contentLength: 0,
+      bitrate: 0,
+    });
+  }
+  return out;
+}
+
+async function ytInvidiousProbe(candidate) {
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let res;
+    try {
+      res = await fetchWithTimeout(
+        candidate.url,
+        {
+          method: 'GET',
+          headers: {
+            'user-agent': YT_CHROME_UA,
+            accept: '*/*',
+            'accept-language': 'en-US,en;q=0.9',
+            range: 'bytes=0-65535',
+          },
+        },
+        YT_INVIDIOUS_PROBE_TIMEOUT_MS
+      );
+    } catch (e) {
+      lastErr = e;
+      break;
+    }
+    if (res.status === 200 || res.status === 206) {
+      let buf;
+      try {
+        buf = new Uint8Array(await res.arrayBuffer());
+      } catch (e) {
+        lastErr = e;
+        continue;
+      }
+      const contentType = String(res.headers.get('content-type') || candidate.mimeType || 'audio/mp4')
+        .split(',')[0]
+        .trim();
+      const lowerType = contentType.toLowerCase();
+      if (!lowerType.startsWith('audio/') && !lowerType.startsWith('application/octet-stream')) {
+        lastErr = new Error(`не аудио (${contentType || '?'})`);
+        break;
+      }
+      if (buf.length < 16) {
+        lastErr = new Error('короткий ответ');
+        break;
+      }
+      const found = ytFindInitAndSidx(buf);
+      if (!found.initEnd || !found.sidx) {
+        lastErr = new Error('нет fMP4-индекса');
+        break;
+      }
+      const cr = ytParseContentRange(res.headers.get('content-range'));
+      let total = Math.max(0, Number(candidate.contentLength) || 0);
+      if (cr && cr.total) total = cr.total;
+      else if (res.status === 200) total = buf.length;
+      const first = buf.length > 65536 ? buf.slice(0, 65536) : buf;
+      return {
+        bytes: first,
+        contentType: lowerType.startsWith('audio/') ? contentType : candidate.mimeType || 'audio/mp4',
+        total,
+        initEnd: found.initEnd,
+        sidxSize: found.sidx.size,
+      };
+    }
+    if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+    lastErr = new Error(`HTTP ${res.status}`);
+    if ((res.status === 403 || res.status === 429) && attempt === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      continue;
+    }
+    break;
+  }
+  throw lastErr || new Error('поток отклонён');
+}
+
+function ytInvidiousExpiresAt(url) {
+  let expiresAt = Date.now() + 10 * 60 * 1000;
+  try {
+    const expire = Number(new URL(url).searchParams.get('expire')) * 1000;
+    if (Number.isFinite(expire) && expire > Date.now()) {
+      expiresAt = Math.min(expire - 60000, Date.now() + 15 * 60 * 1000);
+    }
+  } catch {
+    // Keep the conservative default TTL.
+  }
+  return Math.max(Date.now() + 60000, expiresAt);
+}
+
+async function ytInvidiousFromHost(host, videoId, excluded) {
+  const startedAt = Date.now();
+  const apiUrl =
+    `${host}/api/v1/videos/${encodeURIComponent(videoId)}` +
+    '?fields=title,lengthSeconds,liveNow,adaptiveFormats&local=true';
+  const res = await fetchWithTimeout(
+    apiUrl,
+    {
+      headers: {
+        'user-agent': YT_CHROME_UA,
+        accept: 'application/json',
+        'accept-language': 'en-US,en;q=0.9',
+      },
+    },
+    YT_INVIDIOUS_API_TIMEOUT_MS
+  );
+  if (!res.ok) {
+    let detail = '';
+    const type = String(res.headers.get('content-type') || '').toLowerCase();
+    if (type.includes('json')) {
+      try {
+        const data = await res.json();
+        if (data && data.error) detail = `: ${String(data.error).slice(0, 120)}`;
+      } catch {
+        // keep the status when the body is not readable JSON
+      }
+    }
+    if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+    throw new Error(`${host}: API HTTP ${res.status}${detail}`);
+  }
+  let data;
+  try {
+    data = await res.json();
+  } catch {
+    throw new Error(`${host}: API не JSON`);
+  }
+  if (!data || typeof data !== 'object') throw new Error(`${host}: API пустой ответ`);
+  if (data.error) throw new Error(`${host}: ${String(data.error).slice(0, 120)}`);
+  if (data.liveNow) throw new Error(`${host}: прямой эфир`);
+  const candidates = ytInvidiousCandidates(host, data, videoId).filter((c) => !excluded.has(c.url));
+  if (!candidates.length) throw new Error(`${host}: нет audio/mp4`);
+  let lastErr = null;
+  for (const candidate of candidates) {
+    if (Date.now() - startedAt > YT_INVIDIOUS_HOST_BUDGET_MS) break;
+    try {
+      const probe = await ytInvidiousProbe(candidate);
+      return {
+        url: candidate.url,
+        mimeType: probe.contentType || candidate.mimeType || 'audio/mp4',
+        ua: YT_CHROME_UA,
+        profile: 'INVIDIOUS',
+        itag: candidate.itag,
+        contentLength: probe.total || candidate.contentLength || 0,
+        expiresAt: ytInvidiousExpiresAt(candidate.url),
+        host,
+        firstBytes: probe.bytes,
+        firstEnd: probe.bytes.length - 1,
+        initEnd: probe.initEnd,
+      };
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error(`${host}: аудио не открылось`);
+}
+
+async function ytRaceWithTimeout(promises, ms) {
+  let timer = null;
+  try {
+    return await Promise.race([
+      Promise.any(promises),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`таймаут ${Math.round(ms / 1000)} с`)), ms);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+async function ytResolveInvidious(videoId, { excluded = new Set(), skipped = new Set() } = {}) {
+  const hosts = YT_INVIDIOUS_HOSTS.filter((host) => {
+    if (skipped.has('INVIDIOUS') || skipped.has(host) || skipped.has('INVIDIOUS:' + host)) return false;
+    try {
+      if (skipped.has('INVIDIOUS:' + new URL(host).hostname)) return false;
+    } catch {
+      return false;
+    }
+    return true;
+  });
+  if (!hosts.length) throw new Error('Invidious: все зеркала пропущены');
+  let entry;
+  try {
+    entry = await ytRaceWithTimeout(
+      hosts.map((host) => ytInvidiousFromHost(host, videoId, excluded)),
+      YT_INVIDIOUS_TOTAL_TIMEOUT_MS
+    );
+  } catch (agg) {
+    const errors = (agg && Array.isArray(agg.errors) ? agg.errors : [agg])
+      .map((e) => (e && e.message ? e.message : String(e)))
+      .slice(0, 6);
+    throw new Error(`Invidious: ${errors.join('; ')}`);
+  }
+  ytAudioCache.set(videoId, entry);
+  if (ytAudioCache.size > 128) ytAudioCache.delete(ytAudioCache.keys().next().value);
+  await ytStoreEdgeEntry(videoId, entry);
+  return entry;
+}
+
+const ytResolveInflight = new Map();
 const ytNegativeCache = new Map();
 
 async function ytPlayerProfile(videoId, profile, session, excluded) {
@@ -1290,51 +1650,109 @@ async function ytPlayerProfile(videoId, profile, session, excluded) {
   return ytCacheAudio(videoId, ranked[0], profile.name, profile.ua);
 }
 
-// Resolve the audio URL as fast as possible: race every client profile and the
-// watch-page HTML in parallel and take the first OK entry, instead of walking
-// clients one by one (which stalled every tap ~2 s when YouTube bot-checked the
-// Cloudflare egress). A short negative cache keeps repeated taps instant when
-// every profile is challenged.
+// Resolve the audio URL as fast as possible: race every InnerTube client
+// profile and the watch-page HTML in parallel. From Cloudflare egress YouTube
+// bot-checks all of them, so a staggered Invidious race starts 150 ms later and
+// normally wins; on a network where InnerTube answers, it never runs. Invidious
+// entries are also written to the colo edge cache because HLS init and segment
+// requests arrive as separate Worker invocations. A short negative cache keeps
+// repeated taps instant when every source is challenged.
+function ytEntryUsable(entry, excluded, skipped) {
+  if (!entry || !entry.url) return false;
+  if (excluded.has(entry.url)) return false;
+  if (!(entry.expiresAt > Date.now() + 60000)) return false;
+  if (skipped.has(entry.profile)) return false;
+  if (entry.profile === 'INVIDIOUS') {
+    if (skipped.has('INVIDIOUS')) return false;
+    if (entry.host && (skipped.has(entry.host) || skipped.has('INVIDIOUS:' + entry.host))) return false;
+  }
+  return true;
+}
+
+function ytCollectErrors(err, out = []) {
+  if (!err) return out;
+  if (Array.isArray(err.errors)) {
+    for (const item of err.errors) ytCollectErrors(item, out);
+  } else if (Array.isArray(err)) {
+    for (const item of err) ytCollectErrors(item, out);
+  } else {
+    out.push(err && err.message ? err.message : String(err));
+  }
+  return out;
+}
+
 async function ytResolveAudio(videoId, { excludeUrls = null, skipProfiles = null } = {}) {
   const excluded = excludeUrls instanceof Set ? excludeUrls : new Set();
   const skipped = skipProfiles instanceof Set ? skipProfiles : new Set();
   const cached = ytAudioCache.get(videoId);
-  if (cached && !excluded.has(cached.url) && !skipped.has(cached.profile) && cached.expiresAt > Date.now() + 60000) {
-    return cached;
+  if (ytEntryUsable(cached, excluded, skipped)) return cached;
+  const clean = !excluded.size && !skipped.size;
+  if (clean) {
+    const pending = ytResolveInflight.get(videoId);
+    if (pending) return pending;
   }
-  const neg = ytNegativeCache.get(videoId);
-  if (neg && neg.until > Date.now()) {
-    const err = new Error(neg.message);
-    err.status = 502;
-    throw err;
+  const run = (async () => {
+    if (clean) {
+      const edge = await ytLoadEdgeEntry(videoId);
+      if (ytEntryUsable(edge, excluded, skipped)) {
+        ytAudioCache.set(videoId, edge);
+        if (ytAudioCache.size > 128) ytAudioCache.delete(ytAudioCache.keys().next().value);
+        return edge;
+      }
+    }
+    const neg = ytNegativeCache.get(videoId);
+    if (neg && neg.until > Date.now()) {
+      const err = new Error(neg.message);
+      err.status = 502;
+      throw err;
+    }
+    let resolved = false;
+    let invidiousTimer = null;
+    const invidiousTask = (async () => {
+      if (skipped.has('INVIDIOUS')) throw new Error('YouTube: Invidious пропущен');
+      await new Promise((resolve) => {
+        invidiousTimer = setTimeout(resolve, 150);
+      });
+      if (resolved) throw new Error('YouTube: Invidious не понадобился');
+      return ytResolveInvidious(videoId, { excluded, skipped });
+    })();
+    const innerTubeTask = (async () => {
+      const session = await ytGetVisitor();
+      const tasks = [];
+      for (const profile of YT_PROFILES) {
+        if (skipped.has(profile.name)) continue;
+        tasks.push(ytPlayerProfile(videoId, profile, session, excluded));
+      }
+      if (!skipped.has('HTML')) tasks.push(ytResolveAudioHtml(videoId, excluded, session));
+      if (!tasks.length) throw new Error('YouTube: все профили пропущены');
+      return Promise.any(tasks);
+    })();
+    try {
+      const entry = await ytRaceWithTimeout([innerTubeTask, invidiousTask], YT_RESOLVE_TOTAL_TIMEOUT_MS);
+      resolved = true;
+      ytNegativeCache.delete(videoId);
+      return entry;
+    } catch (agg) {
+      const errors = ytCollectErrors(agg);
+      const message = `YouTube: не удалось получить аудио (${errors.slice(0, 8).join('; ')})`;
+      ytNegativeCache.set(videoId, { until: Date.now() + 15000, message });
+      if (ytNegativeCache.size > 128) ytNegativeCache.delete(ytNegativeCache.keys().next().value);
+      const err = new Error(message);
+      err.status = 502;
+      throw err;
+    } finally {
+      if (invidiousTimer) clearTimeout(invidiousTimer);
+    }
+  })();
+  if (clean) {
+    ytResolveInflight.set(videoId, run);
+    run
+      .finally(() => {
+        if (ytResolveInflight.get(videoId) === run) ytResolveInflight.delete(videoId);
+      })
+      .catch(() => {});
   }
-  const session = await ytGetVisitor();
-  const tasks = [];
-  for (const profile of YT_PROFILES) {
-    if (skipped.has(profile.name)) continue;
-    tasks.push(ytPlayerProfile(videoId, profile, session, excluded));
-  }
-  if (!skipped.has('HTML')) tasks.push(ytResolveAudioHtml(videoId, excluded));
-  if (!tasks.length) {
-    const err = new Error('YouTube: все профили пропущены');
-    err.status = 502;
-    throw err;
-  }
-  try {
-    const entry = await Promise.any(tasks);
-    ytNegativeCache.delete(videoId);
-    return entry;
-  } catch (agg) {
-    const errors = (agg && Array.isArray(agg.errors) ? agg.errors : [agg]).map((e) =>
-      e && e.message ? e.message : String(e)
-    );
-    const message = `YouTube: не удалось получить аудио (${errors.slice(0, 8).join('; ')})`;
-    ytNegativeCache.set(videoId, { until: Date.now() + 15000, message });
-    if (ytNegativeCache.size > 128) ytNegativeCache.delete(ytNegativeCache.keys().next().value);
-    const err = new Error(message);
-    err.status = 502;
-    throw err;
-  }
+  return run;
 }
 
 async function handleYtResolve(url) {
@@ -1425,27 +1843,30 @@ async function handleYtStream(request, url) {
     const maxTries = tries || YT_PROFILES.length + 1;
     for (let attempt = 0; attempt < maxTries; attempt++) {
       if (!entry) entry = await ytResolveAudio(id, { excludeUrls: excluded, skipProfiles });
-      const res = await fetchWithTimeout(
-        entry.url,
-        {
-          method: 'GET',
-          headers: {
-            'user-agent': entry.ua,
-            referer: 'https://www.youtube.com/',
-            origin: 'https://www.youtube.com',
-            range: `bytes=${rangeStart}-${rangeEnd}`,
-          },
-        },
-        20000
-      );
+      const headers = {
+        'user-agent': entry.ua,
+        accept: '*/*',
+        range: `bytes=${rangeStart}-${rangeEnd}`,
+      };
+      if (entry.profile !== 'INVIDIOUS') {
+        headers.referer = 'https://www.youtube.com/';
+        headers.origin = 'https://www.youtube.com';
+      }
+      const res = await fetchWithTimeout(entry.url, { method: 'GET', headers }, 20000);
       if (res.status === 200 || res.status === 206) return res;
       if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
       // 403 past ~1 MiB means the cached client URL is range-gated; skip that
       // profile on the next resolve. During playback, a fresh URL for the same
       // profile is tried first because the old link may simply have expired.
+      // Invidious hosts are skipped as a whole on a hard rejection because the
+      // remaining hosts are raced again on the next resolve.
       if (res.status === 403 || res.status === 404 || res.status === 410) {
         excluded.add(entry.url);
-        if (allowSwitchProfile && entry.profile) skipProfiles.add(entry.profile);
+        if (allowSwitchProfile && entry.profile === 'INVIDIOUS' && entry.host) {
+          skipProfiles.add('INVIDIOUS:' + entry.host);
+        } else if (allowSwitchProfile && entry.profile) {
+          skipProfiles.add(entry.profile);
+        }
         ytAudioCache.delete(id);
         entry = null;
         continue;
@@ -1695,26 +2116,33 @@ function ytParseSidx(bytes, sidx) {
 }
 
 async function ytFetchFirstBytes(id, end) {
-  for (let attempt = 0; attempt < 3; attempt++) {
-    const entry = await ytResolveAudio(id);
-    const res = await fetchWithTimeout(
-      entry.url,
-      {
-        method: 'GET',
-        headers: {
-          'user-agent': entry.ua,
-          referer: 'https://www.youtube.com/',
-          origin: 'https://www.youtube.com',
-          range: `bytes=0-${end}`,
-        },
-      },
-      20000
-    );
+  const excluded = new Set();
+  const skipped = new Set();
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const entry = await ytResolveAudio(id, { excludeUrls: excluded, skipProfiles: skipped });
+    if (entry.firstBytes && entry.firstBytes.length > end) {
+      return { entry, bytes: entry.firstBytes.slice(0, end + 1) };
+    }
+    const headers = {
+      'user-agent': entry.ua,
+      accept: '*/*',
+      range: `bytes=0-${end}`,
+    };
+    if (entry.profile !== 'INVIDIOUS') {
+      headers.referer = 'https://www.youtube.com/';
+      headers.origin = 'https://www.youtube.com';
+    }
+    const res = await fetchWithTimeout(entry.url, { method: 'GET', headers }, 20000);
     if (res.status === 200 || res.status === 206) {
-      return { entry, bytes: new Uint8Array(await res.arrayBuffer()) };
+      let bytes = new Uint8Array(await res.arrayBuffer());
+      if (bytes.length > end + 1) bytes = bytes.slice(0, end + 1);
+      return { entry, bytes };
     }
     if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
     if (res.status === 403 || res.status === 404 || res.status === 410) {
+      excluded.add(entry.url);
+      if (entry.profile === 'INVIDIOUS' && entry.host) skipped.add('INVIDIOUS:' + entry.host);
+      else if (entry.profile) skipped.add(entry.profile);
       ytAudioCache.delete(id);
       continue;
     }
@@ -1846,4 +2274,11 @@ export const __test__ = {
   rewriteScPlaylist,
   base64UrlEncode,
   base64UrlDecode,
+  ytInvidiousCandidates,
+  ytInvidiousExpiresAt,
+  ytLoadEdgeEntry,
+  ytStoreEdgeEntry,
+  ytAudioCache,
+  ytFindInitAndSidx,
+  ytParseSidx,
 };

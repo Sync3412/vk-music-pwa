@@ -366,6 +366,10 @@ function ytProxyHlsAttempt(api, providerId, meta = {}, skipped = new Set(), prob
         return youtubeAltResult(raw, providerId, meta, 'hls');
       } catch (e) {
         lastError = e;
+        // The Worker answered with its own JSON error (all YouTube sources
+        // failed or no fMP4 index): the backup origin runs the same code, so
+        // trying it would only double the wait before SoundCloud fallback.
+        if (e && e.workerError) throw e;
       }
     }
     throw lastError || new Error('YouTube (HLS): недоступен');
@@ -432,12 +436,16 @@ export async function probeStream(stream, { timeoutMs = 8000, fetchImpl = null }
       return stream;
     }
     let message = `HTTP ${res ? res.status : '??'}`;
+    let workerError = false;
     try {
       const text = res && typeof res.text === 'function' ? await res.text() : '';
       if (text) {
         try {
           const data = JSON.parse(text);
-          if (data && data.error) message = String(data.error);
+          if (data && data.error) {
+            message = String(data.error);
+            workerError = true;
+          }
         } catch {
           // non-JSON error page: keep HTTP status
         }
@@ -445,7 +453,10 @@ export async function probeStream(stream, { timeoutMs = 8000, fetchImpl = null }
     } catch {
       // ignore body read errors
     }
-    throw new Error(message);
+    const err = new Error(message);
+    if (res && Number.isFinite(res.status)) err.status = res.status;
+    if (workerError) err.workerError = true;
+    throw err;
   } catch (e) {
     if (e && e.name === 'AbortError') throw new Error('поток не ответил вовремя');
     throw e;
