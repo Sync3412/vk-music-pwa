@@ -6,6 +6,7 @@ import { Player } from './player.js';
 import { APP_VERSION } from './config.js';
 import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream } from './resolver.js';
 import { logEvent, getLogLines, clearLogs, buildDiagnostics } from './log.js';
+import { trackBadges, badgeText } from './source.js';
 import * as Yandex from './yandex.js';
 import * as Vk from './vk.js';
 
@@ -173,6 +174,8 @@ let catalogView = { playlistId: null };
 let catalogTracks = [];
 let currentStreamProvider = '';
 let currentStreamEmbed = false;
+let currentStreamScore = 0;
+let currentStreamMatchTitle = '';
 let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, resolveTries: 0, triedFallback: false, embedFailed: false, active: false };
 let searchSeq = 0;
 let searchDebounce = null;
@@ -269,8 +272,93 @@ function onTimeUpdate(time, dur) {
   $('npTimeDur').textContent = fmtTime(total);
 }
 
+function badgeHtml(badges) {
+  return (badges || [])
+    .map(
+      (b) =>
+        `<span class="src-pill ${esc(b.kind)}" title="Источник звука: ${esc(b.label)}">${esc(badgeText(b))}</span>`
+    )
+    .join('');
+}
+
+function rowSourceBadges(track) {
+  const isCurrent = !!currentTrack && currentTrack.id === track.id;
+  return trackBadges(track, {
+    sourceMap: state.sourceMap,
+    sourcePrefs: state.sourcePrefs,
+    liveProvider: isCurrent ? currentStreamProvider : '',
+  });
+}
+
+function nowPlayingSourceBadges(track) {
+  const isCurrent = !!currentTrack && currentTrack.id === track.id;
+  return trackBadges(track, {
+    sourceMap: state.sourceMap,
+    sourcePrefs: state.sourcePrefs,
+    liveProvider: isCurrent ? currentStreamProvider : '',
+    score: isCurrent ? currentStreamScore : 0,
+    matchTitle: isCurrent ? currentStreamMatchTitle : '',
+    nowPlaying: true,
+  });
+}
+
+function refreshRowBadges() {
+  if (typeof document === 'undefined' || !document.querySelectorAll) return;
+  document.querySelectorAll('.row-item[data-track-id]').forEach((el) => {
+    const slot = el.querySelector('.src-tags');
+    if (!slot) return;
+    const online = el.getAttribute('data-track-online') === '1';
+    const track = {
+      id: el.getAttribute('data-track-id') || '',
+      source: el.getAttribute('data-track-source') || '',
+      sourceKey: online ? '1' : '',
+    };
+    slot.innerHTML = badgeHtml(rowSourceBadges(track));
+  });
+}
+
+function matchesNowPlayingBadge(item) {
+  return !!item && !String(item.prefix || '').startsWith('совпадение');
+}
+
+function primarySourceBadge(track) {
+  if (!track) return null;
+  const list = rowSourceBadges(track).filter(matchesNowPlayingBadge);
+  const first = list[0];
+  return first ? { ...first, prefix: '' } : null;
+}
+
+function updatePlayerBarBadge(track, isLoading = false) {
+  const slot = $('pSourceBadge');
+  if (!slot) return;
+  if (!track || isLoading || !currentTrack || currentTrack.id !== track.id) {
+    slot.hidden = true;
+    slot.textContent = '';
+    slot.className = 'src-pill';
+    return;
+  }
+  const badge = primarySourceBadge(track);
+  if (!badge) {
+    slot.hidden = true;
+    slot.textContent = '';
+    slot.className = 'src-pill';
+    return;
+  }
+  slot.hidden = false;
+  slot.className = `src-pill ${badge.kind}`;
+  slot.textContent = badgeText(badge);
+}
+
 function updateNowPlayingUI() {
   if (!currentTrack) {
+    const npBadges = $('npBadges');
+    if (npBadges) npBadges.innerHTML = '';
+    const barBadge = $('pSourceBadge');
+    if (barBadge) {
+      barBadge.hidden = true;
+      barBadge.textContent = '';
+      barBadge.className = 'src-pill';
+    }
     if (!$('npSheet').hidden) closeNowPlaying();
     return;
   }
@@ -281,6 +369,8 @@ function updateNowPlayingUI() {
   if (npBg) npBg.style.backgroundImage = npCover;
   $('npTitle').textContent = currentTrack.title || 'Без названия';
   $('npArtist').textContent = loading ? 'Загрузка…' : currentTrack.artist || '';
+  const npBadges = $('npBadges');
+  if (npBadges) npBadges.innerHTML = loading || !streamLoaded ? '' : badgeHtml(nowPlayingSourceBadges(currentTrack));
   const fav = Store.isFavorite(state, currentTrack.id);
   const favBtn = $('npFav');
   favBtn.classList.toggle('on', fav);
@@ -292,6 +382,7 @@ function updateNowPlayingUI() {
     sourceWrap.hidden = !showSource;
     if (showSource) $('npSource').value = Store.getSourcePref(state, currentTrack.id) || '';
   }
+  refreshRowBadges();
 }
 
 function openNowPlaying() {
@@ -337,6 +428,7 @@ function updatePlayerBar(track, { isLoading = false } = {}) {
   if (!track) return;
   $('pTitle').textContent = track.title || 'Без названия';
   $('pArtist').textContent = isLoading ? 'Загрузка…' : track.artist || '';
+  updatePlayerBarBadge(track, isLoading);
   $('pCover').style.backgroundImage = track.cover ? `url("${cssUrl(track.cover)}")` : '';
   $('pCover').textContent = track.cover ? '' : '\u266A';
   document.body.classList.toggle('has-track', true);
@@ -449,7 +541,13 @@ async function getStream(track, { skip = [] } = {}) {
       }
     }
     setNet(true);
-    const stream = { ...resolved.stream, provider: resolved.provider, providerId: resolved.providerId };
+    const stream = {
+      ...resolved.stream,
+      provider: resolved.provider,
+      providerId: resolved.providerId,
+      score: resolved.score !== undefined ? resolved.score : 1,
+      matchTitle: resolved.matchTitle || '',
+    };
     trace('resolve', 'done', {
       provider: stream.provider || '',
       providerId: stream.providerId || '',
@@ -477,6 +575,10 @@ function failPlayback(message) {
   syncPlayBtn();
   $('pArtist').textContent = 'Не удалось запустить';
   $('npArtist').textContent = 'Не удалось запустить';
+  const barBadge = $('pSourceBadge');
+  if (barBadge) barBadge.hidden = true;
+  const npBadges = $('npBadges');
+  if (npBadges) npBadges.innerHTML = '';
   const text = String(message || '').replace(/\s+/g, ' ').trim();
   trace('playback', 'FAILED', {
     track: currentTrack ? currentTrack.id : '',
@@ -504,6 +606,9 @@ async function startStream(track, token, { skip = [], delayMs = 0 } = {}) {
   loading = true;
   syncPlayBtn();
   $('pArtist').textContent = 'Загрузка…';
+  updatePlayerBarBadge(track, true);
+  const npBadges = $('npBadges');
+  if (npBadges) npBadges.innerHTML = '';
   if (!$('npSheet').hidden) $('npArtist').textContent = 'Загрузка…';
   try {
     const stream = await getStream(track, { skip });
@@ -515,6 +620,8 @@ async function startStream(track, token, { skip = [], delayMs = 0 } = {}) {
     }
     currentStreamProvider = stream.provider || '';
     currentStreamEmbed = !!stream.embed;
+    currentStreamScore = Number(stream.score) || 0;
+    currentStreamMatchTitle = stream.matchTitle || '';
     loading = false;
     streamLoaded = true;
     updatePlayerBar(track, { isLoading: false });
@@ -686,6 +793,7 @@ function prefetchNext() {
       if (prefetch.trackId === next.id) {
         prefetch.stream = stream;
         trace('prefetch', 'ready', { track: next.id, provider: stream.provider || '', embed: !!stream.embed });
+        refreshRowBadges();
         if (stream.embed && stream.videoId) player.prewarmYouTube(stream.videoId, next, { liked: Store.isFavorite(state, next.id) });
       }
     })
@@ -706,6 +814,8 @@ async function playQueue(index, { userGesture = false } = {}) {
   currentTrack = track;
   currentStreamProvider = '';
   currentStreamEmbed = false;
+  currentStreamScore = 0;
+  currentStreamMatchTitle = '';
   streamLoaded = false;
   playbackRetry = {
     trackId: track.id,
@@ -741,6 +851,8 @@ async function playQueue(index, { userGesture = false } = {}) {
     // the user gesture, which is what iOS needs.
     currentStreamProvider = ready.provider || '';
     currentStreamEmbed = !!ready.embed;
+    currentStreamScore = Number(ready.score) || 0;
+    currentStreamMatchTitle = ready.matchTitle || '';
     streamLoaded = true;
     updatePlayerBar(track, { isLoading: false });
     renderWave();
@@ -989,23 +1101,17 @@ function coverHtml(cover, cls = '') {
   return `<div class="cover ${cls}">\u266A</div>`;
 }
 
-function rowHtml(track, idx, { current = false, durationSec = null, cover = null, showSource = false, deletable = false } = {}) {
+function rowHtml(track, idx, { current = false, durationSec = null, cover = null, deletable = false } = {}) {
   const dur = durationSec !== null ? durationSec : (track.durationMs || 0) / 1000;
   const fav = Store.isFavorite(state, track.id);
-  const sourceTag =
-    showSource && track.source === 'youtube'
-      ? '<span class="src-pill yt">YT</span>'
-      : showSource && track.source === 'soundcloud'
-        ? '<span class="src-pill sc">SC</span>'
-        : '';
   const delBtn = deletable
     ? `<button class="icon-btn del" data-act="del" data-idx="${idx}" aria-label="Удалить трек" title="Удалить трек"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2zM6 9h12l-1 12H7L6 9zm4 2h1.5v8H10zm3 0h1.5v8H13z"/></svg></button>`
     : '';
-  return `<div class="row-item${current ? ' current' : ''}" data-idx="${idx}" data-track-id="${esc(track.id)}">
+  return `<div class="row-item${current ? ' current' : ''}" data-idx="${idx}" data-track-id="${esc(track.id)}" data-track-source="${esc(track.source || '')}" data-track-online="${isOnlineTrack(track) ? '1' : '0'}">
     ${coverHtml(cover !== null ? cover : track.cover)}
     <div class="meta">
       <div class="t-title">${esc(track.title || 'Без названия')}</div>
-      <div class="t-sub">${sourceTag}${esc(track.artist || '')}</div>
+      <div class="t-sub"><span class="src-tags">${badgeHtml(rowSourceBadges(track))}</span><span class="t-artist">${esc(track.artist || '')}</span></div>
     </div>
     ${dur > 0 ? `<div class="t-dur">${fmtTime(dur)}</div>` : ''}
     ${delBtn}
@@ -1025,7 +1131,7 @@ function renderSearch() {
     $('searchResults').innerHTML = '';
     return;
   }
-  $('searchResults').innerHTML = searchResults.map((t, i) => rowHtml(t, i, { showSource: true })).join('');
+  $('searchResults').innerHTML = searchResults.map((t, i) => rowHtml(t, i)).join('');
   highlightCurrent();
 }
 
@@ -1220,7 +1326,7 @@ function renderFavorites() {
       <button class="btn primary" data-act="favPlayAll">\u25B6 Играть всё</button>
     </div>
     <div class="list" id="favoritesList">${tracks
-      .map((t, i) => rowHtml(t, i, { showSource: isOnlineTrack(t) }))
+      .map((t, i) => rowHtml(t, i))
       .join('')}</div>`;
   highlightCurrent();
 }
@@ -1243,7 +1349,7 @@ function renderCatalog() {
     catalogTracks = playlistTracks(pl);
     const cover = pl.cover || catalogTracks[0]?.cover || '';
     const rows = catalogTracks
-      .map((t, i) => rowHtml(t, i, { showSource: isOnlineTrack(t), deletable: true }))
+      .map((t, i) => rowHtml(t, i, { deletable: true }))
       .join('');
     const delPlBtn =
       pl.id !== '_fav'
@@ -1365,6 +1471,8 @@ function detachTrack(trackId) {
     streamLoaded = false;
     currentStreamProvider = '';
     currentStreamEmbed = false;
+    currentStreamScore = 0;
+    currentStreamMatchTitle = '';
     currentTrack = null;
     player.stop();
     player.setMediaSession(null, false);
@@ -1962,6 +2070,8 @@ function wireEvents() {
     Store.setSourcePref(state, currentTrack.id, value);
     persist();
     if (prefetch.trackId === currentTrack.id) prefetch = { trackId: '', stream: null };
+    updateNowPlayingUI();
+    updatePlayerBarBadge(currentTrack, loading);
     const label = value === 'soundcloud' ? 'SoundCloud' : value === 'youtube' ? 'YouTube' : 'авто (SoundCloud → YouTube)';
     toast('Источник: ' + label, 1600);
   });
@@ -1994,6 +2104,7 @@ function wireEvents() {
   $('clearMapBtn').addEventListener('click', () => {
     state.sourceMap = {};
     persist();
+    refreshRowBadges();
     toast('Кэш сопоставлений очищен');
   });
   $('resetBtn').addEventListener('click', () => {

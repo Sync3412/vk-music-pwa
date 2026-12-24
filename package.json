@@ -1,12 +1,12 @@
 {
   "name": "vk-music-pwa",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "private": true,
   "type": "module",
   "description": "PWA-порт VK Music Uncensored: каталог из VK/Яндекса, звук из SoundCloud, установка на iPhone через GitHub Pages",
   "scripts": {
     "start": "node server.mjs --lan",
     "start:local": "node server.mjs",
-    "test": "node tests/score.test.mjs && node tests/wave.test.mjs && node tests/vk-token.test.mjs && node tests/vk-proxy.test.mjs && node tests/vk-api.test.mjs && node tests/player.test.mjs && node tests/youtube.test.mjs && node tests/resolver.test.mjs && node tests/sc-hls.test.mjs && node tests/yt-retry.test.mjs && node tests/online-fav.test.mjs && node tests/proxy-speed.test.mjs && node tests/ym-auth.test.mjs && node tests/proxy-fallback.test.mjs && node tests/yt-alt.test.mjs && node tests/yt-embed.test.mjs && node tests/player-yt.test.mjs && node tests/delete.test.mjs && node tests/log.test.mjs"
+    "test": "node tests/score.test.mjs && node tests/wave.test.mjs && node tests/vk-token.test.mjs && node tests/vk-proxy.test.mjs && node tests/vk-api.test.mjs && node tests/player.test.mjs && node tests/youtube.test.mjs && node tests/resolver.test.mjs && node tests/sc-hls.test.mjs && node tests/yt-retry.test.mjs && node tests/online-fav.test.mjs && node tests/proxy-speed.test.mjs && node tests/ym-auth.test.mjs && node tests/proxy-fallback.test.mjs && node tests/yt-alt.test.mjs && node tests/source.test.mjs && node tests/yt-embed.test.mjs && node tests/player-yt.test.mjs && node tests/delete.test.mjs && node tests/log.test.mjs"
   }
 }

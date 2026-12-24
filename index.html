@@ -194,6 +194,7 @@
         <div class="np-meta">
           <div id="npTitle" class="np-title">Ничего не играет</div>
           <div id="npArtist" class="np-artist">Выбери трек</div>
+          <div id="npBadges" class="np-badges"></div>
         </div>
         <div class="np-seek">
           <input id="npSeek" class="seek" type="range" min="0" max="1000" value="0" step="1" aria-label="Перемотка трека" />
@@ -230,7 +231,10 @@
         <div id="pCover" class="p-cover">&#9834;</div>
         <div class="p-meta" title="Открыть плеер">
           <div id="pTitle" class="p-title">Ничего не играет</div>
-          <div id="pArtist" class="p-artist">Выбери трек</div>
+          <div class="p-sub">
+            <div id="pArtist" class="p-artist">Выбери трек</div>
+            <span id="pSourceBadge" class="src-pill" hidden></span>
+          </div>
         </div>
         <div class="p-controls">
           <button id="pPrev" class="p-btn" type="button" aria-label="Назад">

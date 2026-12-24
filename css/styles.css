@@ -465,16 +465,31 @@ svg {
   background: rgba(255, 77, 77, 0.12);
 }
 
+.src-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+  margin-right: 6px;
+}
+
+.t-artist {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .src-pill {
   flex: none;
   display: inline-block;
-  margin-right: 6px;
   padding: 1px 5px;
   border-radius: 5px;
   font-size: 9px;
   font-weight: 800;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
   line-height: 1.35;
+  white-space: nowrap;
 }
 
 .src-pill.sc {
@@ -485,6 +500,16 @@ svg {
 .src-pill.yt {
   background: rgba(255, 0, 51, 0.2);
   color: #ff5c78;
+}
+
+.src-pill.vk {
+  background: rgba(47, 140, 255, 0.18);
+  color: #6fb1ff;
+}
+
+.src-pill.ym {
+  background: rgba(255, 204, 0, 0.16);
+  color: #ffd54a;
 }
 
 .empty {
@@ -1163,6 +1188,24 @@ body.np-open {
   text-overflow: ellipsis;
 }
 
+.np-badges {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  margin-top: 10px;
+}
+
+.np-badges:empty {
+  display: none;
+}
+
+.np-badges .src-pill {
+  padding: 2px 7px;
+  font-size: 10px;
+  border-radius: 6px;
+}
+
 .np-seek {
   flex: none;
   padding: 2px 2px 0;
@@ -1423,13 +1466,27 @@ body.has-track .player-bar {
   text-overflow: ellipsis;
 }
 
-.p-artist {
+.p-sub {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
   margin-top: 1px;
+}
+
+.p-artist {
+  min-width: 0;
   font-size: 12px;
   color: var(--muted);
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
+}
+
+.p-sub .src-pill {
+  padding: 0 5px;
+  font-size: 8.5px;
+  line-height: 1.45;
 }
 
 .p-controls {
