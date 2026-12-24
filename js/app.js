@@ -497,11 +497,18 @@ async function getStream(track, { skip = [] } = {}) {
       protocol: stream && stream.protocol,
     };
     try {
+      const streamUrl = String((stream && stream.url) || '');
       const out = await probeStream(stream, {
         // SoundCloud fallback for a bot-checked YouTube video resolves in
         // parallel, so the native /yt/stream probe only needs to bound the
-        // worst case before the embed iframe takes over.
-        timeoutMs: /\/yt\/stream(?:\?|$)/.test(String((stream && stream.url) || '')) ? 4500 : 8000,
+        // worst case before the embed iframe takes over. Proxy HLS gets a
+        // little more room: it extracts the stream on Cloudflare and may try
+        // a second proxy origin when one egress is bot-checked.
+        timeoutMs: /\/yt\/stream(?:\?|$)/.test(streamUrl)
+          ? 4500
+          : /\/yt\/hls(?:\?|$)/.test(streamUrl)
+            ? 6500
+            : 8000,
       });
       trace('probe', 'ok', { ...info, ms: Date.now() - probeStarted });
       return out;

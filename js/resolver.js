@@ -269,6 +269,7 @@ function hasYoutubeAlt(api) {
     api &&
     (typeof api.ytAltHls === 'function' ||
       typeof api.ytProxyHls === 'function' ||
+      typeof api.ytProxyHlsCandidates === 'function' ||
       typeof api.ytAltDirect === 'function' ||
       typeof api.ytAltStream === 'function')
   );
@@ -344,13 +345,30 @@ function ytAltHlsAttempt(api, providerId, meta = {}, skipped = new Set()) {
  * resolves the stream and caches it) before the player switches to HLS.
  */
 function ytProxyHlsAttempt(api, providerId, meta = {}, skipped = new Set(), probe = null) {
-  if (!api || typeof api.ytProxyHls !== 'function') return null;
+  if (!api || (typeof api.ytProxyHls !== 'function' && typeof api.ytProxyHlsCandidates !== 'function')) return null;
   if (skipYtKind(skipped, 'hls')) return null;
   return (async () => {
-    let raw = api.ytProxyHls(String(providerId));
-    if (!raw || !raw.url) throw new Error('YouTube (HLS): пустой URL');
-    if (typeof probe === 'function') raw = await probe(raw);
-    return youtubeAltResult(raw, providerId, meta, 'hls');
+    const id = String(providerId);
+    const candidates =
+      typeof api.ytProxyHlsCandidates === 'function'
+        ? api.ytProxyHlsCandidates(id)
+        : [api.ytProxyHls(id)];
+    const list = (Array.isArray(candidates) ? candidates : []).filter((s) => s && s.url);
+    if (!list.length) throw new Error('YouTube (HLS): пустой URL');
+    if (typeof probe !== 'function' || list.length === 1) {
+      const raw = typeof probe === 'function' ? await probe(list[0]) : list[0];
+      return youtubeAltResult(raw, providerId, meta, 'hls');
+    }
+    let lastError = null;
+    for (const candidate of list) {
+      try {
+        const raw = await probe(candidate);
+        return youtubeAltResult(raw, providerId, meta, 'hls');
+      } catch (e) {
+        lastError = e;
+      }
+    }
+    throw lastError || new Error('YouTube (HLS): недоступен');
   })();
 }
 
@@ -368,7 +386,12 @@ function altYoutubeAttempt(
   meta = {},
   { preferHls = false, skipped = new Set(), probe = null } = {}
 ) {
-  if (preferHls && (typeof api.ytProxyHls === 'function' || typeof api.ytAltHls === 'function')) {
+  if (
+    preferHls &&
+    (typeof api.ytProxyHls === 'function' ||
+      typeof api.ytProxyHlsCandidates === 'function' ||
+      typeof api.ytAltHls === 'function')
+  ) {
     return ytHlsAttempt(api, providerId, meta, skipped, probe);
   }
   const direct = ytDirectResult(api, providerId, meta, skipped);
@@ -454,7 +477,12 @@ export async function resolveTrackStream(
       // match and finally to the embed iframe.
       const meta = { score: 1, matchTitle: track.title || '', matchArtist: track.artist || '' };
       let ytErrors = [];
-      if (preferHls && (typeof api.ytProxyHls === 'function' || typeof api.ytAltHls === 'function')) {
+      if (
+    preferHls &&
+    (typeof api.ytProxyHls === 'function' ||
+      typeof api.ytProxyHlsCandidates === 'function' ||
+      typeof api.ytAltHls === 'function')
+  ) {
         const hlsAttempt = ytHlsAttempt(api, providerId, meta, skipped, probe);
         if (hlsAttempt) {
           try {
@@ -651,7 +679,12 @@ export async function resolveCatalogTrack(
     if (!skipped.has(cachedProvider) && (!forced || cachedProvider === forced)) {
       if (cachedProvider === 'youtube') {
         const cachedYtMeta = { ...cachedMeta, fromSourceMap: true };
-        if (preferHls && (typeof api.ytProxyHls === 'function' || typeof api.ytAltHls === 'function')) {
+        if (
+    preferHls &&
+    (typeof api.ytProxyHls === 'function' ||
+      typeof api.ytProxyHlsCandidates === 'function' ||
+      typeof api.ytAltHls === 'function')
+  ) {
           const hlsAttempt = ytHlsAttempt(api, cachedId, cachedYtMeta, skipped, probe);
           if (hlsAttempt) {
             altTriedYtId = cachedId;
@@ -764,7 +797,12 @@ export async function resolveCatalogTrack(
           matchTitle: best.title || '',
           matchArtist: best.artist || '',
         };
-        if (preferHls && (typeof api.ytProxyHls === 'function' || typeof api.ytAltHls === 'function')) {
+        if (
+    preferHls &&
+    (typeof api.ytProxyHls === 'function' ||
+      typeof api.ytProxyHlsCandidates === 'function' ||
+      typeof api.ytAltHls === 'function')
+  ) {
           const hlsAttempt = ytHlsAttempt(api, providerId, meta, skipped, probe);
           if (hlsAttempt) {
             altTriedYtId = providerId;

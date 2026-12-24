@@ -408,6 +408,39 @@ function fakeApi(overrides = {}) {
   assert.ok(!api.calls.some((c) => c.fn === 'ytProxyHls'));
 }
 
+// If one proxy origin is bot-checked by YouTube, the next configured proxy
+// origin is probed and used for HLS.
+{
+  const probed = [];
+  const api = fakeApi({
+    ytProxyHlsCandidates: (id) => [
+      { url: `https://proxy-a.test/yt/hls?id=${id}`, protocol: 'hls', ytKind: 'hls' },
+      { url: `https://proxy-b.test/yt/hls?id=${id}`, protocol: 'hls', ytKind: 'hls' },
+    ],
+  });
+  const track = {
+    id: 'online:youtube:kJQP7kiw5Fk',
+    source: 'youtube',
+    sourceKey: 'kJQP7kiw5Fk',
+    title: 'Despacito',
+    artist: 'Luis Fonsi',
+  };
+  const res = await resolveTrackStream(api, track, {
+    preferHls: true,
+    probe: async (stream) => {
+      probed.push(stream.url);
+      if (stream.url.includes('proxy-a.test')) throw new Error('YouTube HLS: HTTP 502');
+      return stream;
+    },
+  });
+  assert.equal(res.provider, 'youtube');
+  assert.equal(res.stream.url, 'https://proxy-b.test/yt/hls?id=kJQP7kiw5Fk');
+  assert.deepEqual(probed, [
+    'https://proxy-a.test/yt/hls?id=kJQP7kiw5Fk',
+    'https://proxy-b.test/yt/hls?id=kJQP7kiw5Fk',
+  ]);
+}
+
 assert.equal(ytKindSkipToken('hls'), 'yt-hls');
 assert.equal(ytKindSkipToken('direct'), 'yt-direct');
 assert.equal(ytKindSkipToken('api'), 'yt-alt');

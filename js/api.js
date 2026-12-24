@@ -471,6 +471,34 @@ export class Api {
   }
 
   /**
+   * Candidate proxy HLS streams across every configured proxy origin. The
+   * YouTube extractor runs on Cloudflare egress, where one endpoint/colo can
+   * be bot-checked while another serves the same video, so the resolver probes
+   * these in order before falling back to SoundCloud.
+   */
+  ytProxyHlsCandidates(videoId) {
+    const id = String(videoId || '').trim();
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id)) throw new Error('некорректный YouTube id');
+    const bases = [];
+    const add = (value) => {
+      const base = String(value || '').trim().replace(/\/+$/, '');
+      if (!/^https?:\/\//i.test(base)) return;
+      if (!bases.includes(base)) bases.push(base);
+    };
+    add(this.activeBase);
+    add(this.getConfiguredProxy());
+    for (const url of PROXY_URLS) add(url);
+    add(PROXY_URL);
+    return bases.map((base) => ({
+      url: `${base}/yt/hls?id=${encodeURIComponent(id)}`,
+      protocol: 'hls',
+      mimeType: 'application/vnd.apple.mpegurl',
+      alt: 'proxy-hls',
+      ytKind: 'hls',
+    }));
+  }
+
+  /**
    * HLS audio for iOS Safari / WebKit. iOS AVPlayer cannot play the fragmented
    * DASH MP4 (`ftypdash`) returned by latest_version/adaptiveFormats as a plain
    * <audio> source (Invidious issue #2236/#5754) — it stalls forever. The
