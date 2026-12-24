@@ -247,6 +247,31 @@ async function streamFor(api, provider, providerId) {
 }
 
 /**
+ * Direct client-side YouTube audio fallback (Invidious API). Returns a full
+ * resolver result whose stream is a progressive audio URL the native <audio>
+ * element can play and keep playing in the background. Null when the API
+ * object has no alt resolver (tests / older proxy-only setups).
+ */
+function altYoutubeAttempt(api, providerId, meta = {}) {
+  if (!api || typeof api.ytAltStream !== 'function') return null;
+  return (async () => {
+    const raw = await api.ytAltStream(providerId);
+    const id = String(providerId);
+    const stream = { ...raw, provider: 'youtube', providerId: id };
+    return {
+      provider: 'youtube',
+      providerId: id,
+      score: meta.score !== undefined ? meta.score : 1,
+      matchTitle: meta.matchTitle || '',
+      matchArtist: meta.matchArtist || '',
+      stream,
+      fromSourceMap: !!meta.fromSourceMap,
+      fromAlt: true,
+    };
+  })();
+}
+
+/**
  * Verify a stream URL before handing it to <audio>. /yt/stream and /sc/hls are
  * same-proxy URLs; a 502 bot-check or dead SoundCloud match must trigger the
  * resolver's provider fallback immediately, not a MediaError 4 after the player
@@ -340,15 +365,22 @@ export async function resolveTrackStream(
           skip: new Set([...skipped, 'youtube']),
           probe,
         });
+        const altAttempt = altYoutubeAttempt(api, providerId, {
+          score: 1,
+          matchTitle: track.title || '',
+          matchArtist: track.artist || '',
+        });
+        const attempts = altAttempt ? [ytAttempt, scAttempt, altAttempt] : [ytAttempt, scAttempt];
         try {
-          return await Promise.any([ytAttempt, scAttempt]);
+          return await Promise.any(attempts);
         } catch (agg) {
           const errs = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
           const ytError = errs[0] || new Error('YouTube не ответил');
           const scError = errs[1] || new Error('SoundCloud: нет совпадения');
+          const altError = altAttempt ? errs[2] : null;
           const scErrors = scError && Array.isArray(scError.providerErrors) ? scError.providerErrors : [scError];
           const embed = youtubeEmbedResult(track, providerId, { score: 1 });
-          embed.providerErrors = [ytError, ...scErrors];
+          embed.providerErrors = [ytError, ...scErrors, ...(altError ? [altError] : [])];
           return embed;
         }
       }
@@ -422,6 +454,7 @@ export async function resolveCatalogTrack(
   let failedYtId = '';
   let cachedYtCandidate = null;
   let ytEmbedCandidate = null;
+  let altTriedYtId = '';
 
   if (cached && cached.providerId) {
     const cachedProvider =
@@ -446,8 +479,18 @@ export async function resolveCatalogTrack(
         };
       } catch (e) {
         errors.push(`${cachedProvider}: ${errorText(e)}`);
-        if (cachedProvider === 'youtube') failedYtId = cachedId;
-        else failedScId = cachedId;
+        if (cachedProvider === 'youtube') {
+          failedYtId = cachedId;
+          const alt = altYoutubeAttempt(api, cachedId, { ...cachedMeta, fromSourceMap: true });
+          if (alt) {
+            altTriedYtId = cachedId;
+            try {
+              return await alt;
+            } catch (altErr) {
+              errors.push(`youtube: ${errorText(altErr)}`);
+            }
+          }
+        } else failedScId = cachedId;
       }
     }
   }
@@ -496,29 +539,35 @@ export async function resolveCatalogTrack(
       const { best, score } = pickBest(track, candidates, YT_THRESHOLD);
       if (best) {
         const providerId = String(best.providerId);
-        try {
+        const meta = {
+          score,
+          matchTitle: best.title || '',
+          matchArtist: best.artist || '',
+        };
+        const rawAttempt = (async () => {
           const rawStream = await streamFor(api, 'youtube', providerId);
           const stream = await verify(rawStream);
           return {
             provider: 'youtube',
             providerId,
-            score,
-            matchTitle: best.title || '',
-            matchArtist: best.artist || '',
+            ...meta,
             stream,
             fromSourceMap: false,
           };
+        })();
+        const altAttempt = altYoutubeAttempt(api, providerId, meta);
+        if (altAttempt) altTriedYtId = providerId;
+        try {
+          if (altAttempt) return await Promise.any([rawAttempt, altAttempt]);
+          return await rawAttempt;
         } catch (e) {
-          errors.push(`youtube: ${errorText(e)}`);
+          const detail =
+            e && Array.isArray(e.errors) ? e.errors.map(errorText).join('; ') : errorText(e);
+          errors.push(`youtube: ${detail}`);
           // Matched the right video but the proxy could not extract a stream
           // (YouTube bot-checks datacenter IPs). Play it through the embed on
           // the client's own connection instead of failing the track.
-          ytEmbedCandidate = {
-            providerId,
-            score,
-            matchTitle: best.title || '',
-            matchArtist: best.artist || '',
-          };
+          ytEmbedCandidate = { providerId, ...meta };
         }
       } else {
         errors.push('youtube: нет совпадения');
@@ -530,6 +579,18 @@ export async function resolveCatalogTrack(
 
   const embedFallback = ytEmbedCandidate || cachedYtCandidate;
   if (embedFallback && (!forced || forced === 'youtube') && !skipped.has('youtube')) {
+    const embedId = String(embedFallback.providerId);
+    if (embedId && altTriedYtId !== embedId) {
+      const alt = altYoutubeAttempt(api, embedId, embedFallback);
+      if (alt) {
+        altTriedYtId = embedId;
+        try {
+          return await alt;
+        } catch (e) {
+          errors.push(`youtube: ${errorText(e)}`);
+        }
+      }
+    }
     const res = youtubeEmbedResult(track, embedFallback.providerId, embedFallback);
     res.providerErrors = errors;
     return res;
