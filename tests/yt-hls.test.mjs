@@ -292,6 +292,122 @@ function fakeApi(overrides = {}) {
   assert.ok(!api.calls.some((c) => c.fn === 'ytStream'));
 }
 
+// Api.ytProxyHls returns the proxy Worker's own HLS endpoint, which iOS
+// AVPlayer can reach on the same Cloudflare domain as the rest of the app.
+{
+  const api = new Api(() => 'https://proxy.test');
+  const stream = api.ytProxyHls('kJQP7kiw5Fk');
+  assert.equal(stream.url, 'https://proxy.test/yt/hls?id=kJQP7kiw5Fk');
+  assert.equal(stream.protocol, 'hls');
+  assert.equal(stream.ytKind, 'hls');
+  assert.throws(() => api.ytProxyHls('bad id!'), /YouTube id/);
+}
+
+// Online YouTube on iOS prefers our proxy-generated HLS over the public
+// Invidious host and probes it before handing it to the player.
+{
+  const probed = [];
+  const api = fakeApi({
+    ytProxyHls: (id) => {
+      api.calls.push({ fn: 'ytProxyHls', id });
+      return { url: `https://proxy.test/yt/hls?id=${id}`, protocol: 'hls', ytKind: 'hls' };
+    },
+    ytAltHls: async () => {
+      api.calls.push({ fn: 'ytAltHls' });
+      throw new Error('should not call public Invidious');
+    },
+  });
+  const track = {
+    id: 'online:youtube:kJQP7kiw5Fk',
+    source: 'youtube',
+    sourceKey: 'kJQP7kiw5Fk',
+    title: 'Despacito',
+    artist: 'Luis Fonsi',
+  };
+  const res = await resolveTrackStream(api, track, {
+    preferHls: true,
+    probe: async (stream) => {
+      probed.push(stream.url);
+      return stream;
+    },
+  });
+  assert.equal(res.provider, 'youtube');
+  assert.equal(res.stream.url, 'https://proxy.test/yt/hls?id=kJQP7kiw5Fk');
+  assert.equal(res.stream.protocol, 'hls');
+  assert.equal(res.stream.ytKind, 'hls');
+  assert.deepEqual(probed, ['https://proxy.test/yt/hls?id=kJQP7kiw5Fk']);
+  assert.deepEqual(
+    api.calls.map((c) => c.fn),
+    ['ytProxyHls']
+  );
+}
+
+// If proxy HLS cannot be probed, iOS falls to SoundCloud instead of trying
+// the unreachable Invidious host or raw DASH.
+{
+  const scCand = { provider: 'soundcloud', providerId: '555', title: 'Song', artist: 'Artist', durationSec: 180 };
+  const api = fakeApi({
+    ytProxyHls: (id) => {
+      api.calls.push({ fn: 'ytProxyHls', id });
+      return { url: `https://proxy.test/yt/hls?id=${id}`, protocol: 'hls', ytKind: 'hls' };
+    },
+    ytAltHls: async () => {
+      api.calls.push({ fn: 'ytAltHls' });
+      return { url: 'https://yt.example/hls/audio.m3u8', protocol: 'hls' };
+    },
+    scSearch: async (q, limit) => {
+      api.calls.push({ fn: 'scSearch', q, limit });
+      return [scCand];
+    },
+  });
+  const track = {
+    id: 'online:youtube:SongAB12345',
+    source: 'youtube',
+    sourceKey: 'SongAB12345',
+    title: 'Song',
+    artist: 'Artist',
+    durationMs: 180000,
+  };
+  const res = await resolveTrackStream(api, track, {
+    preferHls: true,
+    probe: async (stream) => {
+      if (/\/yt\/hls/.test(String(stream && stream.url))) {
+        throw new Error('YouTube HLS: HTTP 502');
+      }
+      return stream;
+    },
+  });
+  assert.equal(res.provider, 'soundcloud');
+  assert.equal(res.providerId, '555');
+  assert.ok(!api.calls.some((c) => c.fn === 'ytAltHls'));
+}
+
+// Once yt-hls has failed, proxy HLS is skipped together with the legacy
+// Invidious HLS candidate.
+{
+  const scCand = { provider: 'soundcloud', providerId: '333', title: 'Song', artist: 'Artist', durationSec: 180 };
+  const api = fakeApi({
+    ytProxyHls: () => {
+      api.calls.push({ fn: 'ytProxyHls' });
+      return { url: 'https://proxy.test/yt/hls?id=mkVid123456', protocol: 'hls' };
+    },
+    scSearch: async (q, limit) => {
+      api.calls.push({ fn: 'scSearch', q, limit });
+      return [scCand];
+    },
+  });
+  const track = {
+    id: 'online:youtube:mkVid123456',
+    source: 'youtube',
+    sourceKey: 'mkVid123456',
+    title: 'Song',
+    artist: 'Artist',
+  };
+  const res = await resolveTrackStream(api, track, { preferHls: true, skip: ['yt-hls'] });
+  assert.equal(res.provider, 'soundcloud');
+  assert.ok(!api.calls.some((c) => c.fn === 'ytProxyHls'));
+}
+
 assert.equal(ytKindSkipToken('hls'), 'yt-hls');
 assert.equal(ytKindSkipToken('direct'), 'yt-direct');
 assert.equal(ytKindSkipToken('api'), 'yt-alt');

@@ -268,6 +268,7 @@ function hasYoutubeAlt(api) {
   return !!(
     api &&
     (typeof api.ytAltHls === 'function' ||
+      typeof api.ytProxyHls === 'function' ||
       typeof api.ytAltDirect === 'function' ||
       typeof api.ytAltStream === 'function')
   );
@@ -335,10 +336,40 @@ function ytAltHlsAttempt(api, providerId, meta = {}, skipped = new Set()) {
   })();
 }
 
+/**
+ * HLS built by our own Cloudflare proxy from YouTube's fMP4 stream. Unlike
+ * the public Invidious host this endpoint is on the same reachable proxy the
+ * rest of the app uses, so it also works on Russian mobile networks without
+ * VPN. `probe` is used when available: it validates /yt/hls (the worker
+ * resolves the stream and caches it) before the player switches to HLS.
+ */
+function ytProxyHlsAttempt(api, providerId, meta = {}, skipped = new Set(), probe = null) {
+  if (!api || typeof api.ytProxyHls !== 'function') return null;
+  if (skipYtKind(skipped, 'hls')) return null;
+  return (async () => {
+    let raw = api.ytProxyHls(String(providerId));
+    if (!raw || !raw.url) throw new Error('YouTube (HLS): пустой URL');
+    if (typeof probe === 'function') raw = await probe(raw);
+    return youtubeAltResult(raw, providerId, meta, 'hls');
+  })();
+}
+
+/** Preferred HLS attempt: proxy-generated HLS first, public Invidious as backup. */
+function ytHlsAttempt(api, providerId, meta = {}, skipped = new Set(), probe = null) {
+  const proxyAttempt = ytProxyHlsAttempt(api, providerId, meta, skipped, probe);
+  if (proxyAttempt) return proxyAttempt;
+  return ytAltHlsAttempt(api, providerId, meta, skipped);
+}
+
 /** Single best client-side fallback (HLS for iOS, otherwise direct then API). */
-function altYoutubeAttempt(api, providerId, meta = {}, { preferHls = false, skipped = new Set() } = {}) {
-  if (preferHls && typeof api.ytAltHls === 'function') {
-    return ytAltHlsAttempt(api, providerId, meta, skipped);
+function altYoutubeAttempt(
+  api,
+  providerId,
+  meta = {},
+  { preferHls = false, skipped = new Set(), probe = null } = {}
+) {
+  if (preferHls && (typeof api.ytProxyHls === 'function' || typeof api.ytAltHls === 'function')) {
+    return ytHlsAttempt(api, providerId, meta, skipped, probe);
   }
   const direct = ytDirectResult(api, providerId, meta, skipped);
   if (direct) return Promise.resolve(direct);
@@ -423,8 +454,8 @@ export async function resolveTrackStream(
       // match and finally to the embed iframe.
       const meta = { score: 1, matchTitle: track.title || '', matchArtist: track.artist || '' };
       let ytErrors = [];
-      if (preferHls && typeof api.ytAltHls === 'function') {
-        const hlsAttempt = ytAltHlsAttempt(api, providerId, meta, skipped);
+      if (preferHls && (typeof api.ytProxyHls === 'function' || typeof api.ytAltHls === 'function')) {
+        const hlsAttempt = ytHlsAttempt(api, providerId, meta, skipped, probe);
         if (hlsAttempt) {
           try {
             return await hlsAttempt;
@@ -517,7 +548,7 @@ export async function resolveTrackStream(
             matchTitle: track.title || '',
             matchArtist: track.artist || '',
           },
-          { preferHls, skipped }
+          { preferHls, skipped, probe }
         );
         const attempts = altAttempt ? [ytAttempt, scAttempt, altAttempt] : [ytAttempt, scAttempt];
         try {
@@ -620,8 +651,8 @@ export async function resolveCatalogTrack(
     if (!skipped.has(cachedProvider) && (!forced || cachedProvider === forced)) {
       if (cachedProvider === 'youtube') {
         const cachedYtMeta = { ...cachedMeta, fromSourceMap: true };
-        if (preferHls && typeof api.ytAltHls === 'function') {
-          const hlsAttempt = ytAltHlsAttempt(api, cachedId, cachedYtMeta, skipped);
+        if (preferHls && (typeof api.ytProxyHls === 'function' || typeof api.ytAltHls === 'function')) {
+          const hlsAttempt = ytHlsAttempt(api, cachedId, cachedYtMeta, skipped, probe);
           if (hlsAttempt) {
             altTriedYtId = cachedId;
             try {
@@ -733,8 +764,8 @@ export async function resolveCatalogTrack(
           matchTitle: best.title || '',
           matchArtist: best.artist || '',
         };
-        if (preferHls && typeof api.ytAltHls === 'function') {
-          const hlsAttempt = ytAltHlsAttempt(api, providerId, meta, skipped);
+        if (preferHls && (typeof api.ytProxyHls === 'function' || typeof api.ytAltHls === 'function')) {
+          const hlsAttempt = ytHlsAttempt(api, providerId, meta, skipped, probe);
           if (hlsAttempt) {
             altTriedYtId = providerId;
             try {
@@ -793,7 +824,7 @@ export async function resolveCatalogTrack(
   if (embedFallback && (!forced || forced === 'youtube') && !skipped.has('youtube')) {
     const embedId = String(embedFallback.providerId);
     if (embedId && altTriedYtId !== embedId) {
-      const alt = altYoutubeAttempt(api, embedId, embedFallback, { preferHls, skipped });
+      const alt = altYoutubeAttempt(api, embedId, embedFallback, { preferHls, skipped, probe });
       if (alt) {
         altTriedYtId = embedId;
         try {

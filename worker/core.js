@@ -1624,6 +1624,191 @@ async function handleYtStream(request, url) {
   return new Response(body, { status, headers });
 }
 
+// Parse the fMP4 init segment and sidx index from the beginning of an audio
+// stream. YouTube's DASH audio for itag 140 is ftyp+moov+sidx followed by
+// fixed-duration moof/mdat fragments (each sidx reference is one fragment).
+// Exposing those fragments as HLS byte-range segments lets iOS AVPlayer play
+// YouTube audio natively (it rejects the raw DASH stream in <audio>).
+function ytFindInitAndSidx(bytes) {
+  let off = 0;
+  let initEnd = 0;
+  let sidx = null;
+  const len = bytes.length;
+  while (off + 8 <= len) {
+    const dv = new DataView(bytes.buffer, bytes.byteOffset + off);
+    let size = dv.getUint32(0);
+    const type = String.fromCharCode(bytes[off + 4], bytes[off + 5], bytes[off + 6], bytes[off + 7]);
+    let header = 8;
+    if (size === 1) {
+      if (off + 16 > len) break;
+      size = Number(dv.getBigUint64(8));
+      header = 16;
+    } else if (size === 0) {
+      size = len - off;
+    }
+    if (size < header || off + size > len) break;
+    if (type === 'moov') initEnd = off + size;
+    if (type === 'sidx') {
+      sidx = { offset: off, size };
+      break;
+    }
+    off += size;
+  }
+  return { initEnd, sidx };
+}
+
+function ytParseSidx(bytes, sidx) {
+  const base = sidx.offset;
+  const dv = new DataView(bytes.buffer, bytes.byteOffset + base, sidx.size);
+  const version = bytes[base + 8];
+  const timescale = dv.getUint32(16);
+  if (!timescale) return [];
+  let p = 20;
+  let firstOffset = 0;
+  if (version === 0) {
+    p += 4; // earliest_presentation_time
+    firstOffset = dv.getUint32(p);
+    p += 4;
+  } else {
+    p += 8;
+    firstOffset = Number(dv.getBigUint64(p));
+    p += 8;
+  }
+  p += 2; // reserved
+  const count = dv.getUint16(p);
+  p += 2;
+  const refs = [];
+  let offset = base + sidx.size + firstOffset;
+  for (let i = 0; i < count && p + 12 <= sidx.size; i++) {
+    const w1 = dv.getUint32(p);
+    const w2 = dv.getUint32(p + 4);
+    p += 12;
+    const refSize = w1 & 0x7fffffff;
+    const refType = w1 >>> 31;
+    if (refSize <= 0) continue;
+    if (refType === 0) {
+      refs.push({ offset, size: refSize, duration: w2 / timescale });
+    }
+    offset += refSize;
+  }
+  return refs;
+}
+
+async function ytFetchFirstBytes(id, end) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const entry = await ytResolveAudio(id);
+    const res = await fetchWithTimeout(
+      entry.url,
+      {
+        method: 'GET',
+        headers: {
+          'user-agent': entry.ua,
+          referer: 'https://www.youtube.com/',
+          origin: 'https://www.youtube.com',
+          range: `bytes=0-${end}`,
+        },
+      },
+      20000
+    );
+    if (res.status === 200 || res.status === 206) {
+      return { entry, bytes: new Uint8Array(await res.arrayBuffer()) };
+    }
+    if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+    if (res.status === 403 || res.status === 404 || res.status === 410) {
+      ytAudioCache.delete(id);
+      continue;
+    }
+    throw new Error(`YouTube HLS: исходный поток HTTP ${res.status}`);
+  }
+  throw new Error('YouTube HLS: не удалось открыть аудиопоток');
+}
+
+async function handleYtHls(request, url) {
+  const id = String(url.searchParams.get('id') || '').trim();
+  if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return fail('bad video id', 400);
+  if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
+  let opened;
+  try {
+    opened = await ytFetchFirstBytes(id, 65535);
+  } catch (e) {
+    return fail(e && e.message ? e.message : e, 502);
+  }
+  let { bytes } = opened;
+  let { initEnd, sidx } = ytFindInitAndSidx(bytes);
+  if (!sidx && bytes.length >= 65536) {
+    // The index was beyond the first chunk; ask for one more bounded slice.
+    try {
+      opened = await ytFetchFirstBytes(id, 262143);
+      bytes = opened.bytes;
+      ({ initEnd, sidx } = ytFindInitAndSidx(bytes));
+    } catch {
+      // fall through to the error below
+    }
+  }
+  if (!initEnd || !sidx) return fail('YouTube HLS: нет индекса fMP4', 502);
+  const refs = ytParseSidx(bytes, sidx);
+  if (!refs.length) return fail('YouTube HLS: индекс сегментов пуст', 502);
+  let maxDuration = 0;
+  let totalDuration = 0;
+  for (const ref of refs) {
+    if (ref.duration > maxDuration) maxDuration = ref.duration;
+    totalDuration += ref.duration;
+  }
+  if (!(totalDuration > 0)) return fail('YouTube HLS: нулевая длительность', 502);
+  const origin = url.origin;
+  const streamUri = `${origin}/yt/stream?id=${encodeURIComponent(id)}`;
+  const initUri = `${origin}/yt/hls-init?id=${encodeURIComponent(id)}&n=${initEnd}`;
+  const lines = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    `#EXT-X-TARGETDURATION:${Math.max(1, Math.ceil(maxDuration - 0.001))}`,
+    '#EXT-X-MEDIA-SEQUENCE:0',
+    '#EXT-X-PLAYLIST-TYPE:VOD',
+    '#EXT-X-INDEPENDENT-SEGMENTS',
+    `#EXT-X-MAP:URI="${initUri}"`,
+  ];
+  for (const ref of refs) {
+    lines.push(`#EXTINF:${ref.duration.toFixed(6)},`);
+    lines.push(`#EXT-X-BYTERANGE:${ref.size}@${ref.offset}`);
+    lines.push(streamUri);
+  }
+  lines.push('#EXT-X-ENDLIST');
+  const playlist = lines.join('\n') + '\n';
+  const headers = {
+    'content-type': 'application/vnd.apple.mpegurl; charset=utf-8',
+    'cache-control': 'no-store',
+    ...CORS_HEADERS,
+  };
+  if (request.method === 'HEAD') return new Response(null, { status: 200, headers });
+  return new Response(playlist, { status: 200, headers });
+}
+
+async function handleYtHlsInit(request, url) {
+  const id = String(url.searchParams.get('id') || '').trim();
+  if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return fail('bad video id', 400);
+  if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
+  const requested = Math.max(8, Math.min(65536, Number(url.searchParams.get('n')) || 0));
+  let opened;
+  try {
+    opened = await ytFetchFirstBytes(id, Math.max(65535, requested - 1));
+  } catch (e) {
+    return fail(e && e.message ? e.message : e, 502);
+  }
+  const { bytes } = opened;
+  const found = ytFindInitAndSidx(bytes);
+  const n = found.initEnd || Math.min(requested, bytes.length);
+  if (!n) return fail('YouTube HLS: нет init-сегмента', 502);
+  const init = bytes.slice(0, n);
+  const headers = {
+    'content-type': 'audio/mp4',
+    'content-length': String(init.length),
+    'cache-control': 'no-store',
+    ...CORS_HEADERS,
+  };
+  if (request.method === 'HEAD') return new Response(null, { status: 200, headers });
+  return new Response(init, { status: 200, headers });
+}
+
 export async function handle(request, env = {}) {
   const url = new URL(request.url);
   if (request.method === 'OPTIONS') {
@@ -1642,6 +1827,8 @@ export async function handle(request, env = {}) {
     if (url.pathname.startsWith('/ym/api/')) return await handleYmApi(request, url);
     if (url.pathname === '/yt/search') return await handleYtSearch(url);
     if (url.pathname === '/yt/resolve') return await handleYtResolve(url);
+    if (url.pathname === '/yt/hls' || url.pathname === '/yt/hls.m3u8') return await handleYtHls(request, url);
+    if (url.pathname === '/yt/hls-init') return await handleYtHlsInit(request, url);
     if (url.pathname === '/yt/stream') return await handleYtStream(request, url);
     if (url.pathname.startsWith('/vkweb/')) return await handleVkWeb(request, url);
     if (url.pathname.startsWith('/vk/') || url.pathname.startsWith('/vklegacy/') || url.pathname.startsWith('/vkkate/')) {
