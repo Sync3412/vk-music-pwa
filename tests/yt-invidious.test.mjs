@@ -202,35 +202,34 @@ function youtubeFailMock(calls) {
       assert.deepEqual(new Uint8Array(await segRes.arrayBuffer()), sample.slice(start, end + 1));
     }
   );
-  assert.equal(formatUrlCalls, 3, 'probe 403 + probe 206 + one stream range fetch');
+  assert.equal(formatUrlCalls, 2, 'probe 403 + probe 206; the range probe retry only');
   const playerCalls = calls.filter((c) => c.url.includes('/youtubei/v1/player'));
   assert.equal(playerCalls.length, 4, 'InnerTube profiles still raced once');
-  const formatProbeCalls = calls.filter((c) => c.url === formatUrl && c.opts.headers && c.opts.headers.range === 'bytes=0-65535');
-  assert.equal(formatProbeCalls.length, 2, '403 probe retried once with a 64 KiB range');
-  const streamCalls = calls.filter((c) => c.url === formatUrl && c.opts.headers && c.opts.headers.range !== 'bytes=0-65535');
-  assert.equal(streamCalls.length, 1);
+  const formatProbeCalls = calls.filter((c) => c.url === formatUrl && c.opts.headers && c.opts.headers.range === 'bytes=0-16383');
+  assert.equal(formatProbeCalls.length, 2, '403 probe retried once with a 16 KiB range');
+  const streamCalls = calls.filter((c) => c.url === formatUrl && c.opts.headers && c.opts.headers.range !== 'bytes=0-16383');
+  assert.equal(streamCalls.length, 0, 'range inside the cached prefix does not refetch upstream');
   assert.ok(
     calls.some((c) => c.url.includes('invidious.darkness.services') && c.url.includes(INVIDIOUS_API)),
     'parallel host race attempted the down instance'
   );
 }
 
-// A host whose API format URL rejects twice falls through to its
-// latest_version endpoint on the same host and still yields playable HLS.
+// A host whose latest_version serves the stream wins with one 16 KiB probe:
+// the API is not called, the cached prefix builds HLS/init with no extra
+// upstream fetch, and the redirected companion URL serves stream segments.
 {
   const id = 'ltstVid0001';
   const calls = [];
   const ytBase = youtubeFailMock(calls);
-  const formatUrl = `https://invi.susurrando.com/videoplayback?expire=4102444800&itag=140&local=true`;
   const latestUrl = `https://invi.susurrando.com/latest_version?id=${id}&itag=140&local=true`;
-  let formatCalls = 0;
+  const finalUrl = 'https://invi.susurrando.com/companion/videoplayback?expire=4102444800&itag=140';
   let latestCalls = 0;
   await withFetchMock(
     async (url, opts = {}) => {
       const u = String(url);
       const yt = await ytBase(url, opts);
       if (yt) return yt;
-      calls.push({ url: u, opts });
       if (u.startsWith('https://invi.susurrando.com' + INVIDIOUS_API)) {
         return jsonResponse({
           title: 'Song',
@@ -240,21 +239,23 @@ function youtubeFailMock(calls) {
               type: 'audio/mp4; codecs="mp4a.40.2"',
               bitrate: '130000',
               clen: String(sample.length),
-              url: formatUrl,
+              url: 'https://invi.susurrando.com/videoplayback?itag=140',
             },
           ],
         });
       }
-      if (u.startsWith('https://invi.susurrando.com/latest_version')) {
+      if (u === latestUrl) {
         latestCalls++;
+        const range = opts.headers && (opts.headers.range || opts.headers.Range);
+        const res = sliceResponse(sample, range);
+        Object.defineProperty(res, 'url', { value: finalUrl, configurable: true });
+        return res;
+      }
+      if (u === finalUrl) {
         const range = opts.headers && (opts.headers.range || opts.headers.Range);
         return sliceResponse(sample, range);
       }
-      if (u === formatUrl) {
-        formatCalls++;
-        return new Response('forbidden', { status: 403 });
-      }
-      if (u.startsWith('https://invidious.darkness.services') || u.startsWith('https://y.com.sb') || u.startsWith('https://echostreamz.com')) {
+      if (u.startsWith('https://invidious.darkness.services') || u.startsWith('https://y.com.sb')) {
         return jsonResponse({ error: 'Video unavailable' }, 404);
       }
       throw new Error('unexpected fetch ' + u);
@@ -264,11 +265,116 @@ function youtubeFailMock(calls) {
       assert.equal(res.status, 200);
       const playlist = await res.text();
       assert.match(playlist, /#EXT-X-BYTERANGE:30000@96/);
+      assert.equal(latestCalls, 1);
+      assert.equal(
+        calls.filter((c) => c.url === latestUrl && c.opts.headers && c.opts.headers.range === 'bytes=0-16383').length,
+        1,
+        'latest_version validated with one 16 KiB range probe'
+      );
+      assert.ok(
+        !calls.some((c) => c.url.includes('invi.susurrando.com' + INVIDIOUS_API)),
+        'API not fetched when latest_version fast path wins'
+      );
+
+      const beforeInit = calls.length;
+      const initRes = await handle(new Request(`https://proxy.test/yt/hls-init?id=${id}&n=${initLength}`));
+      assert.equal(initRes.status, 200);
+      assert.deepEqual(new Uint8Array(await initRes.arrayBuffer()), sample.slice(0, initLength));
+      assert.equal(calls.length, beforeInit, 'init served from cached 16 KiB prefix without upstream fetch');
+
+      const start = 20000;
+      const end = start + 99;
+      const segRes = await handle(
+        new Request(`https://proxy.test/yt/stream?id=${id}`, {
+          headers: { range: `bytes=${start}-${end}` },
+        })
+      );
+      assert.equal(segRes.status, 206);
+      assert.deepEqual(new Uint8Array(await segRes.arrayBuffer()), sample.slice(start, end + 1));
+      assert.equal(calls.filter((c) => c.url === finalUrl).length, 1, 'segment fetch uses redirected companion URL');
+
+      // A closed Range inside the 16 KiB validated prefix is answered from the
+      // cached prefix with no additional upstream segment fetch.
+      const cachedStart = firstOffset + 100;
+      const cachedEnd = cachedStart + 99;
+      const beforeCached = calls.filter((c) => c.url === finalUrl).length;
+      const cachedRes = await handle(
+        new Request(`https://proxy.test/yt/stream?id=${id}`, {
+          headers: { range: `bytes=${cachedStart}-${cachedEnd}` },
+        })
+      );
+      assert.equal(cachedRes.status, 206);
+      assert.equal(cachedRes.headers.get('content-range'), `bytes ${cachedStart}-${cachedEnd}/${sample.length}`);
+      assert.deepEqual(new Uint8Array(await cachedRes.arrayBuffer()), sample.slice(cachedStart, cachedEnd + 1));
+      assert.equal(calls.filter((c) => c.url === finalUrl).length, beforeCached, 'cached prefix served without upstream fetch');
     }
   );
-  assert.equal(formatCalls, 2, 'API format 403 retried once before moving on');
-  assert.equal(latestCalls, 1, 'latest_version candidate validated and cached');
-  assert.ok(calls.some((c) => c.url === latestUrl));
+}
+
+// A transient 5xx on a segment rotates to the next host instead of failing
+// the player's stream request.
+{
+  const id = 'ret503Vid01';
+  const calls = [];
+  const ytBase = youtubeFailMock(calls);
+  const latestSuru = `https://invi.susurrando.com/latest_version?id=${id}&itag=140&local=true`;
+  const finalSuru = 'https://invi.susurrando.com/companion/videoplayback?expire=4102444800&suru=1';
+  const latestYcom = `https://y.com.sb/latest_version?id=${id}&itag=140&local=true`;
+  const finalYcom = 'https://y.com.sb/companion/videoplayback?expire=4102444800&ycom=1';
+  let suruSegCalls = 0;
+  let ycomLatestCalls = 0;
+  await withFetchMock(
+    async (url, opts = {}) => {
+      const u = String(url);
+      const yt = await ytBase(url, opts);
+      if (yt) return yt;
+      const range = opts.headers && (opts.headers.range || opts.headers.Range);
+      if (u === latestSuru) {
+        const res = sliceResponse(sample, range);
+        Object.defineProperty(res, 'url', { value: finalSuru, configurable: true });
+        return res;
+      }
+      if (u === latestYcom) {
+        ycomLatestCalls++;
+        if (ycomLatestCalls === 1) await new Promise((resolve) => setTimeout(resolve, 25));
+        const res = sliceResponse(sample, range);
+        Object.defineProperty(res, 'url', { value: finalYcom, configurable: true });
+        return res;
+      }
+      if (u.startsWith('https://invidious.darkness.services' + INVIDIOUS_API)) {
+        return jsonResponse({ error: 'Video unavailable' }, 404);
+      }
+      if (u === finalSuru) {
+        const isSegment = !/^bytes=0-16383$/.test(String(range || ''));
+        if (isSegment) {
+          suruSegCalls++;
+          return new Response('upstream unavailable', { status: 503 });
+        }
+        return sliceResponse(sample, range);
+      }
+      if (u === finalYcom) {
+        const isSegment = !/^bytes=0-16383$/.test(String(range || ''));
+        if (isSegment) return sliceResponse(sample, range);
+        return sliceResponse(sample, range);
+      }
+      throw new Error('unexpected fetch ' + u);
+    },
+    async () => {
+      const res = await handle(
+        new Request(`https://proxy.test/yt/stream?id=${id}`, {
+          headers: { range: 'bytes=20000-20099' },
+        })
+      );
+      assert.equal(res.status, 206);
+      assert.deepEqual(new Uint8Array(await res.arrayBuffer()), sample.slice(20000, 20100));
+      assert.equal(suruSegCalls, 1, 'failing host segment requested once');
+      assert.equal(
+        calls.filter((c) => c.url === finalYcom).length,
+        1,
+        'retry re-resolved to the next host and fetched the segment there'
+      );
+    }
+  );
 }
 
 // Every source rejects the video: a 502 with the collected reasons and a
@@ -363,16 +469,16 @@ function youtubeFailMock(calls) {
     assert.deepEqual(loaded.firstBytes, entry.firstBytes);
 
     await __test__.ytStoreEdgeEntry('expiredVid1', { ...entry, expiresAt: Date.now() + 30000 });
-    assert.equal(store.has('https://yt-audio.vkmu.internal/v1/expiredVid1'), false);
+    assert.equal(store.has('https://yt-audio.vkmu.internal/v2/expiredVid1'), false);
   } finally {
     if (saved) Object.defineProperty(globalThis, 'caches', saved);
     else delete globalThis.caches;
   }
 }
 
-// Client-side resolver: a Worker JSON error on the first proxy origin means
-// all YouTube sources failed, so the backup origin is not probed again and
-// the resolver goes straight to SoundCloud instead of waiting twice.
+// Client-side resolver: a Worker JSON error on the first proxy origin stops
+// the backup proxy probe immediately, but iOS still tries the hedged public
+// Invidious HLS fallback before giving up on YouTube.
 {
   const calls = [];
   const api = {
@@ -386,7 +492,7 @@ function youtubeFailMock(calls) {
     ],
     ytAltHls: async () => {
       calls.push('ytAltHls');
-      throw new Error('legacy Invidious host must not be used');
+      throw new Error('YouTube (HLS): fallback host unavailable');
     },
   };
   const probed = [];
@@ -408,8 +514,8 @@ function youtubeFailMock(calls) {
     },
   });
   assert.deepEqual(probed, ['https://proxy-a.test/yt/hls?id=kJQP7kiw5Fk']);
+  assert.deepEqual(calls, ['ytAltHls']);
   assert.equal(res.stream.embed, true, 'SoundCloud had no match, embed is the last resort');
-  assert.deepEqual(calls, []);
 }
 
 console.log('yt-invidious.test.mjs: PASS');

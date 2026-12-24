@@ -6,4 +6,4 @@ export const PROXY_URLS = [
   PROXY_URL,
   'https://vkmu-proxy-ru1.vkmu-proxy-ru1.workers.dev',
 ];
-export const APP_VERSION = '0.2.1';
+export const APP_VERSION = '0.2.2';

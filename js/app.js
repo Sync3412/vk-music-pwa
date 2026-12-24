@@ -499,15 +499,13 @@ async function getStream(track, { skip = [] } = {}) {
     try {
       const streamUrl = String((stream && stream.url) || '');
       const out = await probeStream(stream, {
-        // SoundCloud fallback for a bot-checked YouTube video resolves in
-        // parallel, so the native /yt/stream probe only needs to bound the
-        // worst case before the embed iframe takes over. Proxy HLS gets a
-        // little more room: it extracts the stream on Cloudflare and may try
-        // a second proxy origin when one egress is bot-checked.
+        // The worker bounds InnerTube/Invidious resolution to ~6.5 s and
+        // returns its JSON 502 as soon as every source rejects; leave room for
+        // one round-trip so the resolver can switch candidates promptly.
         timeoutMs: /\/yt\/stream(?:\?|$)/.test(streamUrl)
-          ? 9500
+          ? 8500
           : /\/yt\/hls(?:\?|$)/.test(streamUrl)
-            ? 9500
+            ? 8500
             : 8000,
       });
       trace('probe', 'ok', { ...info, ms: Date.now() - probeStarted });

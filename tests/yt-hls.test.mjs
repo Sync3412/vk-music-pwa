@@ -342,18 +342,19 @@ function fakeApi(overrides = {}) {
   );
 }
 
-// If proxy HLS cannot be probed, iOS falls to SoundCloud instead of trying
-// the unreachable Invidious host or raw DASH.
+// If proxy HLS cannot be probed, iOS falls back to the public Invidious HLS
+// rendition instead of SoundCloud or raw DASH.
 {
   const scCand = { provider: 'soundcloud', providerId: '555', title: 'Song', artist: 'Artist', durationSec: 180 };
+  const probed = [];
   const api = fakeApi({
     ytProxyHls: (id) => {
       api.calls.push({ fn: 'ytProxyHls', id });
       return { url: `https://proxy.test/yt/hls?id=${id}`, protocol: 'hls', ytKind: 'hls' };
     },
-    ytAltHls: async () => {
-      api.calls.push({ fn: 'ytAltHls' });
-      return { url: 'https://yt.example/hls/audio.m3u8', protocol: 'hls' };
+    ytAltHls: async (id) => {
+      api.calls.push({ fn: 'ytAltHls', id });
+      return { url: 'https://yt.example/hls/audio.m3u8', protocol: 'hls', ytKind: 'hls' };
     },
     scSearch: async (q, limit) => {
       api.calls.push({ fn: 'scSearch', q, limit });
@@ -371,6 +372,55 @@ function fakeApi(overrides = {}) {
   const res = await resolveTrackStream(api, track, {
     preferHls: true,
     probe: async (stream) => {
+      probed.push(String(stream && stream.url));
+      if (/\/yt\/hls/.test(String(stream && stream.url))) {
+        throw new Error('YouTube HLS: HTTP 502');
+      }
+      return stream;
+    },
+  });
+  assert.equal(res.provider, 'youtube');
+  assert.equal(res.providerId, 'SongAB12345');
+  assert.equal(res.stream.url, 'https://yt.example/hls/audio.m3u8');
+  assert.equal(res.stream.protocol, 'hls');
+  assert.equal(res.stream.ytKind, 'hls');
+  assert.deepEqual(probed, ['https://proxy.test/yt/hls?id=SongAB12345']);
+  assert.deepEqual(
+    api.calls.filter((c) => c.fn === 'ytAltHls').map((c) => c.id),
+    ['SongAB12345']
+  );
+  assert.ok(!api.calls.some((c) => c.fn === 'scSearch'));
+}
+
+// When both proxy HLS and the public Invidious HLS fallback fail, iOS falls
+// through to SoundCloud instead of raw DASH.
+{
+  const scCand = { provider: 'soundcloud', providerId: '556', title: 'Song', artist: 'Artist', durationSec: 180 };
+  const api = fakeApi({
+    ytProxyHls: (id) => {
+      api.calls.push({ fn: 'ytProxyHls', id });
+      return { url: `https://proxy.test/yt/hls?id=${id}`, protocol: 'hls', ytKind: 'hls' };
+    },
+    ytAltHls: async () => {
+      api.calls.push({ fn: 'ytAltHls' });
+      throw new Error('YouTube (HLS): нет HLS-потока');
+    },
+    scSearch: async (q, limit) => {
+      api.calls.push({ fn: 'scSearch', q, limit });
+      return [scCand];
+    },
+  });
+  const track = {
+    id: 'online:youtube:SongAB12346',
+    source: 'youtube',
+    sourceKey: 'SongAB12346',
+    title: 'Song',
+    artist: 'Artist',
+    durationMs: 180000,
+  };
+  const res = await resolveTrackStream(api, track, {
+    preferHls: true,
+    probe: async (stream) => {
       if (/\/yt\/hls/.test(String(stream && stream.url))) {
         throw new Error('YouTube HLS: HTTP 502');
       }
@@ -378,8 +428,8 @@ function fakeApi(overrides = {}) {
     },
   });
   assert.equal(res.provider, 'soundcloud');
-  assert.equal(res.providerId, '555');
-  assert.ok(!api.calls.some((c) => c.fn === 'ytAltHls'));
+  assert.equal(res.providerId, '556');
+  assert.ok(api.calls.some((c) => c.fn === 'ytAltHls'));
 }
 
 // Once yt-hls has failed, proxy HLS is skipped together with the legacy

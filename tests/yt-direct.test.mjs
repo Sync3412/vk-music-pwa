@@ -37,7 +37,7 @@ function fakeApi(overrides = {}) {
   const stream = api.ytAltDirect('kJQP7kiw5Fk');
   assert.equal(
     stream.url,
-    'https://yt.chocolatemoo53.com/latest_version?id=kJQP7kiw5Fk&itag=140&local=true'
+    'https://y.com.sb/latest_version?id=kJQP7kiw5Fk&itag=140&local=true'
   );
   assert.equal(stream.protocol, 'http');
   assert.equal(stream.mimeType, 'audio/mp4; codecs="mp4a.40.2"');

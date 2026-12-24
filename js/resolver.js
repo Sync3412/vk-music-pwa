@@ -252,6 +252,11 @@ async function streamFor(api, provider, providerId) {
 // stream. A failed candidate is skipped by token so the app's playback retry
 // advances through the real YouTube audio before falling back to SoundCloud.
 const YT_KIND_SKIP = { hls: 'yt-hls', direct: 'yt-direct', api: 'yt-alt', worker: 'yt-worker' };
+// How long the proxy Worker gets to answer /yt/hls before the public
+// Invidious HLS fallback is started in parallel. A fast proxy answer avoids
+// the extra public API round-trip; a slow or failing Worker is hedged before
+// its timeout instead of serialising two multi-second waits on iOS.
+const YT_HLS_ALT_HEDGE_MS = 1000;
 
 /** Skip token that disables one native YouTube candidate kind. */
 export function ytKindSkipToken(kind) {
@@ -376,11 +381,60 @@ function ytProxyHlsAttempt(api, providerId, meta = {}, skipped = new Set(), prob
   })();
 }
 
-/** Preferred HLS attempt: proxy-generated HLS first, public Invidious as backup. */
+/**
+ * Preferred HLS attempt: proxy-generated HLS with a hedged public Invidious
+ * HLS fallback. If the proxy rejects immediately the fallback starts at once;
+ * if the proxy is still pending after YT_HLS_ALT_HEDGE_MS the fallback starts
+ * alongside it and the first playable playlist wins. A fast proxy answer
+ * never touches the public host.
+ */
 function ytHlsAttempt(api, providerId, meta = {}, skipped = new Set(), probe = null) {
-  const proxyAttempt = ytProxyHlsAttempt(api, providerId, meta, skipped, probe);
-  if (proxyAttempt) return proxyAttempt;
-  return ytAltHlsAttempt(api, providerId, meta, skipped);
+  if (skipYtKind(skipped, 'hls')) return null;
+  const canProxy = !!(
+    api &&
+    (typeof api.ytProxyHls === 'function' || typeof api.ytProxyHlsCandidates === 'function')
+  );
+  const canAlt = !!(api && typeof api.ytAltHls === 'function');
+  if (canProxy && !canAlt) return ytProxyHlsAttempt(api, providerId, meta, skipped, probe);
+  if (!canProxy && canAlt) return ytAltHlsAttempt(api, providerId, meta, skipped);
+  if (!canProxy && !canAlt) return null;
+  return (async () => {
+    let altTimer = null;
+    let altStarted = false;
+    let launchAlt = null;
+    const proxyPromise = ytProxyHlsAttempt(api, providerId, meta, skipped, probe);
+    const altDeferred = new Promise((resolve, reject) => {
+      launchAlt = () => {
+        if (altStarted) return;
+        altStarted = true;
+        if (altTimer) {
+          clearTimeout(altTimer);
+          altTimer = null;
+        }
+        const altPromise = ytAltHlsAttempt(api, providerId, meta, skipped);
+        if (!altPromise) {
+          reject(new Error('YouTube (HLS): недоступен'));
+          return;
+        }
+        altPromise.then(resolve, reject);
+      };
+      if (proxyPromise) altTimer = setTimeout(launchAlt, YT_HLS_ALT_HEDGE_MS);
+      else launchAlt();
+    });
+    if (proxyPromise) {
+      // A fast proxy failure (e.g. the Worker's JSON 502) starts the fallback
+      // without waiting for the hedge timer.
+      proxyPromise.catch(() => launchAlt());
+    }
+    try {
+      return await Promise.any(proxyPromise ? [proxyPromise, altDeferred] : [altDeferred]);
+    } catch (agg) {
+      const errors = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
+      throw errors[0] || new Error('YouTube (HLS): недоступен');
+    } finally {
+      if (altTimer) clearTimeout(altTimer);
+    }
+  })();
 }
 
 /** Single best client-side fallback (HLS for iOS, otherwise direct then API). */

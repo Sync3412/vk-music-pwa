@@ -4,7 +4,8 @@ import { PROXY_URL, PROXY_URLS } from './config.js';
 // extract (YouTube bot-checks datacenter egress). The public Invidious API
 // answers from the listener's own network and returns a native audio URL, so
 // playback stays in the HTMLAudioElement and continues in the background on iOS.
-const YT_ALT_HOST = 'https://yt.chocolatemoo53.com';
+const YT_ALT_HOST = 'https://y.com.sb';
+const YT_HLS_HOST = 'https://yt.chocolatemoo53.com';
 const YT_ALT_TIMEOUT_MS = 6000;
 const YT_HLS_TIMEOUT_MS = 8000;
 
@@ -517,7 +518,7 @@ export class Api {
         let res;
         try {
           res = await fetch(
-            `${YT_ALT_HOST}/api/v1/videos/${encodeURIComponent(id)}?fields=title,lengthSeconds,hlsUrl&local=true`,
+            `${YT_HLS_HOST}/api/v1/videos/${encodeURIComponent(id)}?fields=title,lengthSeconds,hlsUrl&local=true`,
             { method: 'GET', cache: 'no-store', signal: controller ? controller.signal : undefined }
           );
         } catch (e) {
