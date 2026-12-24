@@ -4,7 +4,7 @@ import { pickBest, artistScore } from './score.js';
 import { buildWave } from './wave.js';
 import { Player } from './player.js';
 import { APP_VERSION } from './config.js';
-import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream } from './resolver.js';
+import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js';
 import { logEvent, getLogLines, clearLogs, buildDiagnostics } from './log.js';
 import { trackBadges, badgeText } from './source.js';
 import * as Yandex from './yandex.js';
@@ -174,9 +174,10 @@ let catalogView = { playlistId: null };
 let catalogTracks = [];
 let currentStreamProvider = '';
 let currentStreamEmbed = false;
+let currentStreamYtKind = '';
 let currentStreamScore = 0;
 let currentStreamMatchTitle = '';
-let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, resolveTries: 0, triedFallback: false, embedFailed: false, active: false };
+let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, resolveTries: 0, triedFallback: false, embedFailed: false, active: false, ytSkipped: [] };
 let searchSeq = 0;
 let searchDebounce = null;
 let lastSearchQuery = '';
@@ -620,6 +621,7 @@ async function startStream(track, token, { skip = [], delayMs = 0 } = {}) {
     }
     currentStreamProvider = stream.provider || '';
     currentStreamEmbed = !!stream.embed;
+    currentStreamYtKind = stream.ytKind || '';
     currentStreamScore = Number(stream.score) || 0;
     currentStreamMatchTitle = stream.matchTitle || '';
     loading = false;
@@ -737,6 +739,24 @@ function handlePlaybackError(err) {
     }
     playbackRetry.errors++;
     const failed = currentStreamProvider || track.source;
+    // A native YouTube stream that failed in the element (after the resolver)
+    // is not the end of YouTube: the direct URL, the Invidious API pick and the
+    // proxy stream are tried in turn before the real track is traded for a
+    // SoundCloud match or an embed iframe.
+    if (track.source === 'youtube' && failed === 'youtube' && !currentStreamEmbed) {
+      const kindToken = ytKindSkipToken(currentStreamYtKind);
+      if (kindToken && !playbackRetry.ytSkipped.includes(kindToken)) {
+        playbackRetry.ytSkipped.push(kindToken);
+      }
+      if (kindToken && playbackRetry.ytSkipped.length < 3) {
+        retryPlayback(track, playToken, {
+          skip: [...playbackRetry.ytSkipped],
+          delayMs: 120,
+          message: 'Источник не открылся — пробую другой…',
+        });
+        return;
+      }
+    }
     // First playback failure: switch provider (YouTube <-> SoundCloud via the
     // resolver's cross-provider fallback). Later failures retry round-robin
     // until the budget runs out. A dead embed always skips YouTube afterwards.
@@ -814,6 +834,7 @@ async function playQueue(index, { userGesture = false } = {}) {
   currentTrack = track;
   currentStreamProvider = '';
   currentStreamEmbed = false;
+  currentStreamYtKind = '';
   currentStreamScore = 0;
   currentStreamMatchTitle = '';
   streamLoaded = false;
@@ -826,6 +847,7 @@ async function playQueue(index, { userGesture = false } = {}) {
     triedFallback: false,
     embedFailed: false,
     active: false,
+    ytSkipped: [],
   };
 
   // stats
@@ -851,6 +873,7 @@ async function playQueue(index, { userGesture = false } = {}) {
     // the user gesture, which is what iOS needs.
     currentStreamProvider = ready.provider || '';
     currentStreamEmbed = !!ready.embed;
+    currentStreamYtKind = ready.ytKind || '';
     currentStreamScore = Number(ready.score) || 0;
     currentStreamMatchTitle = ready.matchTitle || '';
     streamLoaded = true;
@@ -1471,6 +1494,7 @@ function detachTrack(trackId) {
     streamLoaded = false;
     currentStreamProvider = '';
     currentStreamEmbed = false;
+    currentStreamYtKind = '';
     currentStreamScore = 0;
     currentStreamMatchTitle = '';
     currentTrack = null;

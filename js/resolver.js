@@ -246,29 +246,83 @@ async function streamFor(api, provider, providerId) {
   throw new Error(`неизвестный источник ${provider}`);
 }
 
+// Native YouTube candidates, in the order the resolver prefers them on the
+// listener's own network (no VPN, no iframe): the instant latest_version
+// redirect URL, then the Invidious API format pick, then the bot-checked proxy
+// stream. A failed candidate is skipped by token so the app's playback retry
+// advances through the real YouTube audio before falling back to SoundCloud.
+const YT_KIND_SKIP = { direct: 'yt-direct', api: 'yt-alt', worker: 'yt-worker' };
+
+/** Skip token that disables one native YouTube candidate kind. */
+export function ytKindSkipToken(kind) {
+  return YT_KIND_SKIP[kind] || '';
+}
+
+function skipYtKind(skipped, kind) {
+  if (skipped.has('youtube')) return true;
+  const token = YT_KIND_SKIP[kind];
+  return !!token && skipped.has(token);
+}
+
+function hasYoutubeAlt(api) {
+  return !!(
+    api &&
+    (typeof api.ytAltDirect === 'function' || typeof api.ytAltStream === 'function')
+  );
+}
+
+function youtubeAltResult(stream, providerId, meta, ytKind) {
+  const id = String(providerId);
+  return {
+    provider: 'youtube',
+    providerId: id,
+    score: meta.score !== undefined ? meta.score : 1,
+    matchTitle: meta.matchTitle || '',
+    matchArtist: meta.matchArtist || '',
+    stream: { ...stream, provider: 'youtube', providerId: id, ytKind },
+    fromSourceMap: !!meta.fromSourceMap,
+    fromAlt: true,
+  };
+}
+
 /**
- * Direct client-side YouTube audio fallback (Invidious API). Returns a full
- * resolver result whose stream is a progressive audio URL the native <audio>
- * element can play and keep playing in the background. Null when the API
- * object has no alt resolver (tests / older proxy-only setups).
+ * Instant direct YouTube audio: the latest_version redirector hands <audio> a
+ * signed AAC stream from the listener's IP with no metadata round-trip, so
+ * playback starts inside the tap gesture (required for iOS background audio).
+ * Returns a resolver result synchronously, or null when unavailable/skipped.
  */
-function altYoutubeAttempt(api, providerId, meta = {}) {
+function ytDirectResult(api, providerId, meta = {}, skipped = new Set()) {
+  if (!api || typeof api.ytAltDirect !== 'function') return null;
+  if (skipYtKind(skipped, 'direct')) return null;
+  let stream;
+  try {
+    stream = api.ytAltDirect(String(providerId));
+  } catch {
+    return null;
+  }
+  if (!stream || !stream.url) return null;
+  return youtubeAltResult(stream, providerId, meta, 'direct');
+}
+
+/**
+ * Invidious API format pick (itag 140/139 AAC through the public instance).
+ * Covers videos without itag 140 and networks where latest_version is refused.
+ */
+function ytAltApiAttempt(api, providerId, meta = {}, skipped = new Set()) {
   if (!api || typeof api.ytAltStream !== 'function') return null;
+  if (skipYtKind(skipped, 'api')) return null;
   return (async () => {
-    const raw = await api.ytAltStream(providerId);
-    const id = String(providerId);
-    const stream = { ...raw, provider: 'youtube', providerId: id };
-    return {
-      provider: 'youtube',
-      providerId: id,
-      score: meta.score !== undefined ? meta.score : 1,
-      matchTitle: meta.matchTitle || '',
-      matchArtist: meta.matchArtist || '',
-      stream,
-      fromSourceMap: !!meta.fromSourceMap,
-      fromAlt: true,
-    };
+    const raw = await api.ytAltStream(String(providerId));
+    if (!raw || !raw.url) throw new Error('YouTube (резерв): пустой URL');
+    return youtubeAltResult(raw, providerId, meta, 'api');
   })();
+}
+
+/** Single best client-side fallback (direct first, then API). */
+function altYoutubeAttempt(api, providerId, meta = {}) {
+  const direct = ytDirectResult(api, providerId, meta, new Set());
+  if (direct) return Promise.resolve(direct);
+  return ytAltApiAttempt(api, providerId, meta, new Set());
 }
 
 /**
@@ -340,6 +394,63 @@ export async function resolveTrackStream(
     const skipped = skip instanceof Set ? skip : new Set(skip || []);
     const provider = track.source === 'youtube' ? 'youtube' : 'soundcloud';
     const providerId = String(track.sourceKey || track.providerId);
+    if (provider === 'youtube' && hasYoutubeAlt(api)) {
+      // Real YouTube audio comes first. The direct latest_version URL resolves
+      // without any network round-trip, so a YouTube tap starts the exact
+      // track on the listener's own connection (no VPN, native <audio>,
+      // background playback on iOS). Only when every native YouTube candidate
+      // fails does the resolver fall back to the SoundCloud cover match and
+      // finally to the embed iframe.
+      const meta = { score: 1, matchTitle: track.title || '', matchArtist: track.artist || '' };
+      const youtubeAttempts = [];
+      if (!skipped.has('youtube')) {
+        const direct = ytDirectResult(api, providerId, meta, skipped);
+        if (direct) return direct;
+        const altApi = ytAltApiAttempt(api, providerId, meta, skipped);
+        if (altApi) youtubeAttempts.push(altApi);
+        if (!skipYtKind(skipped, 'worker')) {
+          youtubeAttempts.push(
+            (async () => {
+              const rawStream = await streamFor(api, 'youtube', providerId);
+              const stream = typeof probe === 'function' ? await probe(rawStream) : rawStream;
+              return {
+                provider: 'youtube',
+                providerId,
+                ...meta,
+                stream: { ...stream, provider: 'youtube', providerId, ytKind: 'worker' },
+                fromSourceMap: false,
+              };
+            })()
+          );
+        }
+      }
+      let ytErrors = [];
+      if (youtubeAttempts.length) {
+        try {
+          return await Promise.any(youtubeAttempts);
+        } catch (agg) {
+          ytErrors = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
+        }
+      }
+      try {
+        const res = await resolveCatalogTrack(api, track, {
+          sourceMap,
+          preferredSource: '',
+          skip: new Set([...skipped, 'youtube']),
+          probe,
+        });
+        res.providerErrors = [...ytErrors, ...(res.providerErrors || [])];
+        return res;
+      } catch (fallbackError) {
+        const scErrors =
+          fallbackError && Array.isArray(fallbackError.providerErrors)
+            ? fallbackError.providerErrors
+            : [fallbackError];
+        const embed = youtubeEmbedResult(track, providerId, { score: 1 });
+        embed.providerErrors = [...ytErrors, ...scErrors];
+        return embed;
+      }
+    }
     if (!skipped.has(provider)) {
       if (provider === 'youtube' && typeof probe === 'function' && !skipped.has('soundcloud')) {
         // YouTube's native stream is bot-checked on the proxy for most music
@@ -467,30 +578,55 @@ export async function resolveCatalogTrack(
     };
     if (cachedProvider === 'youtube') cachedYtCandidate = { providerId: cachedId, ...cachedMeta };
     if (!skipped.has(cachedProvider) && (!forced || cachedProvider === forced)) {
-      try {
-        const rawStream = await streamFor(api, cachedProvider, cachedId);
-        const stream = await verify(rawStream);
-        return {
-          provider: cachedProvider,
-          providerId: cachedId,
-          ...cachedMeta,
-          stream,
-          fromSourceMap: true,
-        };
-      } catch (e) {
-        errors.push(`${cachedProvider}: ${errorText(e)}`);
-        if (cachedProvider === 'youtube') {
-          failedYtId = cachedId;
-          const alt = altYoutubeAttempt(api, cachedId, { ...cachedMeta, fromSourceMap: true });
-          if (alt) {
-            altTriedYtId = cachedId;
-            try {
-              return await alt;
-            } catch (altErr) {
-              errors.push(`youtube: ${errorText(altErr)}`);
-            }
+      if (cachedProvider === 'youtube') {
+        const cachedYtMeta = { ...cachedMeta, fromSourceMap: true };
+        const directCached = ytDirectResult(api, cachedId, cachedYtMeta, skipped);
+        if (directCached) return directCached;
+        const ytAttempts = [];
+        const altApi = ytAltApiAttempt(api, cachedId, cachedYtMeta, skipped);
+        if (altApi) {
+          ytAttempts.push(altApi);
+          altTriedYtId = cachedId;
+        }
+        if (!skipYtKind(skipped, 'worker')) {
+          ytAttempts.push(
+            (async () => {
+              const rawStream = await streamFor(api, 'youtube', cachedId);
+              const stream = await verify(rawStream);
+              return {
+                provider: 'youtube',
+                providerId: cachedId,
+                ...cachedMeta,
+                stream: { ...stream, provider: 'youtube', providerId: cachedId, ytKind: 'worker' },
+                fromSourceMap: true,
+              };
+            })()
+          );
+        }
+        if (ytAttempts.length) {
+          try {
+            return await Promise.any(ytAttempts);
+          } catch (agg) {
+            const errs = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
+            for (const e of errs) errors.push(`youtube: ${errorText(e)}`);
+            failedYtId = cachedId;
           }
-        } else failedScId = cachedId;
+        }
+      } else {
+        try {
+          const rawStream = await streamFor(api, cachedProvider, cachedId);
+          const stream = await verify(rawStream);
+          return {
+            provider: cachedProvider,
+            providerId: cachedId,
+            ...cachedMeta,
+            stream,
+            fromSourceMap: true,
+          };
+        } catch (e) {
+          errors.push(`${cachedProvider}: ${errorText(e)}`);
+          failedScId = cachedId;
+        }
       }
     }
   }
@@ -544,22 +680,29 @@ export async function resolveCatalogTrack(
           matchTitle: best.title || '',
           matchArtist: best.artist || '',
         };
-        const rawAttempt = (async () => {
-          const rawStream = await streamFor(api, 'youtube', providerId);
-          const stream = await verify(rawStream);
-          return {
-            provider: 'youtube',
-            providerId,
-            ...meta,
-            stream,
-            fromSourceMap: false,
-          };
-        })();
-        const altAttempt = altYoutubeAttempt(api, providerId, meta);
-        if (altAttempt) altTriedYtId = providerId;
+        const direct = ytDirectResult(api, providerId, meta, skipped);
+        if (direct) return direct;
+        let rawAttempt = null;
+        if (!skipYtKind(skipped, 'worker')) {
+          rawAttempt = (async () => {
+            const rawStream = await streamFor(api, 'youtube', providerId);
+            const stream = await verify(rawStream);
+            return {
+              provider: 'youtube',
+              providerId,
+              ...meta,
+              stream: { ...stream, provider: 'youtube', providerId, ytKind: 'worker' },
+              fromSourceMap: false,
+            };
+          })();
+        }
+        const altAttempt = ytAltApiAttempt(api, providerId, meta, skipped);
+        if (altAttempt || rawAttempt) altTriedYtId = providerId;
+        const ytAttempts = [altAttempt, rawAttempt].filter(Boolean);
         try {
-          if (altAttempt) return await Promise.any([rawAttempt, altAttempt]);
-          return await rawAttempt;
+          if (!ytAttempts.length) throw new Error('все варианты потока пропущены');
+          if (ytAttempts.length > 1) return await Promise.any(ytAttempts);
+          return await ytAttempts[0];
         } catch (e) {
           const detail =
             e && Array.isArray(e.errors) ? e.errors.map(errorText).join('; ') : errorText(e);

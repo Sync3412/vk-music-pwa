@@ -5,7 +5,7 @@ import { PROXY_URL, PROXY_URLS } from './config.js';
 // answers from the listener's own network and returns a native audio URL, so
 // playback stays in the HTMLAudioElement and continues in the background on iOS.
 const YT_ALT_HOST = 'https://yt.chocolatemoo53.com';
-const YT_ALT_TIMEOUT_MS = 5000;
+const YT_ALT_TIMEOUT_MS = 6000;
 
 async function parseResponse(res, { allowError = false } = {}) {
   const text = await res.text();
@@ -278,59 +278,92 @@ export class Api {
     };
   }
 
+  /**
+   * Instant YouTube audio URL for the native <audio> element. Invidious'
+   * latest_version redirector answers 302 -> companion -> 206 audio/mp4
+   * (itag 140, AAC) straight from the listener's own IP, so no JSON metadata
+   * call and no CORS round-trip is needed before playback starts inside the
+   * tap gesture on iOS. Synthetic: no network here; a dead URL surfaces as a
+   * MediaError and advances the resolver to the next native candidate.
+   */
+  ytAltDirect(videoId) {
+    const id = String(videoId || '').trim();
+    if (!/^[A-Za-z0-9_-]{6,20}$/.test(id)) throw new Error('некорректный YouTube id');
+    return {
+      url: `${YT_ALT_HOST}/latest_version?id=${encodeURIComponent(id)}&itag=140&local=true`,
+      protocol: 'http',
+      mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+      alt: 'invidious',
+      ytKind: 'direct',
+    };
+  }
+
   async ytAltStream(videoId) {
     const id = String(videoId || '').trim();
     if (!/^[A-Za-z0-9_-]{6,20}$/.test(id)) throw new Error('некорректный YouTube id');
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    let timer = null;
-    if (controller) timer = setTimeout(() => controller.abort(), YT_ALT_TIMEOUT_MS);
-    try {
-      let res;
+    // The public Invidious API is occasionally flaky (500 / empty formats) but
+    // usually answers in ~1.5 s; a fast failure is retried once, a timeout is
+    // already expensive enough to return to the resolver.
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const startedAt = Date.now();
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      let timer = null;
+      if (controller) timer = setTimeout(() => controller.abort(), YT_ALT_TIMEOUT_MS);
       try {
-        res = await fetch(
-          `${YT_ALT_HOST}/api/v1/videos/${encodeURIComponent(id)}?fields=title,author,lengthSeconds,adaptiveFormats&local=true`,
-          { method: 'GET', cache: 'no-store', signal: controller ? controller.signal : undefined }
+        let res;
+        try {
+          res = await fetch(
+            `${YT_ALT_HOST}/api/v1/videos/${encodeURIComponent(id)}?fields=title,author,lengthSeconds,adaptiveFormats&local=true`,
+            { method: 'GET', cache: 'no-store', signal: controller ? controller.signal : undefined }
+          );
+        } catch (e) {
+          const err =
+            e && e.name === 'AbortError'
+              ? new Error(`YouTube (резерв): таймаут ${Math.round(YT_ALT_TIMEOUT_MS / 1000)} с`)
+              : new Error(`YouTube (резерв): сеть недоступна (${e && e.message ? e.message : e})`);
+          err.retryable = true;
+          throw err;
+        }
+        if (!res.ok) throw new Error(`YouTube (резерв): HTTP ${res.status}`);
+        const data = await res.json().catch(() => null);
+        if (!data || typeof data !== 'object') throw new Error('YouTube (резерв): некорректный ответ');
+        if (data.error) throw new Error(`YouTube (резерв): ${typeof data.error === 'string' ? data.error : 'ошибка'}`);
+        const formats = Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : [];
+        const audio = formats.filter(
+          (f) =>
+            f &&
+            typeof f.url === 'string' &&
+            /^https:\/\//i.test(f.url) &&
+            String(f.type || '').startsWith('audio/')
         );
+        if (!audio.length) throw new Error('YouTube (резерв): нет аудио-потока');
+        const rank = (f) => {
+          const type = String(f.type || '').toLowerCase();
+          // AAC (audio/mp4) plays natively on iOS Safari and keeps playing in
+          // the background; WebM/Opus is only a fallback for other browsers.
+          let value = type.startsWith('audio/mp4') ? 100 : 0;
+          if (type.includes('mp4a.40.2')) value += 20;
+          return value + Math.min(59, Math.round((Number(f.bitrate) || 0) / 2000));
+        };
+        audio.sort((a, b) => rank(b) - rank(a));
+        const best = audio[0];
+        return {
+          url: String(best.url),
+          protocol: 'http',
+          mimeType: String(best.type || 'audio/mp4'),
+          alt: 'invidious',
+        };
       } catch (e) {
-        const err =
-          e && e.name === 'AbortError'
-            ? new Error(`YouTube (резерв): таймаут ${Math.round(YT_ALT_TIMEOUT_MS / 1000)} с`)
-            : new Error(`YouTube (резерв): сеть недоступна (${e && e.message ? e.message : e})`);
-        err.retryable = true;
-        throw err;
+        const fastFail = Date.now() - startedAt < 2500;
+        if (attempt === 0 && fastFail && e && e.name !== 'AbortError' && !/таймаут/.test(String(e.message || ''))) {
+          continue;
+        }
+        throw e;
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-      if (!res.ok) throw new Error(`YouTube (резерв): HTTP ${res.status}`);
-      const data = await res.json().catch(() => null);
-      if (!data || typeof data !== 'object') throw new Error('YouTube (резерв): некорректный ответ');
-      if (data.error) throw new Error(`YouTube (резерв): ${typeof data.error === 'string' ? data.error : 'ошибка'}`);
-      const formats = Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : [];
-      const audio = formats.filter(
-        (f) =>
-          f &&
-          typeof f.url === 'string' &&
-          /^https:\/\//i.test(f.url) &&
-          String(f.type || '').startsWith('audio/')
-      );
-      if (!audio.length) throw new Error('YouTube (резерв): нет аудио-потока');
-      const rank = (f) => {
-        const type = String(f.type || '').toLowerCase();
-        // AAC (audio/mp4) plays natively on iOS Safari and keeps playing in
-        // the background; WebM/Opus is only a fallback for other browsers.
-        let value = type.startsWith('audio/mp4') ? 100 : 0;
-        if (type.includes('mp4a.40.2')) value += 20;
-        return value + Math.min(59, Math.round((Number(f.bitrate) || 0) / 2000));
-      };
-      audio.sort((a, b) => rank(b) - rank(a));
-      const best = audio[0];
-      return {
-        url: String(best.url),
-        protocol: 'http',
-        mimeType: String(best.type || 'audio/mp4'),
-        alt: 'invidious',
-      };
-    } finally {
-      if (timer) clearTimeout(timer);
     }
+    throw new Error('YouTube (резерв): недоступен');
   }
 
   async ymDevice() {
