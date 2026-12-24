@@ -251,7 +251,7 @@ async function streamFor(api, provider, providerId) {
 // redirect URL, then the Invidious API format pick, then the bot-checked proxy
 // stream. A failed candidate is skipped by token so the app's playback retry
 // advances through the real YouTube audio before falling back to SoundCloud.
-const YT_KIND_SKIP = { direct: 'yt-direct', api: 'yt-alt', worker: 'yt-worker' };
+const YT_KIND_SKIP = { hls: 'yt-hls', direct: 'yt-direct', api: 'yt-alt', worker: 'yt-worker' };
 
 /** Skip token that disables one native YouTube candidate kind. */
 export function ytKindSkipToken(kind) {
@@ -267,7 +267,9 @@ function skipYtKind(skipped, kind) {
 function hasYoutubeAlt(api) {
   return !!(
     api &&
-    (typeof api.ytAltDirect === 'function' || typeof api.ytAltStream === 'function')
+    (typeof api.ytAltHls === 'function' ||
+      typeof api.ytAltDirect === 'function' ||
+      typeof api.ytAltStream === 'function')
   );
 }
 
@@ -318,11 +320,29 @@ function ytAltApiAttempt(api, providerId, meta = {}, skipped = new Set()) {
   })();
 }
 
-/** Single best client-side fallback (direct first, then API). */
-function altYoutubeAttempt(api, providerId, meta = {}) {
-  const direct = ytDirectResult(api, providerId, meta, new Set());
+/**
+ * Audio-only HLS via the Invidious companion. This is the only native
+ * YouTube audio format iOS Safari/AVPlayer can play reliably: the DASH fMP4
+ * streams (direct/API) stall in <audio> on WebKit, while HLS is native.
+ */
+function ytAltHlsAttempt(api, providerId, meta = {}, skipped = new Set()) {
+  if (!api || typeof api.ytAltHls !== 'function') return null;
+  if (skipYtKind(skipped, 'hls')) return null;
+  return (async () => {
+    const raw = await api.ytAltHls(String(providerId));
+    if (!raw || !raw.url) throw new Error('YouTube (HLS): пустой URL');
+    return youtubeAltResult(raw, providerId, meta, 'hls');
+  })();
+}
+
+/** Single best client-side fallback (HLS for iOS, otherwise direct then API). */
+function altYoutubeAttempt(api, providerId, meta = {}, { preferHls = false, skipped = new Set() } = {}) {
+  if (preferHls && typeof api.ytAltHls === 'function') {
+    return ytAltHlsAttempt(api, providerId, meta, skipped);
+  }
+  const direct = ytDirectResult(api, providerId, meta, skipped);
   if (direct) return Promise.resolve(direct);
-  return ytAltApiAttempt(api, providerId, meta, new Set());
+  return ytAltApiAttempt(api, providerId, meta, skipped);
 }
 
 /**
@@ -388,48 +408,59 @@ export async function probeStream(stream, { timeoutMs = 8000, fetchImpl = null }
 export async function resolveTrackStream(
   api,
   track,
-  { sourceMap = {}, preferredSource = '', skip = [], probe = null } = {}
+  { sourceMap = {}, preferredSource = '', skip = [], probe = null, preferHls = false } = {}
 ) {
   if (isOnlineTrack(track)) {
     const skipped = skip instanceof Set ? skip : new Set(skip || []);
     const provider = track.source === 'youtube' ? 'youtube' : 'soundcloud';
     const providerId = String(track.sourceKey || track.providerId);
     if (provider === 'youtube' && hasYoutubeAlt(api)) {
-      // Real YouTube audio comes first. The direct latest_version URL resolves
-      // without any network round-trip, so a YouTube tap starts the exact
-      // track on the listener's own connection (no VPN, native <audio>,
-      // background playback on iOS). Only when every native YouTube candidate
-      // fails does the resolver fall back to the SoundCloud cover match and
-      // finally to the embed iframe.
+      // Real YouTube audio comes first. On desktop/Android the direct
+      // latest_version URL resolves without any network round-trip; on iOS
+      // WebKit only HLS is playable, so the audio-only HLS rendition is tried
+      // first and DASH fMP4 (which stalls AVPlayer) is skipped entirely. Only
+      // when YouTube fails does the resolver fall back to the SoundCloud cover
+      // match and finally to the embed iframe.
       const meta = { score: 1, matchTitle: track.title || '', matchArtist: track.artist || '' };
-      const youtubeAttempts = [];
-      if (!skipped.has('youtube')) {
-        const direct = ytDirectResult(api, providerId, meta, skipped);
-        if (direct) return direct;
-        const altApi = ytAltApiAttempt(api, providerId, meta, skipped);
-        if (altApi) youtubeAttempts.push(altApi);
-        if (!skipYtKind(skipped, 'worker')) {
-          youtubeAttempts.push(
-            (async () => {
-              const rawStream = await streamFor(api, 'youtube', providerId);
-              const stream = typeof probe === 'function' ? await probe(rawStream) : rawStream;
-              return {
-                provider: 'youtube',
-                providerId,
-                ...meta,
-                stream: { ...stream, provider: 'youtube', providerId, ytKind: 'worker' },
-                fromSourceMap: false,
-              };
-            })()
-          );
-        }
-      }
       let ytErrors = [];
-      if (youtubeAttempts.length) {
-        try {
-          return await Promise.any(youtubeAttempts);
-        } catch (agg) {
-          ytErrors = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
+      if (preferHls && typeof api.ytAltHls === 'function') {
+        const hlsAttempt = ytAltHlsAttempt(api, providerId, meta, skipped);
+        if (hlsAttempt) {
+          try {
+            return await hlsAttempt;
+          } catch (e) {
+            ytErrors = [e];
+          }
+        }
+      } else {
+        const youtubeAttempts = [];
+        if (!skipped.has('youtube')) {
+          const direct = ytDirectResult(api, providerId, meta, skipped);
+          if (direct) return direct;
+          const altApi = ytAltApiAttempt(api, providerId, meta, skipped);
+          if (altApi) youtubeAttempts.push(altApi);
+          if (!skipYtKind(skipped, 'worker')) {
+            youtubeAttempts.push(
+              (async () => {
+                const rawStream = await streamFor(api, 'youtube', providerId);
+                const stream = typeof probe === 'function' ? await probe(rawStream) : rawStream;
+                return {
+                  provider: 'youtube',
+                  providerId,
+                  ...meta,
+                  stream: { ...stream, provider: 'youtube', providerId, ytKind: 'worker' },
+                  fromSourceMap: false,
+                };
+              })()
+            );
+          }
+        }
+        if (youtubeAttempts.length) {
+          try {
+            return await Promise.any(youtubeAttempts);
+          } catch (agg) {
+            ytErrors = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
+          }
         }
       }
       try {
@@ -438,6 +469,7 @@ export async function resolveTrackStream(
           preferredSource: '',
           skip: new Set([...skipped, 'youtube']),
           probe,
+          preferHls,
         });
         res.providerErrors = [...ytErrors, ...(res.providerErrors || [])];
         return res;
@@ -475,12 +507,18 @@ export async function resolveTrackStream(
           preferredSource: '',
           skip: new Set([...skipped, 'youtube']),
           probe,
+          preferHls,
         });
-        const altAttempt = altYoutubeAttempt(api, providerId, {
-          score: 1,
-          matchTitle: track.title || '',
-          matchArtist: track.artist || '',
-        });
+        const altAttempt = altYoutubeAttempt(
+          api,
+          providerId,
+          {
+            score: 1,
+            matchTitle: track.title || '',
+            matchArtist: track.artist || '',
+          },
+          { preferHls, skipped }
+        );
         const attempts = altAttempt ? [ytAttempt, scAttempt, altAttempt] : [ytAttempt, scAttempt];
         try {
           return await Promise.any(attempts);
@@ -516,6 +554,7 @@ export async function resolveTrackStream(
             preferredSource: '',
             skip: new Set([...skipped, provider]),
             probe,
+            preferHls,
           });
           res.providerErrors = [directError, ...(res.providerErrors || [])];
           return res;
@@ -537,16 +576,17 @@ export async function resolveTrackStream(
       preferredSource: '',
       skip: new Set([...skipped, provider]),
       probe,
+      preferHls,
     });
   }
 
-  return resolveCatalogTrack(api, track, { sourceMap, preferredSource, skip, probe });
+  return resolveCatalogTrack(api, track, { sourceMap, preferredSource, skip, probe, preferHls });
 }
 
 export async function resolveCatalogTrack(
   api,
   track,
-  { sourceMap = {}, preferredSource = '', skip = [], probe = null } = {}
+  { sourceMap = {}, preferredSource = '', skip = [], probe = null, preferHls = false } = {}
 ) {
   const skipped = skip instanceof Set ? skip : new Set(skip || []);
   const forced = forcedSource(preferredSource);
@@ -580,36 +620,49 @@ export async function resolveCatalogTrack(
     if (!skipped.has(cachedProvider) && (!forced || cachedProvider === forced)) {
       if (cachedProvider === 'youtube') {
         const cachedYtMeta = { ...cachedMeta, fromSourceMap: true };
-        const directCached = ytDirectResult(api, cachedId, cachedYtMeta, skipped);
-        if (directCached) return directCached;
-        const ytAttempts = [];
-        const altApi = ytAltApiAttempt(api, cachedId, cachedYtMeta, skipped);
-        if (altApi) {
-          ytAttempts.push(altApi);
-          altTriedYtId = cachedId;
-        }
-        if (!skipYtKind(skipped, 'worker')) {
-          ytAttempts.push(
-            (async () => {
-              const rawStream = await streamFor(api, 'youtube', cachedId);
-              const stream = await verify(rawStream);
-              return {
-                provider: 'youtube',
-                providerId: cachedId,
-                ...cachedMeta,
-                stream: { ...stream, provider: 'youtube', providerId: cachedId, ytKind: 'worker' },
-                fromSourceMap: true,
-              };
-            })()
-          );
-        }
-        if (ytAttempts.length) {
-          try {
-            return await Promise.any(ytAttempts);
-          } catch (agg) {
-            const errs = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
-            for (const e of errs) errors.push(`youtube: ${errorText(e)}`);
-            failedYtId = cachedId;
+        if (preferHls && typeof api.ytAltHls === 'function') {
+          const hlsAttempt = ytAltHlsAttempt(api, cachedId, cachedYtMeta, skipped);
+          if (hlsAttempt) {
+            altTriedYtId = cachedId;
+            try {
+              return await hlsAttempt;
+            } catch (e) {
+              errors.push(`youtube: ${errorText(e)}`);
+            }
+          }
+          failedYtId = cachedId;
+        } else {
+          const directCached = ytDirectResult(api, cachedId, cachedYtMeta, skipped);
+          if (directCached) return directCached;
+          const ytAttempts = [];
+          const altApi = ytAltApiAttempt(api, cachedId, cachedYtMeta, skipped);
+          if (altApi) {
+            ytAttempts.push(altApi);
+            altTriedYtId = cachedId;
+          }
+          if (!skipYtKind(skipped, 'worker')) {
+            ytAttempts.push(
+              (async () => {
+                const rawStream = await streamFor(api, 'youtube', cachedId);
+                const stream = await verify(rawStream);
+                return {
+                  provider: 'youtube',
+                  providerId: cachedId,
+                  ...cachedMeta,
+                  stream: { ...stream, provider: 'youtube', providerId: cachedId, ytKind: 'worker' },
+                  fromSourceMap: true,
+                };
+              })()
+            );
+          }
+          if (ytAttempts.length) {
+            try {
+              return await Promise.any(ytAttempts);
+            } catch (agg) {
+              const errs = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
+              for (const e of errs) errors.push(`youtube: ${errorText(e)}`);
+              failedYtId = cachedId;
+            }
           }
         }
       } else {
@@ -680,37 +733,53 @@ export async function resolveCatalogTrack(
           matchTitle: best.title || '',
           matchArtist: best.artist || '',
         };
-        const direct = ytDirectResult(api, providerId, meta, skipped);
-        if (direct) return direct;
-        let rawAttempt = null;
-        if (!skipYtKind(skipped, 'worker')) {
-          rawAttempt = (async () => {
-            const rawStream = await streamFor(api, 'youtube', providerId);
-            const stream = await verify(rawStream);
-            return {
-              provider: 'youtube',
-              providerId,
-              ...meta,
-              stream: { ...stream, provider: 'youtube', providerId, ytKind: 'worker' },
-              fromSourceMap: false,
-            };
-          })();
-        }
-        const altAttempt = ytAltApiAttempt(api, providerId, meta, skipped);
-        if (altAttempt || rawAttempt) altTriedYtId = providerId;
-        const ytAttempts = [altAttempt, rawAttempt].filter(Boolean);
-        try {
-          if (!ytAttempts.length) throw new Error('все варианты потока пропущены');
-          if (ytAttempts.length > 1) return await Promise.any(ytAttempts);
-          return await ytAttempts[0];
-        } catch (e) {
-          const detail =
-            e && Array.isArray(e.errors) ? e.errors.map(errorText).join('; ') : errorText(e);
-          errors.push(`youtube: ${detail}`);
-          // Matched the right video but the proxy could not extract a stream
-          // (YouTube bot-checks datacenter IPs). Play it through the embed on
-          // the client's own connection instead of failing the track.
-          ytEmbedCandidate = { providerId, ...meta };
+        if (preferHls && typeof api.ytAltHls === 'function') {
+          const hlsAttempt = ytAltHlsAttempt(api, providerId, meta, skipped);
+          if (hlsAttempt) {
+            altTriedYtId = providerId;
+            try {
+              return await hlsAttempt;
+            } catch (e) {
+              errors.push(`youtube: ${errorText(e)}`);
+              ytEmbedCandidate = { providerId, ...meta };
+            }
+          } else {
+            errors.push('youtube: все варианты потока пропущены');
+            ytEmbedCandidate = { providerId, ...meta };
+          }
+        } else {
+          const direct = ytDirectResult(api, providerId, meta, skipped);
+          if (direct) return direct;
+          let rawAttempt = null;
+          if (!skipYtKind(skipped, 'worker')) {
+            rawAttempt = (async () => {
+              const rawStream = await streamFor(api, 'youtube', providerId);
+              const stream = await verify(rawStream);
+              return {
+                provider: 'youtube',
+                providerId,
+                ...meta,
+                stream: { ...stream, provider: 'youtube', providerId, ytKind: 'worker' },
+                fromSourceMap: false,
+              };
+            })();
+          }
+          const altAttempt = ytAltApiAttempt(api, providerId, meta, skipped);
+          if (altAttempt || rawAttempt) altTriedYtId = providerId;
+          const ytAttempts = [altAttempt, rawAttempt].filter(Boolean);
+          try {
+            if (!ytAttempts.length) throw new Error('все варианты потока пропущены');
+            if (ytAttempts.length > 1) return await Promise.any(ytAttempts);
+            return await ytAttempts[0];
+          } catch (e) {
+            const detail =
+              e && Array.isArray(e.errors) ? e.errors.map(errorText).join('; ') : errorText(e);
+            errors.push(`youtube: ${detail}`);
+            // Matched the right video but the proxy could not extract a stream
+            // (YouTube bot-checks datacenter IPs). Play it through the embed on
+            // the client's own connection instead of failing the track.
+            ytEmbedCandidate = { providerId, ...meta };
+          }
         }
       } else {
         errors.push('youtube: нет совпадения');
@@ -724,7 +793,7 @@ export async function resolveCatalogTrack(
   if (embedFallback && (!forced || forced === 'youtube') && !skipped.has('youtube')) {
     const embedId = String(embedFallback.providerId);
     if (embedId && altTriedYtId !== embedId) {
-      const alt = altYoutubeAttempt(api, embedId, embedFallback);
+      const alt = altYoutubeAttempt(api, embedId, embedFallback, { preferHls, skipped });
       if (alt) {
         altTriedYtId = embedId;
         try {

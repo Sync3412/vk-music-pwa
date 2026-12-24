@@ -2,6 +2,11 @@
 // No mpv, no local relay: audio streams straight from SoundCloud's CDN.
 const SILENT_WAV =
   'data:audio/wav;base64,UklGRsQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YaAAAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA';
+// A remote stream that has neither metadata nor audio 9 s after load() is
+// dead for this network path (dead redirect, blocked host, unsupported fMP4
+// in iOS AVPlayer). Surface it as an error so the resolver advances to the
+// next candidate instead of spinning forever.
+const STALL_TIMEOUT_MS = 9000;
 
 export class Player {
   constructor(handlers = {}) {
@@ -23,6 +28,7 @@ export class Player {
     this._currentUrl = '';
     this._lastPositionAt = 0;
     this._loadSeq = 0;
+    this._stallTimer = null;
     this._unlocked = false;
     this._unlocking = false;
     this._unlockSeq = 0;
@@ -59,13 +65,17 @@ export class Player {
     });
     this.audio.addEventListener('playing', () => {
       if (this._unlocking) return;
+      this._clearStall();
       emit('onWaiting', false);
       // iOS only swaps the ±10s lock-screen skip buttons for previous/next
       // when those handlers are (re)registered after the element is "Now Playing".
       this.setupMediaSession();
     });
     this.audio.addEventListener('canplay', () => {
-      if (!this._unlocking) emit('onWaiting', false);
+      if (!this._unlocking) {
+        this._clearStall();
+        emit('onWaiting', false);
+      }
     });
     this.audio.addEventListener('loadedmetadata', () => {
       if (this._unlocking) return;
@@ -94,6 +104,7 @@ export class Player {
     });
     this.audio.addEventListener('error', () => {
       if (this._unlocking) return;
+      this._clearStall();
       // hls.js owns media errors while attached to the element and reports its
       // own fatal errors; letting the raw element error through would double-fire
       // onError and burn a retry budget twice.
@@ -109,6 +120,28 @@ export class Player {
   /* When the Cloudflare proxy egress gets LOGIN_REQUIRED from YouTube, the
      stream is resolved client-side through the official embed player, which
      uses the listener's own IP. Audio control still goes through this class. */
+
+  _clearStall() {
+    if (this._stallTimer) {
+      clearTimeout(this._stallTimer);
+      this._stallTimer = null;
+    }
+  }
+
+  _armStall(seq) {
+    this._clearStall();
+    this._stallTimer = setTimeout(() => {
+      this._stallTimer = null;
+      if (seq !== this._loadSeq) return;
+      if (this._mode !== 'audio' || !this._wantPlay) return;
+      if (this.audio.readyState >= 3 || this.audio.currentTime > 0) return;
+      const err = Object.assign(new Error('источник не ответил вовремя'), {
+        code: 'STALL',
+        url: this._currentUrl,
+      });
+      if (this.handlers.onError) this.handlers.onError(err);
+    }, STALL_TIMEOUT_MS);
+  }
 
   _emit(name, ...args) {
     const fn = this.handlers[name];
@@ -503,6 +536,7 @@ export class Player {
       this._emit('onError', new Error('пустой YouTube id'));
       return;
     }
+    this._clearStall();
     this._loadSeq++;
     this._unlockSeq++;
     this._unlocking = false;
@@ -732,17 +766,21 @@ export class Player {
       }
       return;
     }
+    this._wantPlay = true;
+    if (!this._stallTimer && this._currentUrl && this.audio.readyState < 3) this._armStall(this._loadSeq);
     const seq = this._loadSeq;
     try {
       const p = this.audio.play();
       if (p && typeof p.catch === 'function') {
         p.catch((e) => {
           if (e && e.name === 'AbortError') return;
+          if (e && e.name === 'NotAllowedError') this._clearStall();
           if (seq !== this._loadSeq) return;
           if (this.handlers.onError) this.handlers.onError(e);
         });
       }
     } catch (e) {
+      if (e && e.name === 'NotAllowedError') this._clearStall();
       if (this.handlers.onError) this.handlers.onError(e);
     }
   }
@@ -758,6 +796,7 @@ export class Player {
       return;
     }
     this._releaseYt({ pause: true });
+    this._clearStall();
     this._mode = 'audio';
     this._loadSeq++;
     const seq = this._loadSeq;
@@ -826,6 +865,7 @@ export class Player {
         if (this.handlers.onError) this.handlers.onError(new Error(`HLS: ${data.details || data.type}`));
       });
       hls.attachMedia(this.audio);
+      this._armStall(seq);
     } else {
       this.audio.src = url;
       try {
@@ -833,6 +873,7 @@ export class Player {
       } catch {
         // ignore
       }
+      this._armStall(seq);
       if (autoplay) this.play();
     }
   }
@@ -882,11 +923,14 @@ export class Player {
       if (yt.state !== 2) this._applyYtState(2);
       return;
     }
+    this._wantPlay = false;
+    this._clearStall();
     this.audio.pause();
   }
 
   stop() {
     this._wantPlay = false;
+    this._clearStall();
     this._unlockSeq++;
     this._unlocking = false;
     if (this._unlockTimer) {

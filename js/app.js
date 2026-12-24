@@ -181,7 +181,7 @@ let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, resolve
 let searchSeq = 0;
 let searchDebounce = null;
 let lastSearchQuery = '';
-const MAX_ONLINE_RETRIES = 5;
+const MAX_ONLINE_RETRIES = 6;
 const MAX_PLAY_ERRORS = 10;
 const MAX_SAME_SOURCE_RETRIES = 3;
 const MAX_RESOLVE_ROUNDS = 2;
@@ -520,6 +520,7 @@ async function getStream(track, { skip = [] } = {}) {
       preferredSource,
       skip,
       probe,
+      preferHls: player.isIOS,
     });
     if (!isOnlineTrack(track) && !resolved.fromSourceMap && resolved.provider && resolved.providerId) {
       const prev = state.sourceMap[track.id];
@@ -731,6 +732,31 @@ function handlePlaybackError(err) {
     resolveTries: playbackRetry.resolveTries,
   });
   if (currentStreamEmbed) playbackRetry.embedFailed = true;
+  // A native YouTube stream that failed in the element (after the resolver)
+  // is not the end of YouTube: the HLS rendition (iOS), direct URL, Invidious
+  // API pick and proxy stream are tried in turn before the real track is
+  // traded for a SoundCloud match or an embed iframe. Applies to both online
+  // results and catalog tracks resolved through sourceMap/search.
+  if (currentStreamProvider === 'youtube' && !currentStreamEmbed) {
+    const kindToken = ytKindSkipToken(currentStreamYtKind);
+    if (kindToken && !playbackRetry.ytSkipped.includes(kindToken)) {
+      playbackRetry.ytSkipped.push(kindToken);
+    }
+    if (kindToken && playbackRetry.ytSkipped.length < 5) {
+      const limit = isOnlineTrack(track) ? MAX_ONLINE_RETRIES : MAX_PLAY_ERRORS;
+      if (playbackRetry.errors >= limit) {
+        failPlayback(errMsg);
+        return;
+      }
+      playbackRetry.errors++;
+      retryPlayback(track, playToken, {
+        skip: [...playbackRetry.ytSkipped],
+        delayMs: 120,
+        message: 'Источник не открылся — пробую другой…',
+      });
+      return;
+    }
+  }
   if (isOnlineTrack(track)) {
     const maxErrors = playbackRetry.embedFailed ? 2 : MAX_ONLINE_RETRIES;
     if (playbackRetry.errors >= maxErrors) {
@@ -739,24 +765,6 @@ function handlePlaybackError(err) {
     }
     playbackRetry.errors++;
     const failed = currentStreamProvider || track.source;
-    // A native YouTube stream that failed in the element (after the resolver)
-    // is not the end of YouTube: the direct URL, the Invidious API pick and the
-    // proxy stream are tried in turn before the real track is traded for a
-    // SoundCloud match or an embed iframe.
-    if (track.source === 'youtube' && failed === 'youtube' && !currentStreamEmbed) {
-      const kindToken = ytKindSkipToken(currentStreamYtKind);
-      if (kindToken && !playbackRetry.ytSkipped.includes(kindToken)) {
-        playbackRetry.ytSkipped.push(kindToken);
-      }
-      if (kindToken && playbackRetry.ytSkipped.length < 3) {
-        retryPlayback(track, playToken, {
-          skip: [...playbackRetry.ytSkipped],
-          delayMs: 120,
-          message: 'Источник не открылся — пробую другой…',
-        });
-        return;
-      }
-    }
     // First playback failure: switch provider (YouTube <-> SoundCloud via the
     // resolver's cross-provider fallback). Later failures retry round-robin
     // until the budget runs out. A dead embed always skips YouTube afterwards.

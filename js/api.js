@@ -6,6 +6,56 @@ import { PROXY_URL, PROXY_URLS } from './config.js';
 // playback stays in the HTMLAudioElement and continues in the background on iOS.
 const YT_ALT_HOST = 'https://yt.chocolatemoo53.com';
 const YT_ALT_TIMEOUT_MS = 6000;
+const YT_HLS_TIMEOUT_MS = 8000;
+
+/**
+ * Pick the best audio-only media playlist out of an Invidious/YouTube HLS
+ * master. The master lists audio renditions as #EXT-X-MEDIA TYPE=AUDIO and
+ * muxed video variants as #EXT-X-STREAM-INF; audio-only playback uses the
+ * rendition with the highest bandwidth group (itag 234 = 128k AAC) so iOS
+ * AVPlayer never downloads video segments into an <audio> element.
+ */
+function pickHlsAudioUrl(masterText, masterUrl) {
+  const lines = String(masterText || '').split(/\r?\n/);
+  const audio = new Map();
+  let bestGroup = '';
+  let bestBandwidth = -1;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (line.startsWith('#EXT-X-MEDIA:')) {
+      if (!/TYPE=AUDIO/i.test(line)) continue;
+      const uri = (line.match(/URI="([^"]+)"/) || [])[1];
+      const group = (line.match(/GROUP-ID="([^"]+)"/) || [])[1] || '';
+      if (uri && !audio.has(group)) audio.set(group, uri);
+    } else if (line.startsWith('#EXT-X-STREAM-INF:')) {
+      const bandwidth = Number((line.match(/BANDWIDTH=(\d+)/) || [])[1]) || 0;
+      const group = (line.match(/AUDIO="([^"]+)"/) || [])[1] || '';
+      if (audio.has(group) && bandwidth > bestBandwidth) {
+        bestBandwidth = bandwidth;
+        bestGroup = group;
+      }
+    }
+  }
+  let uri = bestGroup ? audio.get(bestGroup) : '';
+  if (!uri && audio.size) {
+    // Rendition order is arbitrary; itag 234 is the 128k AAC rendition and
+    // itag 233 the 64k one. Prefer the higher container tag.
+    let bestRank = -1;
+    for (const candidate of audio.values()) {
+      const rank = Number((candidate.match(/\/itag\/(\d+)/) || [])[1]) || 0;
+      if (rank > bestRank) {
+        bestRank = rank;
+        uri = candidate;
+      }
+    }
+  }
+  if (!uri) return '';
+  try {
+    return new URL(uri, masterUrl).toString();
+  } catch {
+    return '';
+  }
+}
 
 async function parseResponse(res, { allowError = false } = {}) {
   const text = await res.text();
@@ -267,8 +317,80 @@ export class Api {
   }
 
   async ytSearch(query, limit = 20) {
-    const data = await this.request(`/yt/search?q=${encodeURIComponent(query)}&limit=${limit}`);
-    return Array.isArray(data.collection) ? data.collection : [];
+    try {
+      const data = await this.request(`/yt/search?q=${encodeURIComponent(query)}&limit=${limit}`);
+      return Array.isArray(data.collection) ? data.collection : [];
+    } catch (proxyError) {
+      // YouTube bot-checks Cloudflare egress so /yt/search intermittently
+      // fails with 502. Search from the listener's own network via the
+      // Invidious API (CORS enabled on the public instance) before giving up.
+      try {
+        return await this.ytAltSearch(query, limit);
+      } catch (altError) {
+        const err = new Error(
+          `${proxyError && proxyError.message ? proxyError.message : proxyError}; ` +
+            `YouTube (поиск): ${altError && altError.message ? altError.message : altError}`
+        );
+        err.providerErrors = [proxyError, altError];
+        throw err;
+      }
+    }
+  }
+
+  async ytAltSearch(query, limit = 20) {
+    const q = String(query || '').trim();
+    if (q.length < 2) return [];
+    const lim = Math.min(50, Math.max(1, Number(limit) || 20));
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), YT_ALT_TIMEOUT_MS) : null;
+    try {
+      let res;
+      try {
+        res = await fetch(
+          `${YT_ALT_HOST}/api/v1/search?q=${encodeURIComponent(q)}&type=video&local=true`,
+          { method: 'GET', cache: 'no-store', signal: controller ? controller.signal : undefined }
+        );
+      } catch (e) {
+        throw new Error(
+          e && e.name === 'AbortError'
+            ? `таймаут ${Math.round(YT_ALT_TIMEOUT_MS / 1000)} с`
+            : `сеть недоступна (${e && e.message ? e.message : e})`
+        );
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const data = await res.json().catch(() => null);
+      if (!Array.isArray(data)) throw new Error('некорректный ответ');
+      const out = [];
+      const seen = new Set();
+      for (const item of data) {
+        if (!item || typeof item !== 'object') continue;
+        if (item.type && item.type !== 'video') continue;
+        const id = String(item.videoId || '').trim();
+        if (!/^[A-Za-z0-9_-]{6,20}$/.test(id) || seen.has(id)) continue;
+        const title = String(item.title || '').trim();
+        if (!title) continue;
+        seen.add(id);
+        const thumbs = Array.isArray(item.videoThumbnails) ? item.videoThumbnails : [];
+        const lastThumb = thumbs.length ? thumbs[thumbs.length - 1] : null;
+        const cover = (
+          lastThumb && lastThumb.url ? String(lastThumb.url) : `https://i.ytimg.com/vi/${id}/hqdefault.jpg`
+        ).replace(/^http:\/\//, 'https://');
+        out.push({
+          provider: 'youtube',
+          providerId: id,
+          title,
+          artist: String(item.author || 'YouTube'),
+          durationSec: Number(item.lengthSeconds) || 0,
+          cover,
+          permalink: `https://www.youtube.com/watch?v=${id}`,
+          streamable: true,
+        });
+        if (out.length >= lim) break;
+      }
+      return out;
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   ytStream(videoId) {
@@ -276,6 +398,104 @@ export class Api {
       url: `${this.base()}/yt/stream?id=${encodeURIComponent(videoId)}`,
       protocol: 'http',
     };
+  }
+
+  /**
+   * HLS audio for iOS Safari / WebKit. iOS AVPlayer cannot play the fragmented
+   * DASH MP4 (`ftypdash`) returned by latest_version/adaptiveFormats as a plain
+   * <audio> source (Invidious issue #2236/#5754) — it stalls forever. The
+   * Invidious companion exposes audio-only HLS renditions (MPEG-TS AAC) under
+   * the local=true master; picking the audio media playlist gives native
+   * playback, background audio and lock-screen controls without any MSE.
+   */
+  async ytAltHls(videoId) {
+    const id = String(videoId || '').trim();
+    if (!/^[A-Za-z0-9_-]{6,20}$/.test(id)) throw new Error('некорректный YouTube id');
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const startedAt = Date.now();
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), YT_HLS_TIMEOUT_MS) : null;
+      try {
+        let res;
+        try {
+          res = await fetch(
+            `${YT_ALT_HOST}/api/v1/videos/${encodeURIComponent(id)}?fields=title,lengthSeconds,hlsUrl&local=true`,
+            { method: 'GET', cache: 'no-store', signal: controller ? controller.signal : undefined }
+          );
+        } catch (e) {
+          const err =
+            e && e.name === 'AbortError'
+              ? new Error(`YouTube (HLS): таймаут ${Math.round(YT_HLS_TIMEOUT_MS / 1000)} с`)
+              : new Error(`YouTube (HLS): сеть недоступна (${e && e.message ? e.message : e})`);
+          err.retryable = true;
+          throw err;
+        }
+        if (!res.ok) throw new Error(`YouTube (HLS): HTTP ${res.status}`);
+        const data = await res.json().catch(() => null);
+        if (!data || typeof data !== 'object') throw new Error('YouTube (HLS): некорректный ответ');
+        if (data.error) throw new Error(`YouTube (HLS): ${typeof data.error === 'string' ? data.error : 'ошибка'}`);
+        const hlsUrl = typeof data.hlsUrl === 'string' ? data.hlsUrl.trim() : '';
+        if (!/^https:\/\//i.test(hlsUrl)) {
+          const err = new Error('YouTube (HLS): нет HLS-потока');
+          err.noRetry = true;
+          throw err;
+        }
+        let masterUrl;
+        try {
+          const parsed = new URL(hlsUrl);
+          parsed.searchParams.set('local', 'true');
+          masterUrl = parsed.toString();
+        } catch {
+          throw new Error('YouTube (HLS): некорректная ссылка');
+        }
+        let masterRes;
+        try {
+          masterRes = await fetch(masterUrl, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: controller ? controller.signal : undefined,
+          });
+        } catch (e) {
+          const err =
+            e && e.name === 'AbortError'
+              ? new Error('YouTube (HLS): таймаут плейлиста')
+              : new Error(`YouTube (HLS): сеть недоступна (${e && e.message ? e.message : e})`);
+          err.retryable = true;
+          throw err;
+        }
+        if (!masterRes.ok) throw new Error(`YouTube (HLS): плейлист HTTP ${masterRes.status}`);
+        const masterText = await masterRes.text();
+        const audioUrl = pickHlsAudioUrl(masterText, masterUrl);
+        if (!audioUrl) {
+          const err = new Error('YouTube (HLS): нет аудиодорожки');
+          err.noRetry = true;
+          throw err;
+        }
+        return {
+          url: audioUrl,
+          protocol: 'hls',
+          mimeType: 'application/vnd.apple.mpegurl',
+          alt: 'invidious',
+          ytKind: 'hls',
+        };
+      } catch (e) {
+        const fastFail = Date.now() - startedAt < 2500;
+        if (
+          attempt === 0 &&
+          fastFail &&
+          !e.noRetry &&
+          e &&
+          e.name !== 'AbortError' &&
+          !/таймаут/.test(String(e.message || ''))
+        ) {
+          continue;
+        }
+        throw e;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+    throw new Error('YouTube (HLS): недоступен');
   }
 
   /**

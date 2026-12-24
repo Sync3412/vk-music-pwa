@@ -1,0 +1,300 @@
+import assert from 'node:assert/strict';
+import { Api } from '../js/api.js';
+import { resolveTrackStream, resolveCatalogTrack, ytKindSkipToken } from '../js/resolver.js';
+
+const jsonResponse = (data, status = 200) =>
+  new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
+const textResponse = (text, status = 200, type = 'application/x-mpegURL') =>
+  new Response(text, { status, headers: { 'content-type': type } });
+
+const HLS_MASTER = [
+  '#EXTM3U',
+  '#EXT-X-INDEPENDENT-SEGMENTS',
+  '#EXT-X-MEDIA:URI="https://yt.example/api/manifest/hls_playlist/itag/233/audio.m3u8",TYPE=AUDIO,GROUP-ID="233",NAME="Default"',
+  '#EXT-X-MEDIA:URI="https://yt.example/api/manifest/hls_playlist/itag/234/audio.m3u8",TYPE=AUDIO,GROUP-ID="234",NAME="Default"',
+  '#EXT-X-STREAM-INF:BANDWIDTH=172703,CODECS="avc1.4D400C",AUDIO="233"',
+  'https://yt.example/api/manifest/hls_playlist/itag/269/video.m3u8',
+  '#EXT-X-STREAM-INF:BANDWIDTH=5845523,CODECS="vp09.00.40.08",AUDIO="234"',
+  'https://yt.example/api/manifest/hls_playlist/itag/616/video.m3u8',
+].join('\n');
+
+function fakeApi(overrides = {}) {
+  const calls = [];
+  const api = {
+    calls,
+    scSearch: async (q, limit) => {
+      calls.push({ fn: 'scSearch', q, limit });
+      return [];
+    },
+    ytSearch: async (q, limit) => {
+      calls.push({ fn: 'ytSearch', q, limit });
+      return [];
+    },
+    scStream: async (id) => {
+      calls.push({ fn: 'scStream', id });
+      return { url: `https://sc.test/${id}`, protocol: 'hls' };
+    },
+    ytStream: (id) => {
+      calls.push({ fn: 'ytStream', id });
+      return { url: `https://proxy.test/yt/stream?id=${id}`, protocol: 'http' };
+    },
+    ...overrides,
+  };
+  return api;
+}
+
+// Api.ytAltHls fetches the Invidious HLS master with local=true and returns the
+// highest-bandwidth audio-only media playlist as a native HLS stream.
+{
+  const api = new Api(() => 'https://proxy.test');
+  const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
+    if (String(url).includes('/api/v1/videos/')) {
+      return jsonResponse({ title: 'Song', lengthSeconds: 200, hlsUrl: 'https://yt.example/api/manifest/hls_variant/abc/file/index.m3u8' });
+    }
+    if (String(url).includes('hls_variant')) return textResponse(HLS_MASTER);
+    throw new Error('unexpected fetch ' + url);
+  };
+  try {
+    const stream = await api.ytAltHls('kJQP7kiw5Fk');
+    assert.equal(stream.url, 'https://yt.example/api/manifest/hls_playlist/itag/234/audio.m3u8');
+    assert.equal(stream.protocol, 'hls');
+    assert.equal(stream.mimeType, 'application/vnd.apple.mpegurl');
+    assert.equal(stream.ytKind, 'hls');
+    assert.equal(calls.length, 2);
+    assert.match(calls[0], /\/api\/v1\/videos\/kJQP7kiw5Fk\?fields=title,lengthSeconds,hlsUrl&local=true/);
+    assert.match(calls[1], /hls_variant\/abc\/file\/index\.m3u8\?local=true/);
+  } finally {
+    globalThis.fetch = original;
+  }
+  await assert.rejects(() => api.ytAltHls('bad id!'), /YouTube id/);
+}
+
+// A video without an hlsUrl fails closed without a retry (the API already
+// answered; repeating the call only delays the SoundCloud fallback).
+{
+  const api = new Api(() => 'https://proxy.test');
+  let calls = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = async () => {
+    calls++;
+    return jsonResponse({ title: 'Go', lengthSeconds: 0, hlsUrl: '' });
+  };
+  try {
+    await assert.rejects(() => api.ytAltHls('I7z0gg-3YoI'), /нет HLS-потока/);
+    assert.equal(calls, 1);
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+// Transient API failure retries once, then succeeds.
+{
+  const api = new Api(() => 'https://proxy.test');
+  let calls = 0;
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    calls++;
+    if (calls === 1) return jsonResponse({ error: 'temporary' }, 500);
+    if (String(url).includes('/api/v1/videos/')) {
+      return jsonResponse({ hlsUrl: 'https://yt.example/api/manifest/hls_variant/abc/file/index.m3u8' });
+    }
+    return textResponse(HLS_MASTER);
+  };
+  try {
+    const stream = await api.ytAltHls('kJQP7kiw5Fk');
+    assert.equal(stream.protocol, 'hls');
+    assert.equal(calls, 3);
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+// Api.ytSearch falls back to the Invidious search API when the Cloudflare
+// proxy /yt/search is bot-checked (502), mapping results like the worker does.
+{
+  const api = new Api(() => 'https://proxy.test');
+  const calls = [];
+  const original = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    const u = String(url);
+    calls.push(u);
+    if (u.includes('/yt/search')) return jsonResponse({ error: 'YouTube search: HTML: нет ytInitialData' }, 502);
+    if (u.includes('/api/v1/search')) {
+      return jsonResponse([
+        {
+          type: 'video',
+          videoId: 't1H5PuxdGrw',
+          title: 'Шумовой десант',
+          author: 'Ка тет',
+          lengthSeconds: 182,
+          videoThumbnails: [{ url: 'https://i.ytimg.com/vi/t1H5PuxdGrw/hqdefault.jpg' }],
+        },
+        { type: 'channel', author: 'skip me' },
+      ]);
+    }
+    throw new Error('unexpected fetch ' + u);
+  };
+  try {
+    const items = await api.ytSearch('Шумовой десант Ка тет', 5);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].provider, 'youtube');
+    assert.equal(items[0].providerId, 't1H5PuxdGrw');
+    assert.equal(items[0].title, 'Шумовой десант');
+    assert.equal(items[0].artist, 'Ка тет');
+    assert.equal(items[0].durationSec, 182);
+    assert.ok(calls.some((u) => u.includes('/api/v1/search?q=')));
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+// Online YouTube track on iOS (preferHls): audio HLS wins first; no direct
+// DASH URL, no API format pick, no proxy stream and no SoundCloud search run.
+{
+  const api = fakeApi({
+    ytAltHls: async (id) => {
+      api.calls.push({ fn: 'ytAltHls', id });
+      return { url: 'https://yt.example/hls/audio.m3u8', protocol: 'hls', ytKind: 'hls' };
+    },
+    ytAltDirect: (id) => {
+      api.calls.push({ fn: 'ytAltDirect', id });
+      return { url: 'https://yt.example/direct', protocol: 'http', ytKind: 'direct' };
+    },
+    ytAltStream: async (id) => {
+      api.calls.push({ fn: 'ytAltStream', id });
+      return { url: 'https://yt.example/dash', protocol: 'http' };
+    },
+  });
+  const track = {
+    id: 'online:youtube:kJQP7kiw5Fk',
+    source: 'youtube',
+    sourceKey: 'kJQP7kiw5Fk',
+    title: 'Despacito',
+    artist: 'Luis Fonsi',
+  };
+  const res = await resolveTrackStream(api, track, { preferHls: true });
+  assert.equal(res.provider, 'youtube');
+  assert.equal(res.providerId, 'kJQP7kiw5Fk');
+  assert.equal(res.stream.url, 'https://yt.example/hls/audio.m3u8');
+  assert.equal(res.stream.protocol, 'hls');
+  assert.equal(res.stream.ytKind, 'hls');
+  assert.equal(res.fromAlt, true);
+  assert.deepEqual(
+    api.calls.map((c) => c.fn),
+    ['ytAltHls']
+  );
+}
+
+// Online YouTube on iOS where HLS is unavailable: SoundCloud match plays
+// natively instead of a DASH fMP4 that iOS AVPlayer cannot decode.
+{
+  const scCand = { provider: 'soundcloud', providerId: '909', title: 'Song A B', artist: 'X Y', durationSec: 200 };
+  const api = fakeApi({
+    ytAltHls: async () => {
+      api.calls.push({ fn: 'ytAltHls' });
+      throw new Error('YouTube (HLS): нет HLS-потока');
+    },
+    ytAltDirect: () => {
+      api.calls.push({ fn: 'ytAltDirect' });
+      return { url: 'https://yt.example/direct', protocol: 'http' };
+    },
+    scSearch: async (q, limit) => {
+      api.calls.push({ fn: 'scSearch', q, limit });
+      return [scCand];
+    },
+  });
+  const track = {
+    id: 'online:youtube:SongAB12345',
+    source: 'youtube',
+    sourceKey: 'SongAB12345',
+    title: 'Song A B (Official Video)',
+    artist: 'X Y',
+    durationMs: 200000,
+  };
+  const res = await resolveTrackStream(api, track, { preferHls: true });
+  assert.equal(res.provider, 'soundcloud');
+  assert.equal(res.providerId, '909');
+  assert.equal(res.stream.protocol, 'hls');
+  assert.ok(!api.calls.some((c) => c.fn === 'ytAltDirect'));
+}
+
+// Online YouTube on iOS after the HLS candidate was already marked failed:
+// resolver goes straight to SoundCloud without calling ytAltHls again.
+{
+  const scCand = { provider: 'soundcloud', providerId: '777', title: 'Song', artist: 'Artist', durationSec: 180 };
+  const api = fakeApi({
+    ytAltHls: async () => {
+      api.calls.push({ fn: 'ytAltHls' });
+      return { url: 'https://yt.example/hls/audio.m3u8', protocol: 'hls' };
+    },
+    scSearch: async (q, limit) => {
+      api.calls.push({ fn: 'scSearch', q, limit });
+      return [scCand];
+    },
+  });
+  const track = {
+    id: 'online:youtube:mkVid123456',
+    source: 'youtube',
+    sourceKey: 'mkVid123456',
+    title: 'Song',
+    artist: 'Artist',
+  };
+  const res = await resolveTrackStream(api, track, { preferHls: true, skip: ['yt-hls'] });
+  assert.equal(res.provider, 'soundcloud');
+  assert.ok(!api.calls.some((c) => c.fn === 'ytAltHls'));
+}
+
+// Catalog track with a cached YouTube sourceMap entry on iOS: HLS rendition
+// is returned from cache metadata without touching the proxy stream endpoint.
+{
+  const api = fakeApi({
+    ytAltHls: async (id) => {
+      api.calls.push({ fn: 'ytAltHls', id });
+      return { url: 'https://yt.example/hls/audio.m3u8', protocol: 'hls', ytKind: 'hls' };
+    },
+  });
+  const track = { id: 'vk:8', source: 'vk', title: 'T', artist: 'A', durationMs: 120000 };
+  const res = await resolveCatalogTrack(api, track, {
+    preferHls: true,
+    sourceMap: { 'vk:8': { provider: 'youtube', providerId: 'kJQP7kiw5Fk', score: 0.9, matchTitle: 'T', matchArtist: 'A' } },
+  });
+  assert.equal(res.provider, 'youtube');
+  assert.equal(res.providerId, 'kJQP7kiw5Fk');
+  assert.equal(res.fromSourceMap, true);
+  assert.equal(res.fromAlt, true);
+  assert.equal(res.stream.protocol, 'hls');
+  assert.equal(res.stream.ytKind, 'hls');
+  assert.ok(!api.calls.some((c) => c.fn === 'ytStream'));
+}
+
+// Catalog track matched through YouTube search on iOS: HLS audio is returned.
+{
+  const ytCand = { provider: 'youtube', providerId: 'kJQP7kiw5Fk', title: 'Song A', artist: 'Artist', durationSec: 148 };
+  const api = fakeApi({
+    ytSearch: async (q, limit) => {
+      api.calls.push({ fn: 'ytSearch', q, limit });
+      return [ytCand];
+    },
+    ytAltHls: async (id) => {
+      api.calls.push({ fn: 'ytAltHls', id });
+      return { url: 'https://yt.example/hls/audio.m3u8', protocol: 'hls', ytKind: 'hls' };
+    },
+  });
+  const track = { id: 'vk:7', source: 'vk', title: 'Song A', artist: 'Artist', durationMs: 148000 };
+  const res = await resolveCatalogTrack(api, track, { preferHls: true });
+  assert.equal(res.provider, 'youtube');
+  assert.equal(res.providerId, 'kJQP7kiw5Fk');
+  assert.equal(res.stream.protocol, 'hls');
+  assert.equal(res.stream.ytKind, 'hls');
+  assert.ok(!api.calls.some((c) => c.fn === 'ytStream'));
+}
+
+assert.equal(ytKindSkipToken('hls'), 'yt-hls');
+assert.equal(ytKindSkipToken('direct'), 'yt-direct');
+assert.equal(ytKindSkipToken('api'), 'yt-alt');
+assert.equal(ytKindSkipToken('worker'), 'yt-worker');
+
+console.log('yt-hls.test.mjs: PASS');
