@@ -52,6 +52,7 @@ function setNet(ok) {
 let currentTrack = null;
 let playToken = 0;
 let loading = false;
+let streamLoaded = false;
 let prefetch = { trackId: '', stream: null };
 let queue = { tracks: [], index: -1, kind: 'search' };
 let waveQueue = [];
@@ -62,7 +63,7 @@ let searchResults = [];
 let catalogView = { playlistId: null };
 let catalogTracks = [];
 let currentStreamProvider = '';
-let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, resolveTries: 0, active: false };
+let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, resolveTries: 0, triedFallback: false, active: false };
 let searchSeq = 0;
 let searchDebounce = null;
 let lastSearchQuery = '';
@@ -82,6 +83,7 @@ const player = new Player({
   onError: (err) => handlePlaybackError(err),
   onNext: () => manualNext(),
   onPrev: () => manualPrev(),
+  onLike: () => { if (currentTrack) toggleFavTrack(currentTrack, { silent: true }); },
 });
 
 function syncPlayBtn() {
@@ -167,7 +169,7 @@ function togglePlayback() {
   }
   // Resolution in flight: there is no source on the element yet, waiting is
   // the only honest action.
-  if (loading && player.paused && !player.audio.getAttribute('src')) return;
+  if (loading && !streamLoaded) return;
   player.unlock();
   player.toggle();
 }
@@ -257,6 +259,7 @@ async function getStream(track, { skip = [] } = {}) {
 function failPlayback(message) {
   setNet(false);
   loading = false;
+  streamLoaded = false;
   syncPlayBtn();
   $('pArtist').textContent = 'Не удалось запустить';
   $('npArtist').textContent = 'Не удалось запустить';
@@ -276,11 +279,13 @@ async function startStream(track, token, { skip = [], delayMs = 0 } = {}) {
     if (stream.provider && stream.provider !== currentStreamProvider) {
       // Switched to the other source: it gets its own same-source retry budget.
       playbackRetry.sameAttempts = 0;
+      playbackRetry.triedFallback = false;
     }
     currentStreamProvider = stream.provider || '';
     loading = false;
+    streamLoaded = true;
     updatePlayerBar(track, { isLoading: false });
-    player.load(stream, track);
+    player.load(stream, track, { liked: Store.isFavorite(state, track.id) });
     setMediaMeta(track);
     prefetchNext();
     return { ok: true, stream };
@@ -310,6 +315,8 @@ async function handleResolveFailure(track, token, error) {
       return;
     }
     playbackRetry.errors++;
+    // The resolver already fell back to the other provider when the direct
+    // candidate failed its probe; a repeat covers transient proxy blips.
     await retryPlayback(track, token, {
       skip: [],
       delayMs: 180,
@@ -346,13 +353,17 @@ function handlePlaybackError(err) {
       failPlayback(errMsg);
       return;
     }
-    // Online search results only have one provider: re-resolve a fresh URL
-    // (the YouTube proxy egress alternates between clean and bot-flagged).
     playbackRetry.errors++;
+    const failed = currentStreamProvider || track.source;
+    // First playback failure: switch provider (YouTube <-> SoundCloud via the
+    // resolver's cross-provider fallback). Later failures retry round-robin
+    // until the budget runs out.
+    const skip = !playbackRetry.triedFallback && failed ? [failed] : [];
+    if (skip.length) playbackRetry.triedFallback = true;
     retryPlayback(track, playToken, {
-      skip: [],
+      skip,
       delayMs: 150,
-      message: 'Поток не открылся — пробую ещё раз…',
+      message: skip.length ? 'Источник не открылся — пробую другой…' : 'Поток не открылся — пробую ещё раз…',
     });
     return;
   }
@@ -363,7 +374,11 @@ function handlePlaybackError(err) {
   const failed =
     currentStreamProvider ||
     (state.sourceMap[track.id] && state.sourceMap[track.id].provider === 'youtube' ? 'youtube' : 'soundcloud');
-  if (playbackRetry.sameAttempts < MAX_SAME_SOURCE_RETRIES) {
+  // Native HLS on iOS either plays immediately or the whole provider stream is
+  // unusable; retrying the same SoundCloud manifest just burns seconds, so jump
+  // straight to YouTube like the Windows fallback chain.
+  const iosHlsFail = player.isIOS && currentStreamProvider === 'soundcloud';
+  if (!iosHlsFail && playbackRetry.sameAttempts < MAX_SAME_SOURCE_RETRIES) {
     playbackRetry.sameAttempts++;
     playbackRetry.errors++;
     retryPlayback(track, playToken, {
@@ -375,6 +390,7 @@ function handlePlaybackError(err) {
   }
   playbackRetry.sameAttempts = 0;
   playbackRetry.errors++;
+  playbackRetry.triedFallback = true;
   retryPlayback(track, playToken, {
     skip: [failed],
     delayMs: 0,
@@ -399,13 +415,21 @@ function prefetchNext() {
 
 async function playQueue(index, { userGesture = false } = {}) {
   if (index < 0 || index >= queue.tracks.length) return;
-  if (userGesture) player.unlock();
   const token = ++playToken;
   queue.index = index;
   const track = queue.tracks[index];
   currentTrack = track;
   currentStreamProvider = '';
-  playbackRetry = { trackId: track.id, token, sameAttempts: 0, errors: 0, resolveTries: 0, active: false };
+  streamLoaded = false;
+  playbackRetry = {
+    trackId: track.id,
+    token,
+    sameAttempts: 0,
+    errors: 0,
+    resolveTries: 0,
+    triedFallback: false,
+    active: false,
+  };
 
   // stats
   const st = state.waveStats[track.id] || { plays: 0, completions: 0, skips: 0, lastPlayedAt: 0 };
@@ -416,27 +440,34 @@ async function playQueue(index, { userGesture = false } = {}) {
 
   const ready = prefetch.trackId === track.id && prefetch.stream ? prefetch.stream : null;
   prefetch = { trackId: '', stream: null };
-  updatePlayerBar(track, { isLoading: !ready });
-  renderWave();
 
   if (ready) {
+    // Prefetched stream loads synchronously inside the tap: play() stays in
+    // the user gesture, which is what iOS needs.
     currentStreamProvider = ready.provider || '';
-    player.load(ready, track);
+    streamLoaded = true;
+    updatePlayerBar(track, { isLoading: false });
+    renderWave();
+    player.load(ready, track, { liked: Store.isFavorite(state, track.id) });
     setMediaMeta(track);
     prefetchNext();
     return;
   }
-  // Stop the previous stream immediately: resolving the next track can take a
-  // beat, and a stale audio error from the old source must not be attributed
-  // to the newly selected track.
+
+  // Stop the previous stream immediately, THEN unlock the same element with a
+  // silent source inside the user gesture: clearing src after unlock would lose
+  // the iOS gesture grant before the async resolver hands back a real stream.
   player.stop();
+  if (userGesture) player.unlock();
+  updatePlayerBar(track, { isLoading: true });
+  renderWave();
   const res = await startStream(track, token);
   if (res.cancelled) return;
   if (!res.ok) handleResolveFailure(track, token, res.error);
 }
 
 function setMediaMeta(track) {
-  player.setMediaSession(track);
+  player.setMediaSession(track, Store.isFavorite(state, track.id));
 }
 
 function markSkipIfEarly() {
@@ -930,17 +961,20 @@ function playCatalogAt(idx) {
 /* ------------------------------------------------------------------ */
 /*  Favorites                                                          */
 /* ------------------------------------------------------------------ */
-function toggleFavTrack(track) {
+function toggleFavTrack(track, { silent = false } = {}) {
   if (!track) return;
   const on = Store.toggleFavorite(state, track);
   persist();
-  toast(on ? 'Добавлено в избранное' : 'Убрано из избранного', 1500);
+  if (!silent) toast(on ? 'Добавлено в избранное' : 'Убрано из избранного', 1500);
   renderSearch();
   renderFavorites();
   renderCatalog();
   renderWave();
   if (queue.kind !== 'wave') buildWavePreview();
-  if (currentTrack) updateNowPlayingUI();
+  if (currentTrack) {
+    updateNowPlayingUI();
+    if (currentTrack.id === track.id) setMediaMeta(currentTrack);
+  }
 }
 
 /* ------------------------------------------------------------------ */

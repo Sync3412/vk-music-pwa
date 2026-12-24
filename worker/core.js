@@ -304,7 +304,7 @@ async function handleScStream(url, env, origin) {
   try {
     const entry = await resolveScStream(id, env);
     const streamUrl =
-      entry.protocol === 'hls' ? `${origin}/sc/hls?id=${id}` : `${origin}/sc/audio?id=${id}`;
+      entry.protocol === 'hls' ? `${origin}/sc/hls.m3u8?id=${id}` : `${origin}/sc/audio?id=${id}`;
     return json({ url: streamUrl, protocol: entry.protocol, quality: entry.quality });
   } catch (e) {
     return fail(e && e.message ? e.message : e, (e && e.status) || 502);
@@ -350,7 +350,7 @@ async function handleScHls(request, url, env, origin) {
   try {
     entry = await resolveScStream(id, env);
     upstream = await fetchWithTimeout(entry.url, { headers: { 'user-agent': UA, accept: '*/*' } }, 15000);
-    if (upstream.status === 403 || upstream.status === 404) {
+    if (upstream.status === 403 || upstream.status === 404 || upstream.status === 410) {
       if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
       scStreamCache.delete(id);
       entry = await resolveScStream(id, env);
@@ -1248,7 +1248,8 @@ export async function handle(request, env = {}) {
     if (url.pathname === '/health') return json({ ok: true, ts: Date.now() });
     if (url.pathname === '/sc/search') return await handleScSearch(url, env);
     if (url.pathname === '/sc/stream') return await handleScStream(url, env, url.origin);
-    if (url.pathname === '/sc/hls') return await handleScHls(request, url, env, url.origin);
+    if (url.pathname === '/sc/hls' || url.pathname === '/sc/hls.m3u8')
+      return await handleScHls(request, url, env, url.origin);
     if (url.pathname === '/sc/audio') return await handleScAudio(request, url, env);
     if (url.pathname === '/sc/seg') return await handleScSeg(request, url);
     if (url.pathname === '/ym/device' && request.method === 'POST') return await handleYmDevice();

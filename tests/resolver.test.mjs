@@ -362,4 +362,68 @@ assert.equal(YT_THRESHOLD, 0.7);
   );
 }
 
+// Online track whose own provider fails its probe falls back to the other provider
+{
+  const scCand = { provider: 'soundcloud', providerId: '808', title: 'Track X', artist: 'Artist', durationSec: 180 };
+  const { api, calls } = fakeApi({
+    ytStream: (id) => {
+      calls.push({ fn: 'ytStream', id });
+      return { url: `https://proxy.test/yt/stream?id=${id}`, protocol: 'http' };
+    },
+    scSearch: async (q, limit) => {
+      calls.push({ fn: 'scSearch', q, limit });
+      return [scCand];
+    },
+    scStream: async (id) => {
+      calls.push({ fn: 'scStream', id });
+      return { url: `https://sc.test/${id}`, protocol: 'hls' };
+    },
+  });
+  const ytOnline = {
+    id: 'online:youtube:badVidId11',
+    source: 'youtube',
+    sourceKey: 'badVidId11',
+    title: 'Track X',
+    artist: 'Artist',
+    durationSec: 180,
+  };
+  const probe = async (stream) => {
+    if (stream.url.includes('/yt/stream')) throw new Error('YouTube stream HTTP 502');
+    return stream;
+  };
+  const res = await resolveTrackStream(api, ytOnline, { probe });
+  assert.equal(res.provider, 'soundcloud');
+  assert.equal(res.providerId, '808');
+  assert.equal(res.stream.url, 'https://sc.test/808');
+  assert.deepEqual(
+    calls.map((c) => c.fn),
+    ['ytStream', 'scSearch', 'scStream']
+  );
+
+  // When one provider is already marked failed, the online track goes straight
+  // to the alternate search without retrying the dead source.
+  const calls2 = [];
+  const api2 = fakeApi({
+    ytStream: (id) => {
+      calls2.push({ fn: 'ytStream', id });
+      return { url: `https://proxy.test/yt/stream?id=${id}`, protocol: 'http' };
+    },
+    scSearch: async (q, limit) => {
+      calls2.push({ fn: 'scSearch' });
+      return [];
+    },
+    ytSearch: async (q, limit) => {
+      calls2.push({ fn: 'ytSearch' });
+      return [{ provider: 'youtube', providerId: 'goodVidId1', title: 'Track X', artist: 'Artist', durationSec: 180 }];
+    },
+  }).api;
+  const scOnline = { id: 'online:soundcloud:42', source: 'soundcloud', sourceKey: '42', title: 'Track X', artist: 'Artist' };
+  const alt = await resolveTrackStream(api2, scOnline, { skip: ['soundcloud'] });
+  assert.equal(alt.provider, 'youtube');
+  assert.deepEqual(
+    calls2.map((c) => c.fn),
+    ['ytSearch', 'ytStream']
+  );
+}
+
 console.log('resolver.test.mjs: PASS');

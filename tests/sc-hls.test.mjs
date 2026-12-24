@@ -86,10 +86,11 @@ await withFetchMock(mockFetch, async () => {
   const stream = await sres.json();
   assert.equal(sres.status, 200);
   assert.equal(stream.protocol, 'hls');
-  assert.equal(stream.url, `https://proxy.test/sc/hls?id=${TRACK_ID}`);
+  assert.equal(stream.url, `https://proxy.test/sc/hls.m3u8?id=${TRACK_ID}`);
 
-  // /sc/hls rewrites the playlist: every media URI points back at /sc/seg.
-  const hres = await handle(new Request(`https://proxy.test/sc/hls?id=${TRACK_ID}`));
+  // /sc/hls.m3u8 (Safari native HLS prefers a manifest extension) rewrites the
+  // playlist: every media URI points back at /sc/seg.
+  const hres = await handle(new Request(`https://proxy.test/sc/hls.m3u8?id=${TRACK_ID}`));
   const playlist = await hres.text();
   assert.equal(hres.status, 200);
   assert.match(hres.headers.get('content-type'), /mpegurl/);
@@ -98,6 +99,11 @@ await withFetchMock(mockFetch, async () => {
   const mediaLines = playlist.split('\n').filter((l) => l && !l.startsWith('#'));
   assert.equal(mediaLines.length, 1);
   assert.match(mediaLines[0], /^https:\/\/proxy\.test\/sc\/seg\?u=/);
+
+  // /sc/hls (legacy alias) stays supported for already-cached clients.
+  const legacy = await handle(new Request(`https://proxy.test/sc/hls?id=${TRACK_ID}`));
+  assert.equal(legacy.status, 200);
+  assert.match(await legacy.text(), /#EXT-X-MAP/);
 
   const segPath = new URL(mediaLines[0]);
   const sgres = await handle(new Request(segPath.href, { headers: { range: 'bytes=0-3' } }));

@@ -215,19 +215,48 @@ export async function resolveTrackStream(
   { sourceMap = {}, preferredSource = '', skip = [], probe = null } = {}
 ) {
   if (isOnlineTrack(track)) {
+    const skipped = skip instanceof Set ? skip : new Set(skip || []);
     const provider = track.source === 'youtube' ? 'youtube' : 'soundcloud';
     const providerId = String(track.sourceKey || track.providerId);
-    let stream = await streamFor(api, provider, providerId);
-    if (typeof probe === 'function') stream = await probe(stream);
-    return {
-      provider,
-      providerId,
-      score: 1,
-      matchTitle: track.title || '',
-      matchArtist: track.artist || '',
-      stream,
-      fromSourceMap: false,
-    };
+    if (!skipped.has(provider)) {
+      try {
+        let stream = await streamFor(api, provider, providerId);
+        if (typeof probe === 'function') stream = await probe(stream);
+        return {
+          provider,
+          providerId,
+          score: 1,
+          matchTitle: track.title || '',
+          matchArtist: track.artist || '',
+          stream,
+          fromSourceMap: false,
+        };
+      } catch (directError) {
+        // The chosen provider is dead (bot-checked YouTube, blocked SoundCloud
+        // track): search the other provider by title/artist before giving up.
+        try {
+          const res = await resolveCatalogTrack(api, track, {
+            sourceMap,
+            preferredSource: '',
+            skip: new Set([...skipped, provider]),
+            probe,
+          });
+          res.providerErrors = [directError, ...(res.providerErrors || [])];
+          return res;
+        } catch (fallbackError) {
+          const errors = [directError, ...(fallbackError.providerErrors || [])];
+          const err = new Error(fallbackError.message || String(fallbackError));
+          err.providerErrors = errors;
+          throw err;
+        }
+      }
+    }
+    return resolveCatalogTrack(api, track, {
+      sourceMap,
+      preferredSource: '',
+      skip: new Set([...skipped, provider]),
+      probe,
+    });
   }
 
   return resolveCatalogTrack(api, track, { sourceMap, preferredSource, skip, probe });

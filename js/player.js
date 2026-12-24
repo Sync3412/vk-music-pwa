@@ -1,5 +1,8 @@
 // HTMLAudioElement wrapper: native HLS on iOS Safari, hls.js everywhere else.
 // No mpv, no local relay: audio streams straight from SoundCloud's CDN.
+const SILENT_WAV =
+  'data:audio/wav;base64,UklGRsQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YaAAAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA';
+
 export class Player {
   constructor(handlers = {}) {
     this.handlers = handlers;
@@ -7,13 +10,23 @@ export class Player {
     this.audio.preload = 'auto';
     this.audio.playsInline = true;
     this.audio.setAttribute('playsinline', '');
+    this.audio.setAttribute('webkit-playsinline', '');
+    this.audio.setAttribute('x5-playsinline', '');
     this.hls = null;
+    const ua = (typeof navigator !== 'undefined' && navigator.userAgent) || '';
+    this.isIOS =
+      /iP(hone|ad|od)/i.test(ua) ||
+      (typeof navigator !== 'undefined' && navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
     this.nativeHls =
       typeof this.audio.canPlayType === 'function' && !!this.audio.canPlayType('application/vnd.apple.mpegurl');
     this._wantPlay = false;
     this._currentUrl = '';
     this._lastPositionAt = 0;
     this._loadSeq = 0;
+    this._unlocked = false;
+    this._unlocking = false;
+    this._unlockSeq = 0;
+    this._unlockTimer = null;
 
     const emit = (name, ...args) => {
       const fn = this.handlers[name];
@@ -21,30 +34,40 @@ export class Player {
     };
 
     this.audio.addEventListener('play', () => {
+      if (this._unlocking) return;
       this._setPlaybackState('playing');
       emit('onPlay');
     });
     this.audio.addEventListener('pause', () => {
+      if (this._unlocking) return;
       this._setPlaybackState('paused');
       emit('onPause');
     });
-    this.audio.addEventListener('waiting', () => emit('onWaiting', true));
+    this.audio.addEventListener('waiting', () => {
+      if (!this._unlocking) emit('onWaiting', true);
+    });
     this.audio.addEventListener('playing', () => {
+      if (this._unlocking) return;
       emit('onWaiting', false);
       // iOS only swaps the ±10s lock-screen skip buttons for previous/next
       // when those handlers are (re)registered after the element is "Now Playing".
       this.setupMediaSession();
     });
-    this.audio.addEventListener('canplay', () => emit('onWaiting', false));
+    this.audio.addEventListener('canplay', () => {
+      if (!this._unlocking) emit('onWaiting', false);
+    });
     this.audio.addEventListener('loadedmetadata', () => {
+      if (this._unlocking) return;
       emit('onDuration', this.audio.duration);
       this.updatePositionState();
     });
     this.audio.addEventListener('durationchange', () => {
+      if (this._unlocking) return;
       emit('onDuration', this.audio.duration);
       this.updatePositionState();
     });
     this.audio.addEventListener('timeupdate', () => {
+      if (this._unlocking) return;
       emit('onTime', this.audio.currentTime, this.audio.duration);
       const now = Date.now();
       if (now - this._lastPositionAt >= 900) {
@@ -52,9 +75,14 @@ export class Player {
         this.updatePositionState();
       }
     });
-    this.audio.addEventListener('seeked', () => this.updatePositionState());
-    this.audio.addEventListener('ended', () => emit('onEnded'));
+    this.audio.addEventListener('seeked', () => {
+      if (!this._unlocking) this.updatePositionState();
+    });
+    this.audio.addEventListener('ended', () => {
+      if (!this._unlocking) emit('onEnded');
+    });
     this.audio.addEventListener('error', () => {
+      if (this._unlocking) return;
       // hls.js owns media errors while attached to the element and reports its
       // own fatal errors; letting the raw element error through would double-fire
       // onError and burn a retry budget twice.
@@ -66,15 +94,62 @@ export class Player {
     });
   }
 
-  /** Call synchronously inside a user gesture so iOS unlocks playback. */
+  /**
+   * Call synchronously inside a user gesture so iOS unlocks playback.
+   * iOS refuses a later programmatic play() on an element that never actually
+   * played; calling play() on an empty source rejects without unlocking it.
+   * A tiny silent WAV gives the gesture a real media load to unlock.
+   */
   unlock() {
+    if (this._unlocked || this._unlocking || this.audio.src || this.hls) return;
     try {
-      if (!this.audio.src && !this.hls) {
-        const p = this.audio.play();
-        if (p && p.catch) p.catch(() => {});
+      this._unlocking = true;
+      const token = ++this._unlockSeq;
+      this.audio.src = SILENT_WAV;
+      try {
+        this.audio.load();
+      } catch {
+        // ignore
       }
+      const p = this.audio.play();
+      const settle = (ok) => {
+        if (token !== this._unlockSeq) return;
+        if (this._unlockTimer) {
+          clearTimeout(this._unlockTimer);
+          this._unlockTimer = null;
+        }
+        if (ok) {
+          this._unlocked = true;
+          try {
+            this.audio.pause();
+          } catch {
+            // ignore
+          }
+        }
+        // Keep ignoring media events for a beat so the silent pause event does
+        // not flip the UI / MediaSession state while the real track resolves.
+        this._unlockTimer = setTimeout(() => {
+          if (token !== this._unlockSeq) return;
+          this._unlocking = false;
+          this._unlockTimer = null;
+        }, 60);
+      };
+      if (p && typeof p.then === 'function') {
+        p.then(
+          () => settle(true),
+          () => settle(false)
+        );
+      } else {
+        settle(true);
+      }
+      // Some WebKit builds never settle play() for a data URI; do not wedge.
+      this._unlockTimer = setTimeout(() => settle(true), 250);
     } catch {
-      // Some browsers reject play() on an empty source; harmless.
+      this._unlocking = false;
+      if (this._unlockTimer) {
+        clearTimeout(this._unlockTimer);
+        this._unlockTimer = null;
+      }
     }
   }
 
@@ -101,22 +176,24 @@ export class Player {
     }
   }
 
-  setMediaSession(track) {
+  setMediaSession(track, liked = false) {
     if (!('mediaSession' in navigator)) return;
     try {
       const artwork = [];
       if (track && track.cover) {
         artwork.push({ src: track.cover, sizes: '500x500', type: 'image/jpeg' });
       }
+      const album = (track && track.album) || (liked ? '♥ В избранном' : '');
       navigator.mediaSession.metadata = new window.MediaMetadata({
         title: (track && track.title) || 'VK Music Uncensored',
         artist: (track && track.artist) || '',
-        album: (track && track.album) || '',
+        album,
         artwork,
       });
     } catch {
       // MediaMetadata may be missing on older WebKit.
     }
+    this.setupMediaSession();
   }
 
   _setPlaybackState(state) {
@@ -161,6 +238,10 @@ export class Player {
     safe('pause', () => this.pause());
     safe('nexttrack', () => h.onNext && h.onNext());
     safe('previoustrack', () => h.onPrev && h.onPrev());
+    // Non-standard like/favorite actions: browsers that expose a lock-screen
+    // favourite button route it here; unsupported ones throw and are ignored.
+    safe('like', () => h.onLike && h.onLike());
+    safe('favorite', () => h.onLike && h.onLike());
     safe('seekto', (d) => {
       if (d && Number.isFinite(d.seekTime)) this.seek(d.seekTime);
     });
@@ -192,14 +273,22 @@ export class Player {
    * @param {{url:string, protocol?:string}} stream
    * @param {object} track
    */
-  load(stream, track, { autoplay = true } = {}) {
+  load(stream, track, { autoplay = true, liked = false } = {}) {
     this._loadSeq++;
     const seq = this._loadSeq;
+    // Cancel a silent unlock tick before the real source replaces it: its
+    // delayed settle must never pause the new stream.
+    this._unlockSeq++;
+    this._unlocking = false;
+    if (this._unlockTimer) {
+      clearTimeout(this._unlockTimer);
+      this._unlockTimer = null;
+    }
     this.destroyHls();
     const url = String((stream && stream.url) || '');
     this._currentUrl = url;
     this._wantPlay = autoplay;
-    this.setMediaSession(track);
+    this.setMediaSession(track, liked);
 
     if (!url) {
       if (this.handlers.onError) this.handlers.onError(new Error('пустой URL потока'));
@@ -290,6 +379,12 @@ export class Player {
 
   stop() {
     this._wantPlay = false;
+    this._unlockSeq++;
+    this._unlocking = false;
+    if (this._unlockTimer) {
+      clearTimeout(this._unlockTimer);
+      this._unlockTimer = null;
+    }
     this.destroyHls();
     this.audio.pause();
     this.audio.removeAttribute('src');

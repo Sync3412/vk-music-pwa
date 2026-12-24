@@ -44,12 +44,16 @@ Object.defineProperty(globalThis, 'navigator', {
 try {
   let next = 0;
   let prev = 0;
+  let likes = 0;
   const player = new Player({
     onNext: () => {
       next++;
     },
     onPrev: () => {
       prev++;
+    },
+    onLike: () => {
+      likes++;
     },
   });
   player.setupMediaSession();
@@ -81,6 +85,29 @@ try {
   player.audio.duration = 200;
   actions.seekto({ seekTime: 42 });
   assert.equal(player.audio.currentTime, 42);
+
+  // Like-equivalent lock-screen actions route to the favorite toggle.
+  assert.equal(typeof actions.like, 'function');
+  assert.equal(typeof actions.favorite, 'function');
+  actions.like();
+  actions.favorite();
+  assert.equal(likes, 2);
+
+  // iOS unlock plays a tiny real media source inside the gesture instead of
+  // calling play() on an empty element (which WebKit rejects without unlocking).
+  const unlocker = new Player({});
+  unlocker.unlock();
+  assert.match(String(unlocker.audio.src), /^data:audio\/wav;base64,/);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(unlocker._unlocked, true);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(unlocker._unlocking, false);
+  const silentUrl = unlocker.audio.src;
+  unlocker.load({ url: 'https://proxy.test/stream', protocol: 'http' }, { title: 'T' });
+  assert.equal(unlocker.audio.src, 'https://proxy.test/stream');
+  assert.notEqual(unlocker.audio.src, silentUrl);
+  assert.equal(unlocker._unlocking, false);
 } finally {
   Object.defineProperty(globalThis, 'Audio', { value: originalAudio, configurable: true });
   if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
