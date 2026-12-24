@@ -1084,6 +1084,112 @@ function ytAudioRank(format) {
   return 0;
 }
 
+function ytExtractJsonAfter(html, marker) {
+  const idx = String(html || '').indexOf(marker);
+  if (idx < 0) return null;
+  let i = idx + marker.length;
+  while (i < html.length && /\s/.test(html[i])) i++;
+  if (html[i] !== '{') return null;
+  const start = i;
+  let depth = 0;
+  let inStr = false;
+  let esc = false;
+  for (; i < html.length; i++) {
+    const ch = html[i];
+    if (inStr) {
+      if (esc) esc = false;
+      else if (ch === '\\') esc = true;
+      else if (ch === '"') inStr = false;
+    } else if (ch === '"') {
+      inStr = true;
+    } else if (ch === '{') {
+      depth++;
+    } else if (ch === '}') {
+      depth--;
+      if (depth === 0) {
+        try {
+          return JSON.parse(html.slice(start, i + 1));
+        } catch {
+          return null;
+        }
+      }
+    }
+  }
+  return null;
+}
+
+function ytRankedAudioFormats(data, excluded) {
+  const streaming = (data && data.streamingData) || {};
+  const formats = [
+    ...(Array.isArray(streaming.adaptiveFormats) ? streaming.adaptiveFormats : []),
+    ...(Array.isArray(streaming.formats) ? streaming.formats : []),
+  ];
+  return formats
+    .filter(
+      (f) =>
+        f &&
+        typeof f.url === 'string' &&
+        f.url.startsWith('https://') &&
+        !excluded.has(f.url) &&
+        ytAudioRank(f) > 0
+    )
+    .sort((a, b) => ytAudioRank(b) - ytAudioRank(a));
+}
+
+function ytCacheAudio(videoId, format, profile, ua) {
+  let expiresAt = Date.now() + 25 * 60 * 1000;
+  try {
+    const expire = Number(new URL(format.url).searchParams.get('expire')) * 1000;
+    if (Number.isFinite(expire) && expire > Date.now()) {
+      expiresAt = Math.min(expire - 60000, Date.now() + 25 * 60 * 1000);
+    }
+  } catch {
+    // Keep conservative TTL for unusual URLs.
+  }
+  const entry = {
+    url: format.url,
+    mimeType: String(format.mimeType || 'audio/mp4'),
+    ua,
+    profile,
+    itag: format.itag,
+    expiresAt,
+  };
+  ytAudioCache.set(videoId, entry);
+  if (ytAudioCache.size > 128) ytAudioCache.delete(ytAudioCache.keys().next().value);
+  return entry;
+}
+
+// InnerTube player calls from Cloudflare egress can be bot-checked across every
+// client profile at once. The public watch page still exposes
+// ytInitialPlayerResponse with direct googlevideo audio formats, so it is the
+// last resolver fallback before giving up.
+async function ytResolveAudioHtml(videoId, excluded = new Set()) {
+  const res = await fetchWithTimeout(
+    `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&bpctr=9999999999&has_verified=1`,
+    {
+      headers: {
+        'user-agent': YT_CHROME_UA,
+        'accept-language': 'ru-RU,ru;q=0.9,en;q=0.8',
+      },
+    },
+    12000
+  );
+  if (!res.ok) {
+    if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+    throw new Error(`HTML HTTP ${res.status}`);
+  }
+  const data = ytExtractJsonAfter(await res.text(), 'ytInitialPlayerResponse =');
+  if (!data) throw new Error('HTML: нет ytInitialPlayerResponse');
+  const status = String((data.playabilityStatus && data.playabilityStatus.status) || '');
+  if (status !== 'OK') {
+    const reason = (data.playabilityStatus && data.playabilityStatus.reason) || '';
+    throw new Error(`HTML: ${status || 'no status'} ${reason}`.trim());
+  }
+  const ranked = ytRankedAudioFormats(data, excluded);
+  if (!ranked.length) throw new Error('HTML: нет прямого аудио-потока');
+  return ytCacheAudio(videoId, ranked[0], 'HTML', YT_CHROME_UA);
+}
+
 const YT_PROFILE_ROUNDS = 2;
 
 async function ytResolveAudio(videoId, { excludeUrls = null } = {}) {
@@ -1176,6 +1282,11 @@ async function ytResolveAudio(videoId, { excludeUrls = null } = {}) {
       }
     }
     if (hardRejected >= profiles.length) break;
+  }
+  try {
+    return await ytResolveAudioHtml(videoId, excluded);
+  } catch (e) {
+    errors.push(`HTML: ${e && e.message ? e.message : e}`);
   }
   const err = new Error(`YouTube: не удалось получить аудио (${errors.slice(-8).join('; ')})`);
   err.status = 502;
