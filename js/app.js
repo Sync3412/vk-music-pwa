@@ -63,7 +63,8 @@ let searchResults = [];
 let catalogView = { playlistId: null };
 let catalogTracks = [];
 let currentStreamProvider = '';
-let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, resolveTries: 0, triedFallback: false, active: false };
+let currentStreamEmbed = false;
+let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, resolveTries: 0, triedFallback: false, embedFailed: false, active: false };
 let searchSeq = 0;
 let searchDebounce = null;
 let lastSearchQuery = '';
@@ -226,11 +227,17 @@ function trackFromSearch(r) {
  */
 async function getStream(track, { skip = [] } = {}) {
   const preferredSource = isOnlineTrack(track) ? '' : Store.getSourcePref(state, track.id) || '';
+  // YouTube direct extraction from the Cloudflare proxy is usually bot-checked
+  // and takes several seconds to fail; do not stall the embed fallback on it.
+  const probe = (stream) =>
+    probeStream(stream, {
+      timeoutMs: /\/yt\/stream(?:\?|$)/.test(String((stream && stream.url) || '')) ? 2200 : 8000,
+    });
   const resolved = await resolveTrackStream(api, track, {
     sourceMap: state.sourceMap,
     preferredSource,
     skip,
-    probe: probeStream,
+    probe,
   });
   if (!isOnlineTrack(track) && !resolved.fromSourceMap && resolved.provider && resolved.providerId) {
     const prev = state.sourceMap[track.id];
@@ -263,7 +270,9 @@ function failPlayback(message) {
   syncPlayBtn();
   $('pArtist').textContent = 'Не удалось запустить';
   $('npArtist').textContent = 'Не удалось запустить';
-  toast('Не удалось запустить: ' + message, 4200);
+  const text = String(message || '').replace(/\s+/g, ' ').trim();
+  const short = text.length > 220 ? text.slice(0, 217) + '…' : text;
+  toast('Не удалось запустить: ' + short, 4200);
 }
 
 async function startStream(track, token, { skip = [], delayMs = 0 } = {}) {
@@ -282,6 +291,7 @@ async function startStream(track, token, { skip = [], delayMs = 0 } = {}) {
       playbackRetry.triedFallback = false;
     }
     currentStreamProvider = stream.provider || '';
+    currentStreamEmbed = !!stream.embed;
     loading = false;
     streamLoaded = true;
     updatePlayerBar(track, { isLoading: false });
@@ -310,15 +320,20 @@ async function handleResolveFailure(track, token, error) {
   if (playbackRetry.active) return;
   const errMsg = error && error.message ? error.message : String(error || 'не удалось получить поток');
   if (isOnlineTrack(track)) {
-    if (playbackRetry.errors >= MAX_ONLINE_RETRIES) {
+    // A failed embed already got its one cross-provider retry in
+    // handlePlaybackError; do not loop back into it.
+    const maxErrors = playbackRetry.embedFailed ? 1 : MAX_ONLINE_RETRIES;
+    if (playbackRetry.errors >= maxErrors) {
       failPlayback(errMsg);
       return;
     }
     playbackRetry.errors++;
     // The resolver already fell back to the other provider when the direct
     // candidate failed its probe; a repeat covers transient proxy blips.
+    // If the YouTube embed itself failed, never route back into it.
+    const skip = playbackRetry.embedFailed && track.source === 'youtube' ? ['youtube'] : [];
     await retryPlayback(track, token, {
-      skip: [],
+      skip,
       delayMs: 180,
       message: 'Поток не открылся — пробую ещё раз…',
     });
@@ -326,13 +341,15 @@ async function handleResolveFailure(track, token, error) {
   }
   // The resolver already walked sourceMap -> SoundCloud -> YouTube and probed
   // every candidate. A full-chain repeat covers transient proxy/Worker blips.
-  if (playbackRetry.resolveTries >= MAX_RESOLVE_ROUNDS) {
+  // A failed embed already triggered the skip-YouTube retry above.
+  const maxResolve = playbackRetry.embedFailed ? 0 : MAX_RESOLVE_ROUNDS;
+  if (playbackRetry.resolveTries >= maxResolve) {
     failPlayback(errMsg);
     return;
   }
   playbackRetry.resolveTries++;
   await retryPlayback(track, token, {
-    skip: [],
+    skip: playbackRetry.embedFailed ? ['youtube'] : [],
     delayMs: 350 * playbackRetry.resolveTries,
     message: 'Не открылось — пробую ещё раз…',
   });
@@ -348,8 +365,10 @@ function handlePlaybackError(err) {
   const track = currentTrack;
   if (!track || playbackRetry.token !== playToken || playbackRetry.active) return;
   const errMsg = err && err.message ? err.message : String(err || 'ошибка потока');
+  if (currentStreamEmbed) playbackRetry.embedFailed = true;
   if (isOnlineTrack(track)) {
-    if (playbackRetry.errors >= MAX_ONLINE_RETRIES) {
+    const maxErrors = playbackRetry.embedFailed ? 2 : MAX_ONLINE_RETRIES;
+    if (playbackRetry.errors >= maxErrors) {
       failPlayback(errMsg);
       return;
     }
@@ -357,8 +376,8 @@ function handlePlaybackError(err) {
     const failed = currentStreamProvider || track.source;
     // First playback failure: switch provider (YouTube <-> SoundCloud via the
     // resolver's cross-provider fallback). Later failures retry round-robin
-    // until the budget runs out.
-    const skip = !playbackRetry.triedFallback && failed ? [failed] : [];
+    // until the budget runs out. A dead embed always skips YouTube afterwards.
+    const skip = (currentStreamEmbed || !playbackRetry.triedFallback) && failed ? [failed] : [];
     if (skip.length) playbackRetry.triedFallback = true;
     retryPlayback(track, playToken, {
       skip,
@@ -378,7 +397,8 @@ function handlePlaybackError(err) {
   // unusable; retrying the same SoundCloud manifest just burns seconds, so jump
   // straight to YouTube like the Windows fallback chain.
   const iosHlsFail = player.isIOS && currentStreamProvider === 'soundcloud';
-  if (!iosHlsFail && playbackRetry.sameAttempts < MAX_SAME_SOURCE_RETRIES) {
+  // A failed YouTube embed is not transient; go straight to the other source.
+  if (!currentStreamEmbed && !iosHlsFail && playbackRetry.sameAttempts < MAX_SAME_SOURCE_RETRIES) {
     playbackRetry.sameAttempts++;
     playbackRetry.errors++;
     retryPlayback(track, playToken, {
@@ -420,6 +440,7 @@ async function playQueue(index, { userGesture = false } = {}) {
   const track = queue.tracks[index];
   currentTrack = track;
   currentStreamProvider = '';
+  currentStreamEmbed = false;
   streamLoaded = false;
   playbackRetry = {
     trackId: track.id,
@@ -428,6 +449,7 @@ async function playQueue(index, { userGesture = false } = {}) {
     errors: 0,
     resolveTries: 0,
     triedFallback: false,
+    embedFailed: false,
     active: false,
   };
 
@@ -445,6 +467,7 @@ async function playQueue(index, { userGesture = false } = {}) {
     // Prefetched stream loads synchronously inside the tap: play() stays in
     // the user gesture, which is what iOS needs.
     currentStreamProvider = ready.provider || '';
+    currentStreamEmbed = !!ready.embed;
     streamLoaded = true;
     updatePlayerBar(track, { isLoading: false });
     renderWave();
@@ -580,7 +603,7 @@ function renderWave() {
   const list = queue.kind === 'wave' && queue.tracks.length ? queue.tracks : waveQueue;
   $('waveList').innerHTML = list
     .map((t, i) => {
-      const cur = queue.kind === 'wave' && i === queue.index;
+      const cur = queue.kind === 'wave' && !!currentTrack && i === queue.index;
       return rowHtml(t, i, { current: cur, durationSec: (t.durationMs || 0) / 1000 });
     })
     .join('');
@@ -672,7 +695,7 @@ function coverHtml(cover, cls = '') {
   return `<div class="cover ${cls}">\u266A</div>`;
 }
 
-function rowHtml(track, idx, { current = false, durationSec = null, cover = null, showSource = false } = {}) {
+function rowHtml(track, idx, { current = false, durationSec = null, cover = null, showSource = false, deletable = false } = {}) {
   const dur = durationSec !== null ? durationSec : (track.durationMs || 0) / 1000;
   const fav = Store.isFavorite(state, track.id);
   const sourceTag =
@@ -681,6 +704,9 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
       : showSource && track.source === 'soundcloud'
         ? '<span class="src-pill sc">SC</span>'
         : '';
+  const delBtn = deletable
+    ? `<button class="icon-btn del" data-act="del" data-idx="${idx}" aria-label="Удалить трек" title="Удалить трек"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2zM6 9h12l-1 12H7L6 9zm4 2h1.5v8H10zm3 0h1.5v8H13z"/></svg></button>`
+    : '';
   return `<div class="row-item${current ? ' current' : ''}" data-idx="${idx}" data-track-id="${esc(track.id)}">
     ${coverHtml(cover !== null ? cover : track.cover)}
     <div class="meta">
@@ -688,6 +714,7 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
       <div class="t-sub">${sourceTag}${esc(track.artist || '')}</div>
     </div>
     ${dur > 0 ? `<div class="t-dur">${fmtTime(dur)}</div>` : ''}
+    ${delBtn}
     <button class="icon-btn${fav ? ' fav' : ''}" data-act="fav" data-idx="${idx}" aria-label="В избранное">${fav ? '\u2665' : '\u2661'}</button>
   </div>`;
 }
@@ -895,8 +922,12 @@ function renderCatalog() {
     catalogTracks = playlistTracks(pl);
     const cover = pl.cover || catalogTracks[0]?.cover || '';
     const rows = catalogTracks
-      .map((t, i) => rowHtml(t, i, { showSource: isOnlineTrack(t) }))
+      .map((t, i) => rowHtml(t, i, { showSource: isOnlineTrack(t), deletable: true }))
       .join('');
+    const delPlBtn =
+      pl.id !== '_fav'
+        ? `<button class="btn ghost danger" data-act="delPlaylist" data-playlist="${esc(pl.id)}">Удалить плейлист</button>`
+        : '';
     root.innerHTML = `
       <button class="back-btn" data-act="back" aria-label="Назад">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 5.5 9 12l6.5 6.5-1.4 1.4L6.2 12l7.9-7.9z"/></svg>
@@ -907,7 +938,10 @@ function renderCatalog() {
         <div class="playlist-hero-meta">
           <div class="playlist-hero-title">${esc(pl.title)}</div>
           <div class="t-sub">${catalogTracks.length} треков${pl.source === 'yandex' ? ' · Яндекс' : pl.source === 'vk' ? ' · VK' : ''}</div>
-          <button class="btn primary" data-act="playAll" ${catalogTracks.length ? '' : 'disabled'}>\u25B6 Играть всё</button>
+          <div class="playlist-hero-actions">
+            <button class="btn primary" data-act="playAll" ${catalogTracks.length ? '' : 'disabled'}>\u25B6 Играть всё</button>
+            ${delPlBtn}
+          </div>
         </div>
       </div>
       <div class="list" id="catalogTracks">${rows || '<div class="empty">В плейлисте нет треков</div>'}</div>`;
@@ -933,10 +967,15 @@ function renderCatalog() {
         .map((p) => {
           const tracks = playlistTracks(p);
           const cover = p.cover || tracks[0]?.cover || '';
+          const delBtn =
+            p.id !== '_fav'
+              ? `<button class="playlist-del" type="button" data-act="delPlaylist" data-playlist="${esc(p.id)}" aria-label="Удалить плейлист" title="Удалить плейлист"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2zM6 9h12l-1 12H7L6 9zm4 2h1.5v8H10zm3 0h1.5v8H13z"/></svg></button>`
+              : '';
           return `<div class="playlist-card" role="button" tabindex="0" data-playlist="${esc(p.id)}">
             <div class="playlist-cover-wrap">
               ${coverHtml(cover, 'playlist-cover')}
               <span class="playlist-play" aria-hidden="true">\u25B6</span>
+              ${delBtn}
             </div>
             <div class="t-title">${esc(p.title)}</div>
             <div class="t-sub">${tracks.length} треков${p.source === 'yandex' ? ' · Яндекс' : p.source === 'vk' ? ' · VK' : ''}</div>
@@ -975,6 +1014,87 @@ function toggleFavTrack(track, { silent = false } = {}) {
     updateNowPlayingUI();
     if (currentTrack.id === track.id) setMediaMeta(currentTrack);
   }
+}
+
+/* ------------------------------------------------------------------ */
+/*  Deleting imported tracks / playlists                               */
+/* ------------------------------------------------------------------ */
+function detachTrack(trackId) {
+  if (!trackId) return;
+  const curId = currentTrack && currentTrack.id;
+  const wasCurrent = curId === trackId;
+  const qi = queue.tracks.findIndex((t) => t && t.id === trackId);
+  if (qi >= 0) {
+    const wasIndex = queue.index;
+    queue.tracks.splice(qi, 1);
+    if (wasIndex === qi) queue.index = Math.max(-1, qi - 1);
+    else if (qi < wasIndex) queue.index--;
+    if (queue.index >= queue.tracks.length) queue.index = queue.tracks.length - 1;
+    if (!queue.tracks.length && queue.kind === 'wave') {
+      queue = { tracks: [], index: -1, kind: 'search' };
+    }
+  }
+  if (waveQueue.some((t) => t && t.id === trackId)) {
+    waveQueue = waveQueue.filter((t) => t && t.id !== trackId);
+  }
+  if (prefetch.trackId === trackId) prefetch = { trackId: '', stream: null };
+  if (wasCurrent) {
+    playToken++;
+    loading = false;
+    streamLoaded = false;
+    currentStreamProvider = '';
+    currentStreamEmbed = false;
+    currentTrack = null;
+    player.stop();
+    player.setMediaSession(null, false);
+    $('pTitle').textContent = 'Ничего не играет';
+    $('pArtist').textContent = 'Выбери трек';
+    syncPlayBtn();
+    updateNowPlayingUI();
+    highlightCurrent();
+  }
+}
+
+function refreshLibraryViews() {
+  renderFavorites();
+  renderCatalog();
+  if (queue.kind !== 'wave') buildWavePreview();
+  renderWave();
+  highlightCurrent();
+}
+
+function deleteCatalogTrack(track) {
+  if (!track || !track.id) return;
+  const label = track.artist ? `${track.artist} — ${track.title || 'Без названия'}` : track.title || 'Без названия';
+  if (!window.confirm(`Удалить трек «${label}» из каталога, плейлистов и избранного?`)) return;
+  const existed = Store.deleteTrack(state, track.id);
+  if (!existed) return;
+  persist();
+  detachTrack(track.id);
+  refreshLibraryViews();
+  toast('Трек удалён', 1600);
+}
+
+function deletePlaylistById(playlistId) {
+  if (!playlistId || playlistId === '_fav') return;
+  const pl = getPlaylist(playlistId);
+  if (!pl) return;
+  const count = (pl.trackIds || []).length;
+  const label = pl.title || 'плейлист';
+  const msg = count
+    ? `Удалить плейлист «${label}»? Треки, которых нет в других плейлистах и избранном, тоже удалятся.`
+    : `Удалить плейлист «${label}»?`;
+  if (!window.confirm(msg)) return;
+  const res = Store.deletePlaylist(state, playlistId);
+  if (!res.removed) return;
+  persist();
+  for (const id of res.removedTrackIds) detachTrack(id);
+  if (queue.kind === 'playlist' && queue.playlistId === playlistId) {
+    queue = { tracks: [], index: -1, kind: 'search' };
+  }
+  if (catalogView.playlistId === playlistId) catalogView = { playlistId: null };
+  refreshLibraryViews();
+  toast('Плейлист удалён', 1600);
 }
 
 /* ------------------------------------------------------------------ */
@@ -1430,6 +1550,12 @@ function wireEvents() {
 
   // catalog
   $('catalogRoot').addEventListener('click', (e) => {
+    const delPl = e.target.closest('[data-act="delPlaylist"]');
+    if (delPl) {
+      e.stopPropagation();
+      deletePlaylistById(delPl.dataset.playlist || (catalogView && catalogView.playlistId));
+      return;
+    }
     const plItem = e.target.closest('[data-playlist]');
     if (plItem) {
       openPlaylist(plItem.dataset.playlist);
@@ -1446,10 +1572,15 @@ function wireEvents() {
       if (catalogTracks.length) playCatalogAt(0);
       return;
     }
+    const delBtn = e.target.closest('[data-act="del"]');
     const favBtn = e.target.closest('[data-act="fav"]');
     const row = e.target.closest('.row-item');
     if (row) {
       const idx = Number(row.dataset.idx);
+      if (delBtn) {
+        deleteCatalogTrack(catalogTracks[idx]);
+        return;
+      }
       if (favBtn) {
         toggleFavTrack(catalogTracks[idx]);
         return;

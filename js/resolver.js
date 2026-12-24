@@ -138,6 +138,19 @@ function sourceLabel(provider) {
   return provider === 'youtube' ? 'YouTube' : 'SoundCloud';
 }
 
+function youtubeEmbedResult(track, providerId, extra = {}) {
+  const id = String(providerId);
+  return {
+    provider: 'youtube',
+    providerId: id,
+    score: extra.score !== undefined ? extra.score : 1,
+    matchTitle: extra.matchTitle !== undefined ? extra.matchTitle : track.title || '',
+    matchArtist: extra.matchArtist !== undefined ? extra.matchArtist : track.artist || '',
+    stream: { url: '', embed: true, videoId: id, provider: 'youtube', providerId: id },
+    fromSourceMap: false,
+  };
+}
+
 async function streamFor(api, provider, providerId) {
   if (provider === 'youtube') {
     return { ...api.ytStream(providerId), provider: 'youtube', providerId };
@@ -244,6 +257,11 @@ export async function resolveTrackStream(
           res.providerErrors = [directError, ...(res.providerErrors || [])];
           return res;
         } catch (fallbackError) {
+          // YouTube rejects datacenter IPs with LOGIN_REQUIRED; the client can
+          // still play the exact video through the embed iframe on its own IP.
+          if (provider === 'youtube' && !skipped.has('youtube')) {
+            return youtubeEmbedResult(track, providerId, { score: 1 });
+          }
           const errors = [directError, ...(fallbackError.providerErrors || [])];
           const err = new Error(fallbackError.message || String(fallbackError));
           err.providerErrors = errors;
@@ -282,11 +300,19 @@ export async function resolveCatalogTrack(
 
   let failedScId = '';
   let failedYtId = '';
+  let cachedYtCandidate = null;
+  let ytEmbedCandidate = null;
 
   if (cached && cached.providerId) {
     const cachedProvider =
       cached.provider === 'youtube' ? 'youtube' : cached.provider === 'soundcloud' ? 'soundcloud' : 'soundcloud';
     const cachedId = String(cached.providerId);
+    const cachedMeta = {
+      score: Number(cached.score) || 1,
+      matchTitle: String(cached.matchTitle || ''),
+      matchArtist: String(cached.matchArtist || ''),
+    };
+    if (cachedProvider === 'youtube') cachedYtCandidate = { providerId: cachedId, ...cachedMeta };
     if (!skipped.has(cachedProvider) && (!forced || cachedProvider === forced)) {
       try {
         const rawStream = await streamFor(api, cachedProvider, cachedId);
@@ -294,9 +320,7 @@ export async function resolveCatalogTrack(
         return {
           provider: cachedProvider,
           providerId: cachedId,
-          score: Number(cached.score) || 1,
-          matchTitle: String(cached.matchTitle || ''),
-          matchArtist: String(cached.matchArtist || ''),
+          ...cachedMeta,
           stream,
           fromSourceMap: true,
         };
@@ -366,6 +390,15 @@ export async function resolveCatalogTrack(
           };
         } catch (e) {
           errors.push(`youtube: ${errorText(e)}`);
+          // Matched the right video but the proxy could not extract a stream
+          // (YouTube bot-checks datacenter IPs). Play it through the embed on
+          // the client's own connection instead of failing the track.
+          ytEmbedCandidate = {
+            providerId,
+            score,
+            matchTitle: best.title || '',
+            matchArtist: best.artist || '',
+          };
         }
       } else {
         errors.push('youtube: нет совпадения');
@@ -373,6 +406,13 @@ export async function resolveCatalogTrack(
     } catch (e) {
       errors.push(`youtube: ${errorText(e)}`);
     }
+  }
+
+  const embedFallback = ytEmbedCandidate || cachedYtCandidate;
+  if (embedFallback && (!forced || forced === 'youtube') && !skipped.has('youtube')) {
+    const res = youtubeEmbedResult(track, embedFallback.providerId, embedFallback);
+    res.providerErrors = errors;
+    return res;
   }
 
   const message = forced

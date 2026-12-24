@@ -410,6 +410,23 @@ svg {
   color: #ff4d7d;
 }
 
+.icon-btn.del {
+  width: 34px;
+  height: 34px;
+  color: #6c768d;
+}
+
+.icon-btn.del svg {
+  width: 18px;
+  height: 18px;
+}
+
+.icon-btn.del:hover,
+.icon-btn.del:active {
+  color: #ff6b6b;
+  background: rgba(255, 77, 77, 0.12);
+}
+
 .src-pill {
   flex: none;
   display: inline-block;
@@ -651,6 +668,17 @@ svg {
   margin-top: 8px;
 }
 
+.playlist-hero-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.playlist-hero-actions .btn {
+  margin-top: 0;
+}
+
 .playlist-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -719,6 +747,39 @@ svg {
   font-size: 13px;
   padding-left: 2px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.35);
+}
+
+.playlist-del {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 2;
+  width: 30px;
+  height: 30px;
+  display: grid;
+  place-items: center;
+  border: none;
+  border-radius: 50%;
+  background: rgba(6, 10, 20, 0.62);
+  -webkit-backdrop-filter: blur(8px);
+  backdrop-filter: blur(8px);
+  color: #fff;
+  cursor: pointer;
+  transition: background 0.15s, transform 0.1s;
+}
+
+.playlist-del svg {
+  width: 16px;
+  height: 16px;
+  fill: currentColor;
+}
+
+.playlist-del:hover {
+  background: rgba(255, 77, 77, 0.86);
+}
+
+.playlist-del:active {
+  transform: scale(0.9);
 }
 
 .playlist-card .t-title {

@@ -205,3 +205,81 @@ export function bumpStats(state, id, field, delta = 1) {
   st[field] = (Number(st[field]) || 0) + delta;
   state.waveStats[id] = st;
 }
+
+/**
+ * Remove a track everywhere: catalog, favorites, every playlist, cached
+ * matches, source preference and wave stats. Online favorites are removed by
+ * id as well so the same call handles search results if needed.
+ */
+export function deleteTrack(state, trackId) {
+  if (!state || !trackId) return false;
+  const id = String(trackId);
+  const online = Array.isArray(state.onlineFavorites) ? state.onlineFavorites : [];
+  const onlineIdx = online.findIndex((t) => t && t.id === id);
+  if (onlineIdx >= 0) {
+    online.splice(onlineIdx, 1);
+    return true;
+  }
+  const existed = !!(state.catalog && state.catalog[id]);
+  if (state.catalog) delete state.catalog[id];
+  if (Array.isArray(state.favorites)) state.favorites = state.favorites.filter((x) => x !== id);
+  if (Array.isArray(state.playlists)) {
+    for (const pl of state.playlists) {
+      if (pl && Array.isArray(pl.trackIds)) {
+        pl.trackIds = pl.trackIds.filter((x) => x !== id);
+      }
+    }
+  }
+  if (state.sourceMap) delete state.sourceMap[id];
+  if (state.sourcePrefs) delete state.sourcePrefs[id];
+  if (state.waveStats) delete state.waveStats[id];
+  return existed;
+}
+
+/**
+ * Delete an imported playlist. Tracks that no longer belong to any other
+ * playlist and are not in favorites are removed from the catalog too.
+ * Returns the removed track ids so the UI can drop them from the queue.
+ */
+export function deletePlaylist(state, playlistId, { removeOrphans = true } = {}) {
+  const empty = { removed: false, removedTrackIds: [] };
+  if (!state || !playlistId || playlistId === '_fav') return empty;
+  const list = Array.isArray(state.playlists) ? state.playlists : [];
+  const idx = list.findIndex((p) => p && p.id === playlistId);
+  if (idx < 0) return empty;
+  const pl = list[idx];
+  const ids = Array.isArray(pl.trackIds) ? pl.trackIds.slice() : [];
+  list.splice(idx, 1);
+  const removedTrackIds = [];
+  if (removeOrphans) {
+    const referenced = new Set();
+    for (const p of list) {
+      for (const id of (p && p.trackIds) || []) referenced.add(id);
+    }
+    for (const id of state.favorites || []) referenced.add(id);
+    for (const id of ids) {
+      if (!referenced.has(id) && state.catalog && state.catalog[id]) {
+        deleteTrack(state, id);
+        removedTrackIds.push(id);
+      }
+    }
+  }
+  return { removed: true, removedTrackIds };
+}
+
+/** Drop catalog tracks that are not referenced by a playlist or favorites. */
+export function pruneUnreferencedTracks(state) {
+  const removed = [];
+  const referenced = new Set();
+  for (const p of state.playlists || []) {
+    for (const id of (p && p.trackIds) || []) referenced.add(id);
+  }
+  for (const id of state.favorites || []) referenced.add(id);
+  for (const id of Object.keys(state.catalog || {})) {
+    if (!referenced.has(id)) {
+      deleteTrack(state, id);
+      removed.push(id);
+    }
+  }
+  return removed;
+}

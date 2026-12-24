@@ -27,6 +27,15 @@ export class Player {
     this._unlocking = false;
     this._unlockSeq = 0;
     this._unlockTimer = null;
+    // Playback mode: 'audio' (HTMLAudioElement/HLS) or 'youtube' (iframe embed
+    // fallback when the proxy's /yt/stream is bot-checked on its egress IP).
+    this._mode = 'audio';
+    this._yt = null;
+    this._volume = 1;
+    this._muted = false;
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('message', (e) => this._handleYtMessage(e));
+    }
 
     const emit = (name, ...args) => {
       const fn = this.handlers[name];
@@ -94,6 +103,351 @@ export class Player {
     });
   }
 
+  /* --- YouTube iframe fallback ------------------------------------------- */
+  /* When the Cloudflare proxy egress gets LOGIN_REQUIRED from YouTube, the
+     stream is resolved client-side through the official embed player, which
+     uses the listener's own IP. Audio control still goes through this class. */
+
+  _emit(name, ...args) {
+    const fn = this.handlers[name];
+    if (typeof fn === 'function') fn(...args);
+  }
+
+  _ensureYtHost() {
+    if (typeof document === 'undefined') return null;
+    let host = document.getElementById('ytEmbedHost');
+    if (!host) {
+      host = document.createElement('div');
+      host.id = 'ytEmbedHost';
+      host.setAttribute('aria-hidden', 'true');
+      // Must stay rendered (not display:none) or mobile browsers refuse to play.
+      host.style.cssText =
+        'position:fixed;right:0;bottom:0;width:2px;height:2px;overflow:hidden;opacity:0.01;pointer-events:none;z-index:-1;border:0;';
+      document.body.appendChild(host);
+    }
+    return host;
+  }
+
+  _postYt(payload) {
+    const yt = this._yt;
+    if (!yt || !yt.frame || !yt.frame.contentWindow) return;
+    try {
+      yt.frame.contentWindow.postMessage(JSON.stringify(payload), 'https://www.youtube.com');
+    } catch {
+      // frame navigated away / not ready
+    }
+  }
+
+  _ytCommand(func, args = []) {
+    const yt = this._yt;
+    if (!yt || !yt.ready) return;
+    this._postYt({ event: 'command', func, args, id: yt.widgetId, channel: 'widget' });
+  }
+
+  _destroyYt() {
+    const yt = this._yt;
+    if (yt) {
+      clearInterval(yt.handshakeTimer);
+      clearTimeout(yt.readyTimeout);
+      clearTimeout(yt.autoplayTimer);
+      clearInterval(yt.tickTimer);
+    }
+    this._yt = null;
+    if (typeof document !== 'undefined') {
+      const host = document.getElementById('ytEmbedHost');
+      if (host) host.innerHTML = '';
+    }
+  }
+
+  _ytCurrentTime() {
+    const yt = this._yt;
+    if (!yt) return 0;
+    if (yt.state === 1) {
+      const t = (Number(yt.baseTime) || 0) + Math.max(0, Date.now() - yt.baseAt) / 1000;
+      return yt.duration > 0 ? Math.min(t, yt.duration) : t;
+    }
+    return Number(yt.time) || 0;
+  }
+
+  _startYtTicker() {
+    const yt = this._yt;
+    if (!yt) return;
+    clearInterval(yt.tickTimer);
+    yt.tickTimer = setInterval(() => {
+      if (this._yt !== yt || yt.state !== 1) return;
+      const t = this._ytCurrentTime();
+      yt.time = t;
+      this._emit('onTime', t, yt.duration);
+      const now = Date.now();
+      if (now - (yt.lastPosAt || 0) >= 900) {
+        yt.lastPosAt = now;
+        this.updatePositionState();
+      }
+    }, 250);
+  }
+
+  _stopYtTicker() {
+    const yt = this._yt;
+    if (yt && yt.tickTimer) {
+      clearInterval(yt.tickTimer);
+      yt.tickTimer = null;
+    }
+  }
+
+  _applyYtState(next) {
+    const yt = this._yt;
+    if (!yt) return;
+    const prev = yt.state;
+    if (prev === 1 && next !== 1) {
+      // Freeze the interpolated clock before leaving playing state.
+      yt.time = this._ytCurrentTime();
+      yt.baseTime = yt.time;
+    }
+    if (next === 1 || next === 2 || next === 0) clearTimeout(yt.autoplayTimer);
+    yt.state = next;
+    if (next === 1) {
+      yt.baseTime = Number(yt.time) || 0;
+      yt.baseAt = Date.now();
+      if (prev !== 1) {
+        this._setPlaybackState('playing');
+        this._emit('onWaiting', false);
+        this._emit('onPlay');
+        this.setupMediaSession();
+      }
+      this._startYtTicker();
+    } else if (next === 2) {
+      this._stopYtTicker();
+      if (prev !== 2) {
+        this._emit('onWaiting', false);
+        this._setPlaybackState('paused');
+        this._emit('onPause');
+      }
+    } else if (next === 0) {
+      this._stopYtTicker();
+      yt.wantPlay = false;
+      if (!yt.endedFired) {
+        yt.endedFired = true;
+        this._emit('onWaiting', false);
+        this._emit('onEnded');
+      }
+    } else if (next === 3) {
+      this._emit('onWaiting', true);
+    }
+  }
+
+  _applyYtInfo(info) {
+    const yt = this._yt;
+    if (!yt || !info || typeof info !== 'object') return;
+    if (typeof info.currentTime === 'number' && Number.isFinite(info.currentTime)) {
+      yt.time = Math.max(0, info.currentTime);
+      yt.baseTime = yt.time;
+      yt.baseAt = Date.now();
+    }
+    if (typeof info.duration === 'number' && Number.isFinite(info.duration) && info.duration > 0) {
+      yt.duration = info.duration;
+      this._emit('onDuration', yt.duration);
+    }
+    if (typeof info.playerState === 'number') {
+      if (info.playerState !== yt.state) this._applyYtState(info.playerState);
+      else if (yt.state === 1) this._emit('onTime', this._ytCurrentTime(), yt.duration);
+    } else if (yt.state === 1) {
+      this._emit('onTime', this._ytCurrentTime(), yt.duration);
+    }
+  }
+
+  _requestYtPlay() {
+    const yt = this._yt;
+    if (!yt || !yt.ready) return;
+    yt.endedFired = false;
+    this._ytCommand('playVideo');
+    clearTimeout(yt.autoplayTimer);
+    yt.autoplayTimer = setTimeout(() => {
+      if (this._yt !== yt) return;
+      if (yt.state === 1 || yt.state === 3) return;
+      // The browser refused unmuted programmatic playback: settle into paused
+      // so the next tap is a real gesture and posts playVideo directly.
+      yt.wantPlay = false;
+      yt.state = 2;
+      this._setPlaybackState('paused');
+      this._emit('onWaiting', false);
+      this._emit('onPause');
+    }, 4000);
+  }
+
+  _onYtReady() {
+    const yt = this._yt;
+    if (!yt || yt.ready) return;
+    yt.ready = true;
+    clearInterval(yt.handshakeTimer);
+    clearTimeout(yt.readyTimeout);
+    this._postYt({ event: 'listening', id: yt.widgetId, channel: 'widget' });
+    this._ytCommand('setVolume', [Math.round(Math.max(0, Math.min(1, yt.volume)) * 100)]);
+    if (yt.muted) this._ytCommand('mute');
+    if (yt.wantPlay) this._requestYtPlay();
+  }
+
+  _emitYtError(message) {
+    const yt = this._yt;
+    if (!yt || yt.errorEmitted) return;
+    yt.errorEmitted = true;
+    clearInterval(yt.handshakeTimer);
+    clearTimeout(yt.readyTimeout);
+    clearTimeout(yt.autoplayTimer);
+    clearInterval(yt.tickTimer);
+    this._emit('onWaiting', false);
+    this._emit('onError', new Error(message));
+  }
+
+  _handleYtMessage(e) {
+    if (this._mode !== 'youtube') return;
+    const yt = this._yt;
+    if (!yt || !yt.frame || !e || e.source !== yt.frame.contentWindow) return;
+    if (e.origin !== 'https://www.youtube.com') return;
+    let data = e.data;
+    if (typeof data === 'string') {
+      try {
+        data = JSON.parse(data);
+      } catch {
+        return;
+      }
+    }
+    if (!data || typeof data !== 'object') return;
+    const ev = data.event;
+    const info = data.info;
+    if (ev === 'onReady' || ev === 'initialDelivery') {
+      this._onYtReady();
+      if (ev === 'initialDelivery') this._applyYtInfo(info);
+      return;
+    }
+    if (ev === 'infoDelivery') {
+      this._applyYtInfo(info);
+      return;
+    }
+    if (ev === 'onStateChange') {
+      this._applyYtState(Number(info));
+      return;
+    }
+    if (ev === 'onError') {
+      const code = Number(info);
+      const msg =
+        code === 101 || code === 150
+          ? 'YouTube запретил встраивание этого видео'
+          : 'Видео недоступно на YouTube';
+      this._emitYtError(msg);
+    }
+  }
+
+  /**
+   * Play a YouTube video through the official embed iframe. Used as the
+   * fallback when the proxy cannot extract a direct audio URL (bot check).
+   */
+  loadYouTube(videoId, track, { autoplay = true, liked = false } = {}) {
+    const id = String(videoId || '').trim();
+    if (!id) {
+      this._emit('onError', new Error('пустой YouTube id'));
+      return;
+    }
+    this._loadSeq++;
+    const seq = this._loadSeq;
+    this._unlockSeq++;
+    this._unlocking = false;
+    if (this._unlockTimer) {
+      clearTimeout(this._unlockTimer);
+      this._unlockTimer = null;
+    }
+    this.destroyHls();
+    this._destroyYt();
+    try {
+      this.audio.pause();
+    } catch {
+      // ignore
+    }
+    this.audio.removeAttribute('src');
+    try {
+      this.audio.load();
+    } catch {
+      // ignore
+    }
+    this._currentUrl = '';
+    this._mode = 'youtube';
+    const host = this._ensureYtHost();
+    if (!host) {
+      this._mode = 'audio';
+      this._emit('onError', new Error('YouTube плеер недоступен'));
+      return;
+    }
+    host.innerHTML = '';
+    const yt = {
+      videoId: id,
+      widgetId: `yt-${Date.now()}-${Math.floor(Math.random() * 1e6)}`,
+      frame: null,
+      ready: false,
+      state: -1,
+      wantPlay: !!autoplay,
+      time: 0,
+      baseTime: 0,
+      baseAt: Date.now(),
+      duration: Number(track && track.durationMs ? track.durationMs / 1000 : 0) || 0,
+      volume: this._volume,
+      muted: this._muted,
+      handshakeTimer: null,
+      readyTimeout: null,
+      autoplayTimer: null,
+      tickTimer: null,
+      endedFired: false,
+      errorEmitted: false,
+      lastPosAt: 0,
+    };
+    this._yt = yt;
+    const frame = document.createElement('iframe');
+    const origin =
+      typeof location !== 'undefined' && location.origin && location.origin !== 'null' ? location.origin : '';
+    const params = new URLSearchParams({
+      enablejsapi: '1',
+      playsinline: '1',
+      controls: '0',
+      disablekb: '1',
+      iv_load_policy: '3',
+      fs: '0',
+      rel: '0',
+      modestbranding: '1',
+      autoplay: '0',
+    });
+    if (origin) {
+      params.set('origin', origin);
+      params.set('widget_referrer', typeof location !== 'undefined' ? location.href : '');
+    }
+    frame.src = `https://www.youtube.com/embed/${encodeURIComponent(id)}?${params.toString()}`;
+    frame.id = yt.widgetId;
+    frame.setAttribute('allow', 'autoplay; encrypted-media; picture-in-picture');
+    frame.setAttribute('referrerpolicy', 'strict-origin-when-cross-origin');
+    frame.setAttribute('frameborder', '0');
+    frame.setAttribute('tabindex', '-1');
+    frame.setAttribute('title', 'YouTube');
+    frame.style.cssText = 'width:100%;height:100%;border:0;';
+    frame.addEventListener('load', () => {
+      if (this._yt !== yt || seq !== this._loadSeq) return;
+      this._postYt({ event: 'listening', id: yt.widgetId, channel: 'widget' });
+    });
+    yt.frame = frame;
+    host.appendChild(frame);
+    this.setMediaSession(track, liked);
+    this._setPlaybackState('none');
+    // The widget stays silent until it hears "listening"; repeat until ready.
+    yt.handshakeTimer = setInterval(() => {
+      if (this._yt !== yt || yt.ready) {
+        clearInterval(yt.handshakeTimer);
+        return;
+      }
+      this._postYt({ event: 'listening', id: yt.widgetId, channel: 'widget' });
+    }, 350);
+    yt.readyTimeout = setTimeout(() => {
+      if (this._yt !== yt || yt.ready) return;
+      this._emitYtError('YouTube не загрузился');
+    }, 15000);
+    this._emit('onWaiting', true);
+  }
+
   /**
    * Call synchronously inside a user gesture so iOS unlocks playback.
    * iOS refuses a later programmatic play() on an element that never actually
@@ -101,6 +455,7 @@ export class Player {
    * A tiny silent WAV gives the gesture a real media load to unlock.
    */
   unlock() {
+    if (this._mode === 'youtube') return;
     if (this._unlocked || this._unlocking || this.audio.src || this.hls) return;
     try {
       this._unlocking = true;
@@ -154,14 +509,17 @@ export class Player {
   }
 
   get paused() {
+    if (this._mode === 'youtube') return !(this._yt && this._yt.state === 1);
     return this.audio.paused;
   }
 
   get currentTime() {
+    if (this._mode === 'youtube') return this._ytCurrentTime();
     return this.audio.currentTime || 0;
   }
 
   get duration() {
+    if (this._mode === 'youtube') return this._yt && this._yt.duration > 0 ? this._yt.duration : 0;
     return Number.isFinite(this.audio.duration) ? this.audio.duration : 0;
   }
 
@@ -207,13 +565,13 @@ export class Player {
 
   updatePositionState() {
     if (!('mediaSession' in navigator) || typeof navigator.mediaSession.setPositionState !== 'function') return;
-    const dur = Number.isFinite(this.audio.duration) ? this.audio.duration : 0;
+    const dur = this.duration;
     if (!(dur > 0)) return;
-    const pos = Math.min(Math.max(0, Number(this.audio.currentTime) || 0), dur);
+    const pos = Math.min(Math.max(0, Number(this.currentTime) || 0), dur);
     try {
       navigator.mediaSession.setPositionState({
         duration: dur,
-        playbackRate: this.audio.playbackRate || 1,
+        playbackRate: this._mode === 'youtube' ? 1 : this.audio.playbackRate || 1,
         position: pos,
       });
     } catch {
@@ -253,6 +611,16 @@ export class Player {
 
   /** Start/resume playback and surface real failures (not gesture aborts). */
   play() {
+    if (this._mode === 'youtube') {
+      const yt = this._yt;
+      if (!yt) return;
+      yt.wantPlay = true;
+      if (yt.ready) {
+        if (yt.state === 0) this._ytCommand('seekTo', [0, true]);
+        this._requestYtPlay();
+      }
+      return;
+    }
     const seq = this._loadSeq;
     try {
       const p = this.audio.play();
@@ -274,6 +642,12 @@ export class Player {
    * @param {object} track
    */
   load(stream, track, { autoplay = true, liked = false } = {}) {
+    if (stream && stream.embed && stream.videoId) {
+      this.loadYouTube(stream.videoId, track, { autoplay, liked });
+      return;
+    }
+    this._destroyYt();
+    this._mode = 'audio';
     this._loadSeq++;
     const seq = this._loadSeq;
     // Cancel a silent unlock tick before the real source replaces it: its
@@ -353,7 +727,7 @@ export class Player {
   }
 
   toggle() {
-    if (this.audio.paused) this.play();
+    if (this.paused) this.play();
     else this.pause();
   }
 
@@ -361,6 +735,17 @@ export class Player {
     if (!Number.isFinite(sec)) return;
     const dur = this.duration;
     const target = Math.max(0, dur ? Math.min(sec, dur) : sec);
+    if (this._mode === 'youtube') {
+      const yt = this._yt;
+      if (!yt) return;
+      yt.time = target;
+      yt.baseTime = target;
+      yt.baseAt = Date.now();
+      this._emit('onTime', target, yt.duration || dur);
+      this._ytCommand('seekTo', [target, true]);
+      this.updatePositionState();
+      return;
+    }
     try {
       this.audio.currentTime = target;
       this.updatePositionState();
@@ -370,10 +755,23 @@ export class Player {
   }
 
   setVolume(v) {
-    this.audio.volume = Math.max(0, Math.min(1, Number(v)));
+    const vol = Math.max(0, Math.min(1, Number(v)));
+    if (!Number.isFinite(vol)) return;
+    this._volume = vol;
+    this.audio.volume = vol;
+    if (this._mode === 'youtube') this._ytCommand('setVolume', [Math.round(vol * 100)]);
   }
 
   pause() {
+    if (this._mode === 'youtube') {
+      const yt = this._yt;
+      if (!yt) return;
+      yt.wantPlay = false;
+      clearTimeout(yt.autoplayTimer);
+      if (yt.ready) this._ytCommand('pauseVideo');
+      if (yt.state !== 2) this._applyYtState(2);
+      return;
+    }
     this.audio.pause();
   }
 
@@ -385,6 +783,8 @@ export class Player {
       clearTimeout(this._unlockTimer);
       this._unlockTimer = null;
     }
+    this._destroyYt();
+    this._mode = 'audio';
     this.destroyHls();
     this.audio.pause();
     this.audio.removeAttribute('src');
