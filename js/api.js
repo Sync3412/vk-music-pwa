@@ -57,6 +57,56 @@ function pickHlsAudioUrl(masterText, masterUrl) {
   }
 }
 
+/**
+ * Route native HLS through the service worker when a relay-capable worker is
+ * controlling this page: AVPlayer sends Range on segments and the Invidious
+ * companion returns an empty 200 for them. The worker relays playlist +
+ * segments from the listener's own IP and answers Range with 206 slices.
+ * During an app update an older shell-only worker can still be in control for
+ * a moment, so ping the controller and wait briefly for the new worker to
+ * claim the page before falling back to the direct playlist.
+ */
+function swAnswersYtHls(worker, timeoutMs = 300) {
+  return new Promise((resolve) => {
+    try {
+      const channel = new MessageChannel();
+      const timer = setTimeout(() => resolve(false), timeoutMs);
+      channel.port1.onmessage = (ev) => {
+        clearTimeout(timer);
+        resolve(!!(ev.data && ev.data.ythls));
+      };
+      worker.postMessage({ type: 'ythls-ping' }, [channel.port2]);
+    } catch {
+      resolve(false);
+    }
+  });
+}
+
+async function ytHlsRelayUrl(upstream) {
+  try {
+    if (
+      typeof location !== 'undefined' &&
+      /^https?:$/.test(location.protocol) &&
+      typeof navigator !== 'undefined' &&
+      navigator.serviceWorker
+    ) {
+      const sw = navigator.serviceWorker;
+      const deadline = Date.now() + 4000;
+      for (;;) {
+        const controller = sw.controller;
+        if (controller && (await swAnswersYtHls(controller, 300))) {
+          return new URL('./ythls.m3u8?u=' + encodeURIComponent(upstream), location.href).toString();
+        }
+        if (Date.now() >= deadline) break;
+        await new Promise((resolve) => setTimeout(resolve, 250));
+      }
+    }
+  } catch {
+    // fall through to the direct playlist
+  }
+  return upstream;
+}
+
 async function parseResponse(res, { allowError = false } = {}) {
   const text = await res.text();
   let data = null;
@@ -472,7 +522,7 @@ export class Api {
           throw err;
         }
         return {
-          url: audioUrl,
+          url: await ytHlsRelayUrl(audioUrl),
           protocol: 'hls',
           mimeType: 'application/vnd.apple.mpegurl',
           alt: 'invidious',

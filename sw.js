@@ -4,7 +4,7 @@
 // Strategy is network-first so a deploy is picked up on the next load instead
 // of being pinned behind a stale cache-first shell (that is how old app.js
 // versions kept running for days). The cache is the offline fallback.
-const CACHE = 'vkmu-pwa-v20';
+const CACHE = 'vkmu-pwa-v21';
 const PRECACHE = [
   './',
   './index.html',
@@ -57,16 +57,195 @@ self.addEventListener('activate', (event) => {
   );
 });
 
+// Lets the page tell a relay-capable worker (this version or newer) from an
+// older shell-only worker that may still control the page during an update.
+self.addEventListener('message', (event) => {
+  if (event.data && event.data.type === 'ythls-ping') {
+    const port = event.ports && event.ports[0];
+    if (port) port.postMessage({ ythls: true });
+  }
+});
+
 function cachePut(request, res) {
   if (!res || !res.ok || res.status === 206) return;
   const copy = res.clone();
   caches.open(CACHE).then((cache) => cache.put(request, copy)).catch(() => {});
 }
 
+/* --- iOS YouTube HLS relay ------------------------------------------------
+   iOS AVPlayer sends HTTP Range requests for HLS segments. The Invidious
+   companion answers a Range request on /videoplayback with an empty 200
+   text/plain, which aborts native playback. These two same-origin routes
+   stay inside the listener's own network: the playlist is rewritten so its
+   segments point here, and segments are fetched whole without Range and
+   served back with proper 206 slices. */
+
+function ytHlsProxyUrl(target) {
+  return new URL('ythls-seg?u=' + encodeURIComponent(target), self.registration.scope).toString();
+}
+
+// The public companion load-balances across several backends and its
+// googlevideo URLs are IP-bound, so a single backend can answer 403/5xx for a
+// moment. Re-issuing the request usually lands on a backend that serves it.
+function ytHlsSegmentCandidates(upstream) {
+  const urls = [upstream];
+  try {
+    const u = new URL(upstream);
+    if (u.hostname === 'yt.chocolatemoo53.com' && u.pathname.includes('videoplayback')) {
+      // Try a couple of concrete companion backends too; the front host
+      // balances between them and a different one often answers 200 when one
+      // backend's googlevideo token is temporarily rejected.
+      for (let i = 1; i <= 3; i++) {
+        const alt = new URL(upstream);
+        alt.hostname = `yt-comp${i}.chocolatemoo53.com`;
+        urls.push(alt.toString());
+      }
+    }
+  } catch {
+    // keep original only
+  }
+  return urls;
+}
+
+async function fetchYtHlsUpstream(upstream, { segment = false } = {}) {
+  const list = segment ? ytHlsSegmentCandidates(upstream) : [upstream, upstream];
+  let last = null;
+  for (let i = 0; i < list.length; i++) {
+    if (i > 0) await new Promise((resolve) => setTimeout(resolve, 120));
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 2500);
+    try {
+      const res = await fetch(list[i], {
+        cache: 'no-store',
+        referrer: self.location.origin + '/',
+        signal: controller.signal,
+      });
+      if (res.ok) return res;
+      last = res;
+      // Only a transient auth/backend failure is worth another backend;
+      // a real 4xx means this segment is gone and should fail closed fast.
+      if (res.status !== 403 && res.status !== 429 && res.status < 500) return res;
+    } catch (err) {
+      last = err;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+  return last;
+}
+
+async function handleYtHlsPlaylist(request, url) {
+  const upstream = url.searchParams.get('u') || '';
+  if (!/^https:\/\//i.test(upstream)) return new Response('bad upstream', { status: 400 });
+  const res = await fetchYtHlsUpstream(upstream);
+  if (!res || res instanceof Error) return new Response('playlist unreachable', { status: 502 });
+
+  if (!res.ok) return new Response('playlist ' + res.status, { status: 502 });
+  const text = await res.text();
+  let base;
+  try {
+    base = new URL(upstream);
+  } catch {
+    return new Response('bad upstream', { status: 400 });
+  }
+  const proxied = (raw) => {
+    try {
+      return ytHlsProxyUrl(new URL(raw, base).toString());
+    } catch {
+      return raw;
+    }
+  };
+  const lines = String(text).split(/\r?\n/).map((line) => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    if (trimmed.startsWith('#')) {
+      return line.replace(/URI="([^"]+)"/g, (m, raw) => 'URI="' + proxied(raw) + '"');
+    }
+    return proxied(trimmed);
+  });
+  const body = new TextEncoder().encode(lines.join('\n'));
+  const headers = {
+    'content-type': 'application/vnd.apple.mpegurl',
+    'accept-ranges': 'bytes',
+    'cache-control': 'no-store',
+    'access-control-allow-origin': '*',
+  };
+  return rangeResponse(request, body, headers);
+}
+
+function rangeResponse(request, buf, headers) {
+  const total = buf.byteLength;
+  const range = request.headers.get('range');
+  if (range) {
+    const m = /^bytes=(\d*)-(\d*)$/i.exec(range.trim());
+    if (m) {
+      let start = m[1] === '' ? null : Number(m[1]);
+      let end = m[2] === '' ? null : Number(m[2]);
+      if (start === null && end !== null) {
+        start = Math.max(0, total - end);
+        end = total - 1;
+      } else {
+        if (start === null) start = 0;
+        if (end === null || end >= total) end = total - 1;
+      }
+      if (!Number.isFinite(start) || !Number.isFinite(end) || start > end || start >= total) {
+        return new Response(null, {
+          status: 416,
+          headers: { ...headers, 'content-range': `bytes */${total}` },
+        });
+      }
+      const slice = buf.slice(start, end + 1);
+      return new Response(request.method === 'HEAD' ? null : slice, {
+        status: 206,
+        headers: {
+          ...headers,
+          'content-range': `bytes ${start}-${end}/${total}`,
+          'content-length': String(slice.byteLength),
+        },
+      });
+    }
+  }
+  return new Response(request.method === 'HEAD' ? null : buf, {
+    status: 200,
+    headers: { ...headers, 'content-length': String(total) },
+  });
+}
+
+async function handleYtHlsSegment(request, url) {
+  const upstream = url.searchParams.get('u') || '';
+  if (!/^https:\/\//i.test(upstream)) return new Response('bad upstream', { status: 400 });
+  const res = await fetchYtHlsUpstream(upstream, { segment: true });
+  if (!res || res instanceof Error) return new Response('segment unreachable', { status: 502 });
+  if (!res.ok) {
+    return new Response(await res.text().catch(() => ''), {
+      status: res.status,
+      headers: { 'content-type': 'text/plain', 'cache-control': 'no-store' },
+    });
+  }
+  const buf = await res.arrayBuffer();
+  const headers = {
+    'content-type': 'video/mp2t',
+    'accept-ranges': 'bytes',
+    'cache-control': 'no-store',
+    'access-control-allow-origin': '*',
+  };
+  return rangeResponse(request, buf, headers);
+}
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
-  if (request.method !== 'GET') return;
   const url = new URL(request.url);
+  if (url.origin === self.location.origin) {
+    if (url.pathname.endsWith('/ythls.m3u8') && (request.method === 'GET' || request.method === 'HEAD')) {
+      event.respondWith(handleYtHlsPlaylist(request, url));
+      return;
+    }
+    if (url.pathname.endsWith('/ythls-seg') && (request.method === 'GET' || request.method === 'HEAD')) {
+      event.respondWith(handleYtHlsSegment(request, url));
+      return;
+    }
+  }
+  if (request.method !== 'GET') return;
   if (url.origin !== self.location.origin) return; // API / CDN / covers: network only
   if (url.pathname.includes('/api/')) return;
   if (request.headers.has('range')) return; // audio byte ranges bypass the cache
