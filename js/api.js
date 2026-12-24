@@ -33,12 +33,25 @@ async function parseResponse(res, { allowError = false } = {}) {
 }
 
 export class Api {
-  /** @param {() => string} getConfiguredProxy */
-  constructor(getConfiguredProxy) {
+  /**
+   * @param {() => string} getConfiguredProxy
+   * @param {(event: string, data?: object) => void} [onLog]
+   */
+  constructor(getConfiguredProxy, onLog = null) {
     this.getConfiguredProxy = getConfiguredProxy;
+    this.onLog = typeof onLog === 'function' ? onLog : null;
     this.vkCookies = null;
     this.activeBase = '';
     this._pendingHealth = null;
+  }
+
+  _log(event, data) {
+    if (!this.onLog) return;
+    try {
+      this.onLog(event, data);
+    } catch {
+      // logging must never break networking
+    }
   }
 
   setVkCookies(cookies) {
@@ -84,6 +97,7 @@ export class Api {
   async _raceHealth(timeoutMs = 4000) {
     const bases = this.candidates();
     if (!bases.length) throw new Error('список прокси пуст');
+    const startedAt = Date.now();
     const controllers = [];
     const startTimers = [];
     const probe = (base, index) =>
@@ -128,9 +142,11 @@ export class Api {
     try {
       const winner = await Promise.any(bases.map((base, i) => probe(base, i)));
       this.activeBase = winner.base;
+      this._log('health:ok', { base: winner.base, ms: Date.now() - startedAt });
       return winner;
     } catch {
       this.activeBase = '';
+      this._log('health:fail', { bases: bases.length, ms: Date.now() - startedAt });
       throw new Error(`прокси не ответил (проверено адресов: ${bases.length})`);
     } finally {
       for (const t of startTimers) clearTimeout(t);
@@ -166,6 +182,7 @@ export class Api {
     const bases = [];
     if (this.activeBase) bases.push(this.activeBase);
     for (const b of this.candidates()) if (!bases.includes(b)) bases.push(b);
+    const route = String(path).split('?')[0];
     let lastError = null;
     for (let i = 0; i < bases.length; i++) {
       const base = bases[i];
@@ -184,6 +201,14 @@ export class Api {
         return data;
       } catch (e) {
         lastError = e;
+        const next = i < bases.length - 1 && e && e.retryable;
+        this._log('request:fail', {
+          base,
+          route,
+          error: e && e.message ? String(e.message).slice(0, 220) : String(e),
+          status: e && e.status,
+          next: !!next,
+        });
         if (this.activeBase === base && e && e.retryable) this.activeBase = '';
         if (!e || !e.retryable || i === bases.length - 1) throw e;
       }

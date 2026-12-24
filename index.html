@@ -24,7 +24,13 @@
         </span>
         <span class="brand-text">VK Music <em>Uncensored</em></span>
       </div>
-      <div id="netDot" class="net-dot" title="Прокси"></div>
+      <div class="top-actions">
+        <button id="quickLogsBtn" class="top-log-btn" type="button" aria-label="Скопировать логи в буфер" title="Скопировать логи в буфер">
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M8 3h9a2 2 0 0 1 2 2v12h-2V5H8V3zm-3 4h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V9a2 2 0 0 1 2-2zm0 2v10h9V9H5z"/></svg>
+          <span>Логи</span>
+        </button>
+        <div id="netDot" class="net-dot" title="Прокси"></div>
+      </div>
     </header>
 
     <main id="view">
@@ -147,6 +153,17 @@
             </div>
           </details>
           <pre id="vkLog" class="log" hidden></pre>
+        </div>
+
+        <div class="card" id="logsCard">
+          <h2>Логи</h2>
+          <p class="hint">Если трек не запускается — нажми «Скопировать логи» и пришли текст в чат. Токены и cookies в логи не попадают.</p>
+          <div class="row wrap">
+            <button id="copyLogsBtn" class="btn primary" type="button">Скопировать логи</button>
+            <button id="refreshLogsBtn" class="btn" type="button">Обновить</button>
+            <button id="clearLogsBtn" class="btn ghost" type="button">Очистить</button>
+          </div>
+          <textarea id="diagLog" class="diag-log" rows="12" readonly spellcheck="false" aria-label="Логи приложения"></textarea>
         </div>
 
         <div class="card">

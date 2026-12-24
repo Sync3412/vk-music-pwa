@@ -5,6 +5,7 @@ import { buildWave } from './wave.js';
 import { Player } from './player.js';
 import { APP_VERSION } from './config.js';
 import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream } from './resolver.js';
+import { logEvent, getLogLines, clearLogs, buildDiagnostics } from './log.js';
 import * as Yandex from './yandex.js';
 import * as Vk from './vk.js';
 
@@ -24,9 +25,111 @@ const ICONS = {
 };
 
 let state = Store.loadState();
-const api = new Api(() => state.config.proxy);
+const api = new Api(
+  () => state.config.proxy,
+  (event, data) => trace('api', event, data)
+);
 const searchInternet = createInternetSearch(api);
 const persist = () => Store.saveState(state);
+
+/* ------------------------------------------------------------------ */
+/*  Diagnostics                                                        */
+/* ------------------------------------------------------------------ */
+function trace(scope, message, data) {
+  logEvent(scope, message, data);
+  const view = document.getElementById('view-settings');
+  if (view && !view.hidden) renderLogs();
+}
+
+function diagMeta() {
+  return {
+    app: `VK Music Uncensored PWA v${APP_VERSION}`,
+    when: new Date().toISOString(),
+    page: typeof location !== 'undefined' ? location.origin + location.pathname : '',
+    online: typeof navigator !== 'undefined' && 'onLine' in navigator ? navigator.onLine : '',
+    standalone:
+      typeof matchMedia === 'function' && matchMedia('(display-mode: standalone)').matches ? 'pwa' : 'browser',
+    proxy: state.config.proxy || 'default',
+    proxyActive: api.activeBase || 'unknown',
+    mode: player.mode || '',
+    playing: currentTrack ? currentTrack.id : '',
+    userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
+  };
+}
+
+function renderLogs() {
+  const box = $('diagLog');
+  if (!box) return;
+  box.value = buildDiagnostics(diagMeta());
+  const wrap = box.closest('.card');
+  box.scrollTop = box.scrollHeight;
+  if (wrap) wrap.scrollTop = wrap.scrollHeight;
+}
+
+async function copyText(text) {
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // clipboard API blocked (non-secure context / permission): fall through
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.select();
+  ta.setSelectionRange(0, text.length);
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  ta.remove();
+  return ok;
+}
+
+async function copyLogs() {
+  renderLogs();
+  const text = $('diagLog') ? $('diagLog').value : buildDiagnostics(diagMeta());
+  const ok = await copyText(text);
+  if (ok) {
+    toast('Логи скопированы — вставь в чат', 2400);
+  } else {
+    toast('Не удалось скопировать автоматически — текст открыт в Настройках, выдели и скопируй', 3600);
+    setTab('settings');
+    const box = $('diagLog');
+    if (box) {
+      box.focus();
+      box.select();
+      box.setSelectionRange(0, box.value.length);
+    }
+  }
+}
+
+function safeStreamUrl(u) {
+  const raw = String(u || '');
+  if (!raw) return '';
+  if (raw.startsWith('data:')) return 'data:';
+  try {
+    const x = new URL(raw, typeof location !== 'undefined' ? location.href : 'http://local/');
+    // Proxy /yt/stream URLs carry only the public video id; keep it for support.
+    if (/\/yt\/stream$/.test(x.pathname)) return `${x.protocol}//${x.host}${x.pathname}?id=${x.searchParams.get('id') || ''}`;
+    // Everything else: origin+path only, so signed CDN query strings never land in logs.
+    return `${x.protocol}//${x.host}${x.pathname}`.slice(0, 180);
+  } catch {
+    return raw.split('?')[0].slice(0, 120);
+  }
+}
+
+function shortErrors(list) {
+  if (!Array.isArray(list) || !list.length) return undefined;
+  return list.slice(0, 4).map((x) => String(x).slice(0, 240));
+}
 
 /* ------------------------------------------------------------------ */
 /*  Toast                                                              */
@@ -40,10 +143,16 @@ function toast(msg, ms = 2600) {
   toastTimer = setTimeout(() => el.classList.remove('show'), ms);
 }
 
+let lastNetLogged = null;
 function setNet(ok) {
   const dot = $('netDot');
   dot.classList.toggle('ok', !!ok);
   dot.classList.toggle('bad', ok === false);
+  const stateKey = ok === true ? 'ok' : ok === false ? 'bad' : 'idle';
+  if (lastNetLogged !== stateKey) {
+    lastNetLogged = stateKey;
+    trace('net', stateKey === 'ok' ? 'online' : stateKey === 'bad' ? 'offline/error' : 'unknown');
+  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -75,13 +184,53 @@ const MAX_RESOLVE_ROUNDS = 2;
 const SEARCH_DEBOUNCE_MS = 320;
 
 const player = new Player({
-  onPlay: () => { loading = false; syncPlayBtn(); },
-  onPause: () => syncPlayBtn(),
-  onWaiting: (w) => { loading = !!w && !!currentTrack; syncPlayBtn(); },
+  onPlay: () => {
+    loading = false;
+    syncPlayBtn();
+    trace('player', 'play', {
+      track: currentTrack ? currentTrack.id : '',
+      mode: player.mode,
+      provider: currentStreamProvider,
+      embed: currentStreamEmbed,
+      time: Number(player.currentTime) || 0,
+      dur: Number(player.duration) || 0,
+    });
+  },
+  onPause: () => {
+    syncPlayBtn();
+    trace('player', 'pause', {
+      track: currentTrack ? currentTrack.id : '',
+      mode: player.mode,
+      provider: currentStreamProvider,
+      embed: currentStreamEmbed,
+    });
+  },
+  onWaiting: (w) => {
+    loading = !!w && !!currentTrack;
+    syncPlayBtn();
+    trace('player', 'waiting', {
+      waiting: !!w,
+      track: currentTrack ? currentTrack.id : '',
+      mode: player.mode,
+      embed: currentStreamEmbed,
+    });
+  },
   onTime: (time, dur) => onTimeUpdate(time, dur),
   onDuration: () => {},
-  onEnded: () => onTrackEnded(),
-  onError: (err) => handlePlaybackError(err),
+  onEnded: () => {
+    trace('player', 'ended', { track: currentTrack ? currentTrack.id : '', embed: currentStreamEmbed });
+    onTrackEnded();
+  },
+  onError: (err) => {
+    trace('player', 'error', {
+      track: currentTrack ? currentTrack.id : '',
+      message: err && err.message ? err.message : String(err),
+      code: err && err.code,
+      mode: player.mode,
+      embed: currentStreamEmbed,
+    });
+    handlePlaybackError(err);
+  },
   onNext: () => manualNext(),
   onPrev: () => manualPrev(),
   onLike: () => { if (currentTrack) toggleFavTrack(currentTrack, { silent: true }); },
@@ -168,6 +317,14 @@ function togglePlayback() {
     toast('Сначала выбери трек');
     return;
   }
+  trace('ui', 'togglePlay', {
+    track: currentTrack.id,
+    paused: player.paused,
+    loading,
+    streamLoaded,
+    mode: player.mode,
+    embed: currentStreamEmbed,
+  });
   // Resolution in flight: there is no source on the element yet, waiting is
   // the only honest action.
   if (loading && !streamLoaded) return;
@@ -227,40 +384,87 @@ function trackFromSearch(r) {
  */
 async function getStream(track, { skip = [] } = {}) {
   const preferredSource = isOnlineTrack(track) ? '' : Store.getSourcePref(state, track.id) || '';
+  const startedAt = Date.now();
+  trace('resolve', 'start', {
+    id: track.id,
+    title: track.title || '',
+    artist: track.artist || '',
+    source: track.source || '',
+    online: isOnlineTrack(track),
+    preferred: preferredSource || 'auto',
+    skip: skip && skip.length ? skip : undefined,
+  });
   // YouTube direct extraction from the Cloudflare proxy is usually bot-checked
   // and takes several seconds to fail; do not stall the embed fallback on it.
-  const probe = (stream) =>
-    probeStream(stream, {
-      timeoutMs: /\/yt\/stream(?:\?|$)/.test(String((stream && stream.url) || '')) ? 2200 : 8000,
-    });
-  const resolved = await resolveTrackStream(api, track, {
-    sourceMap: state.sourceMap,
-    preferredSource,
-    skip,
-    probe,
-  });
-  if (!isOnlineTrack(track) && !resolved.fromSourceMap && resolved.provider && resolved.providerId) {
-    const prev = state.sourceMap[track.id];
-    const entry = {
-      provider: resolved.provider,
-      providerId: resolved.providerId,
-      score: resolved.score,
-      matchTitle: resolved.matchTitle || '',
-      matchArtist: resolved.matchArtist || '',
-      at: Date.now(),
+  const probe = async (stream) => {
+    const probeStarted = Date.now();
+    const info = {
+      url: safeStreamUrl(stream && stream.url),
+      provider: stream && stream.provider,
+      protocol: stream && stream.protocol,
     };
-    if (
-      !prev ||
-      prev.provider !== entry.provider ||
-      String(prev.providerId) !== String(entry.providerId) ||
-      prev.score !== entry.score
-    ) {
-      state.sourceMap[track.id] = entry;
-      persist();
+    try {
+      const out = await probeStream(stream, {
+        timeoutMs: /\/yt\/stream(?:\?|$)/.test(String((stream && stream.url) || '')) ? 2200 : 8000,
+      });
+      trace('probe', 'ok', { ...info, ms: Date.now() - probeStarted });
+      return out;
+    } catch (e) {
+      trace('probe', 'fail', {
+        ...info,
+        ms: Date.now() - probeStarted,
+        error: e && e.message ? e.message : String(e),
+      });
+      throw e;
     }
+  };
+  try {
+    const resolved = await resolveTrackStream(api, track, {
+      sourceMap: state.sourceMap,
+      preferredSource,
+      skip,
+      probe,
+    });
+    if (!isOnlineTrack(track) && !resolved.fromSourceMap && resolved.provider && resolved.providerId) {
+      const prev = state.sourceMap[track.id];
+      const entry = {
+        provider: resolved.provider,
+        providerId: resolved.providerId,
+        score: resolved.score,
+        matchTitle: resolved.matchTitle || '',
+        matchArtist: resolved.matchArtist || '',
+        at: Date.now(),
+      };
+      if (
+        !prev ||
+        prev.provider !== entry.provider ||
+        String(prev.providerId) !== String(entry.providerId) ||
+        prev.score !== entry.score
+      ) {
+        state.sourceMap[track.id] = entry;
+        persist();
+      }
+    }
+    setNet(true);
+    const stream = { ...resolved.stream, provider: resolved.provider, providerId: resolved.providerId };
+    trace('resolve', 'done', {
+      provider: stream.provider || '',
+      providerId: stream.providerId || '',
+      embed: !!stream.embed,
+      fromSourceMap: !!resolved.fromSourceMap,
+      score: resolved.score,
+      ms: Date.now() - startedAt,
+      errors: shortErrors(resolved.providerErrors),
+    });
+    return stream;
+  } catch (e) {
+    trace('resolve', 'FAILED', {
+      ms: Date.now() - startedAt,
+      error: e && e.message ? e.message : String(e),
+      providerErrors: shortErrors(e && e.providerErrors),
+    });
+    throw e;
   }
-  setNet(true);
-  return { ...resolved.stream, provider: resolved.provider, providerId: resolved.providerId };
 }
 
 function failPlayback(message) {
@@ -271,11 +475,27 @@ function failPlayback(message) {
   $('pArtist').textContent = 'Не удалось запустить';
   $('npArtist').textContent = 'Не удалось запустить';
   const text = String(message || '').replace(/\s+/g, ' ').trim();
+  trace('playback', 'FAILED', {
+    track: currentTrack ? currentTrack.id : '',
+    title: currentTrack ? currentTrack.title || '' : '',
+    provider: currentStreamProvider,
+    embed: currentStreamEmbed,
+    mode: player.mode,
+    errors: playbackRetry.errors,
+    resolveTries: playbackRetry.resolveTries,
+    embedFailed: playbackRetry.embedFailed,
+    error: text.slice(0, 320),
+  });
   const short = text.length > 220 ? text.slice(0, 217) + '…' : text;
   toast('Не удалось запустить: ' + short, 4200);
 }
 
 async function startStream(track, token, { skip = [], delayMs = 0 } = {}) {
+  trace('playback', 'startStream', {
+    track: track.id,
+    delayMs: delayMs || undefined,
+    skip: skip && skip.length ? skip : undefined,
+  });
   if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
   if (token !== playToken || currentTrack !== track) return { cancelled: true };
   loading = true;
@@ -295,6 +515,14 @@ async function startStream(track, token, { skip = [], delayMs = 0 } = {}) {
     loading = false;
     streamLoaded = true;
     updatePlayerBar(track, { isLoading: false });
+    trace('playback', 'load', {
+      track: track.id,
+      provider: stream.provider || '',
+      providerId: stream.providerId || '',
+      embed: !!stream.embed,
+      protocol: stream.protocol || '',
+      url: stream.embed ? '' : safeStreamUrl(stream.url),
+    });
     player.load(stream, track, { liked: Store.isFavorite(state, track.id) });
     setMediaMeta(track);
     prefetchNext();
@@ -308,6 +536,12 @@ async function startStream(track, token, { skip = [], delayMs = 0 } = {}) {
 async function retryPlayback(track, token, { skip = [], delayMs = 0, message = '' } = {}) {
   if (playbackRetry.active) return;
   playbackRetry.active = true;
+  trace('playback', 'retry', {
+    track: track.id,
+    skip: skip && skip.length ? skip : undefined,
+    delayMs,
+    message: message || undefined,
+  });
   if (message) toast(message, 1400);
   const res = await startStream(track, token, { skip, delayMs });
   playbackRetry.active = false;
@@ -319,6 +553,13 @@ async function handleResolveFailure(track, token, error) {
   if (token !== playToken || currentTrack !== track) return;
   if (playbackRetry.active) return;
   const errMsg = error && error.message ? error.message : String(error || 'не удалось получить поток');
+  trace('playback', 'resolve-failed', {
+    track: track.id,
+    error: errMsg.slice(0, 260),
+    errors: playbackRetry.errors,
+    resolveTries: playbackRetry.resolveTries,
+    embedFailed: playbackRetry.embedFailed,
+  });
   if (isOnlineTrack(track)) {
     // A failed embed already got its one cross-provider retry in
     // handlePlaybackError; do not loop back into it.
@@ -359,12 +600,24 @@ function handlePlaybackError(err) {
   if (err && err.name === 'NotAllowedError') {
     loading = false;
     syncPlayBtn();
+    trace('player', 'gesture-required', { message: err.message || 'NotAllowedError' });
     toast('Нажми Play ещё раз — iOS требует жест', 2600);
     return;
   }
   const track = currentTrack;
   if (!track || playbackRetry.token !== playToken || playbackRetry.active) return;
   const errMsg = err && err.message ? err.message : String(err || 'ошибка потока');
+  trace('playback', 'error', {
+    track: track.id,
+    error: errMsg.slice(0, 260),
+    code: err && err.code,
+    provider: currentStreamProvider,
+    embed: currentStreamEmbed,
+    mode: player.mode,
+    errors: playbackRetry.errors,
+    sameAttempts: playbackRetry.sameAttempts,
+    resolveTries: playbackRetry.resolveTries,
+  });
   if (currentStreamEmbed) playbackRetry.embedFailed = true;
   if (isOnlineTrack(track)) {
     const maxErrors = playbackRetry.embedFailed ? 2 : MAX_ONLINE_RETRIES;
@@ -424,11 +677,19 @@ function prefetchNext() {
   if (!next || next.id === (currentTrack && currentTrack.id)) return;
   if (prefetch.trackId === next.id) return;
   prefetch = { trackId: next.id, stream: null };
+  trace('prefetch', 'start', { track: next.id, title: next.title || '' });
   getStream(next)
     .then((stream) => {
-      if (prefetch.trackId === next.id) prefetch.stream = stream;
+      if (prefetch.trackId === next.id) {
+        prefetch.stream = stream;
+        trace('prefetch', 'ready', { track: next.id, provider: stream.provider || '', embed: !!stream.embed });
+      }
     })
-    .catch(() => {
+    .catch((e) => {
+      trace('prefetch', 'failed', {
+        track: next.id,
+        error: e && e.message ? e.message : String(e),
+      });
       if (prefetch.trackId === next.id) prefetch = { trackId: '', stream: null };
     });
 }
@@ -462,6 +723,14 @@ async function playQueue(index, { userGesture = false } = {}) {
 
   const ready = prefetch.trackId === track.id && prefetch.stream ? prefetch.stream : null;
   prefetch = { trackId: '', stream: null };
+  trace('playback', 'queue', {
+    index,
+    kind: queue.kind,
+    track: track.id,
+    title: track.title || '',
+    artist: track.artist || '',
+    fromPrefetch: !!ready,
+  });
 
   if (ready) {
     // Prefetched stream loads synchronously inside the tap: play() stays in
@@ -471,6 +740,15 @@ async function playQueue(index, { userGesture = false } = {}) {
     streamLoaded = true;
     updatePlayerBar(track, { isLoading: false });
     renderWave();
+    trace('playback', 'load', {
+      track: track.id,
+      provider: ready.provider || '',
+      providerId: ready.providerId || '',
+      embed: !!ready.embed,
+      protocol: ready.protocol || '',
+      url: ready.embed ? '' : safeStreamUrl(ready.url),
+      fromPrefetch: true,
+    });
     player.load(ready, track, { liked: Store.isFavorite(state, track.id) });
     setMediaMeta(track);
     prefetchNext();
@@ -759,11 +1037,16 @@ function applySearchView({ query, soundcloud = [], youtube = [], errors = {}, ca
     if (!currentTrack && searchResults[0] && prefetch.trackId !== searchResults[0].id) {
       const first = searchResults[0];
       prefetch = { trackId: first.id, stream: null };
+      trace('prefetch', 'warm', { track: first.id, title: first.title || '', source: first.source || '' });
       getStream(first)
         .then((stream) => {
           if (prefetch.trackId === first.id) prefetch.stream = stream;
         })
-        .catch(() => {
+        .catch((e) => {
+          trace('prefetch', 'warm-failed', {
+            track: first.id,
+            error: e && e.message ? e.message : String(e),
+          });
           if (prefetch.trackId === first.id) prefetch = { trackId: '', stream: null };
         });
     }
@@ -801,10 +1084,19 @@ async function runSearch(query) {
     });
     if (seq !== searchSeq) return;
     applySearchView({ ...res, final: true });
+    trace('search', 'done', {
+      q,
+      sc: Array.isArray(res.soundcloud) ? res.soundcloud.length : 0,
+      yt: Array.isArray(res.youtube) ? res.youtube.length : 0,
+      ms: res.ms,
+      cached: !!res.cached,
+      errors: res.errors && Object.keys(res.errors).length ? res.errors : undefined,
+    });
   } catch (e) {
     if (seq !== searchSeq) return;
     $('searchHint').textContent = 'Ошибка поиска: ' + e.message;
     setNet(false);
+    trace('search', 'FAILED', { q, error: e && e.message ? e.message : String(e) });
   } finally {
     if (seq === searchSeq) $('searchBtn').disabled = false;
   }
@@ -1479,7 +1771,10 @@ function setTab(name) {
   if (name === 'catalog') renderCatalog();
   if (name === 'wave') renderWave();
   if (name === 'favorites') renderFavorites();
-  if (name === 'settings') checkHealth();
+  if (name === 'settings') {
+    checkHealth();
+    renderLogs();
+  }
 }
 
 function wireEvents() {
@@ -1647,6 +1942,18 @@ function wireEvents() {
 
   // settings
   $('proxySave').addEventListener('click', saveProxy);
+  $('quickLogsBtn').addEventListener('click', copyLogs);
+  $('copyLogsBtn').addEventListener('click', copyLogs);
+  $('refreshLogsBtn').addEventListener('click', () => {
+    renderLogs();
+    toast('Логи обновлены', 1200);
+  });
+  $('clearLogsBtn').addEventListener('click', () => {
+    if (!window.confirm('Очистить журнал логов?')) return;
+    clearLogs();
+    renderLogs();
+    toast('Логи очищены', 1400);
+  });
   $('ymLoginBtn').addEventListener('click', ymLogin);
   $('ymCancelBtn').addEventListener('click', cancelYmLogin);
   $('ymImportBtn').addEventListener('click', runYmImport);

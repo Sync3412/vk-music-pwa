@@ -4,7 +4,7 @@
 // Strategy is network-first so a deploy is picked up on the next load instead
 // of being pinned behind a stale cache-first shell (that is how old app.js
 // versions kept running for days). The cache is the offline fallback.
-const CACHE = 'vkmu-pwa-v13';
+const CACHE = 'vkmu-pwa-v14';
 const PRECACHE = [
   './',
   './index.html',
@@ -12,6 +12,7 @@ const PRECACHE = [
   './js/app.js',
   './js/api.js',
   './js/config.js',
+  './js/log.js',
   './js/player.js',
   './js/resolver.js',
   './js/score.js',

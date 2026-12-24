@@ -156,6 +156,44 @@ svg {
   margin-left: 2px;
 }
 
+.top-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+.top-log-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 6px 10px;
+  border: 1px solid var(--line-strong);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.05);
+  color: #cfd6e6;
+  font-size: 12px;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, transform 0.1s;
+}
+
+.top-log-btn svg {
+  width: 14px;
+  height: 14px;
+  fill: currentColor;
+}
+
+.top-log-btn:hover,
+.top-log-btn:active {
+  background: rgba(255, 255, 255, 0.1);
+  color: #fff;
+}
+
+.top-log-btn:active {
+  transform: scale(0.97);
+}
+
 .net-dot {
   width: 9px;
   height: 9px;
@@ -939,6 +977,27 @@ svg {
   line-height: 1.5;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.diag-log {
+  width: 100%;
+  min-height: 170px;
+  max-height: 360px;
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #07080c;
+  border: 1px solid var(--line);
+  color: #98a3ba;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre;
+  overflow: auto;
+  resize: vertical;
+  outline: none;
+  -webkit-user-select: text;
+  user-select: text;
 }
 
 .guide {

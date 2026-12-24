@@ -508,6 +508,10 @@ export class Player {
     }
   }
 
+  get mode() {
+    return this._mode;
+  }
+
   get paused() {
     if (this._mode === 'youtube') return !(this._yt && this._yt.state === 1);
     return this.audio.paused;
