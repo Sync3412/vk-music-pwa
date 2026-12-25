@@ -205,4 +205,70 @@ function installMemoryStorage() {
   assert.ok(hls.every((s) => s.protocol === 'hls' && s.ytKind === 'proxy-hls'));
 }
 
+// Blocked /health (carrier HTML stub or timeout) must not bury a proxy that
+// still streams: deep probe tests the origins even when health is 0, picks the
+// working one, and records the failure reason for the Settings diagnostic.
+{
+  const restoreStorage = installMemoryStorage();
+  const originalFetch = globalThis.fetch;
+  const htmlStub = () =>
+    new Response('<!doctype html><html><body>blocked</body></html>', {
+      status: 200,
+      headers: { 'content-type': 'text/html' },
+    });
+  const winnerBase = PROXY_FLEET[2];
+  const timeoutBase = PROXY_FLEET[1];
+  let abortedTimeouts = 0;
+  try {
+    globalThis.fetch = (url, opts = {}) => {
+      const u = String(url);
+      const base = PROXY_FLEET.find((b) => u.startsWith(b + '/')) || '';
+      if (u.endsWith('/health')) {
+        if (base === timeoutBase) {
+          return new Promise((_resolve, reject) => {
+            if (opts.signal) {
+              opts.signal.addEventListener('abort', () => {
+                abortedTimeouts++;
+                const err = new Error('aborted');
+                err.name = 'AbortError';
+                reject(err);
+              });
+            }
+          });
+        }
+        return Promise.resolve(htmlStub());
+      }
+      if (base === winnerBase && u.includes('/sc/stream?')) {
+        return Promise.resolve(fakeJson({ url: `${base}/sc/audio?id=1`, protocol: 'progressive' }));
+      }
+      if (base === winnerBase && u.includes('/yt/hls?')) {
+        return Promise.resolve(fakeText('#EXTM3U\n'));
+      }
+      return Promise.resolve(fakeJson({ error: 'nope' }, 404));
+    };
+    const api = new Api(() => '');
+    api.probeTimeoutMs = 120;
+    api.deepTimeoutMs = 300;
+    const summary = await api.probeFleet();
+    assert.equal(summary.aliveHealth, 0, 'no proxy passed the health endpoint');
+    assert.equal(summary.deepTested, 5, 'deep probe falls back to five candidates when health is dead');
+    assert.equal(summary.deepOk, 1);
+    assert.equal(summary.alive, 1);
+    assert.equal(summary.best, winnerBase);
+    assert.equal(api.base(), winnerBase, 'a streaming proxy is selected even with blocked /health');
+    assert.ok(abortedTimeouts >= 1, 'timeout proxy must be aborted, not hang the sweep');
+    const status = api.fleetStatus();
+    assert.equal(status[0].base, winnerBase, 'deep-ok proxy ranks first');
+    assert.equal(status.find((x) => x.base === timeoutBase).healthErr.startsWith('timeout'), true);
+    assert.equal(status.find((x) => x.base === PROXY_FLEET[0]).healthErr, 'html');
+    const report = api.fleetReport();
+    assert.match(report, /alive=1/);
+    assert.match(report, /health=false/);
+    assert.match(report, /\[timeout/);
+  } finally {
+    globalThis.fetch = originalFetch;
+    restoreStorage();
+  }
+}
+
 console.log('proxy-fleet.test.mjs: PASS');

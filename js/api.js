@@ -1,14 +1,16 @@
 import { PROXY_URL, PROXY_URLS, PROXY_FLEET, PROXY_STATS_KEY } from './config.js';
 
-const PROXY_PROBE_TIMEOUT_MS = 2500;
-const PROXY_DEEP_TIMEOUT_MS = 6500;
+const PROXY_PROBE_TIMEOUT_MS = 6000;
+const PROXY_DEEP_TIMEOUT_MS = 10000;
 const PROXY_PROBE_INTERVAL_MS = 180000;
 const PROXY_STATS_TTL_MS = 12 * 60 * 60 * 1000;
 const PROXY_HEDGE_DELAY_MS = 650;
 const PROXY_MAX_HEDGE = 3;
 const PROXY_DEEP_TOP = 3;
+const PROXY_DEEP_MAX = 5;
 const PROXY_DEEP_YT_ID = 'kJQP7kiw5Fk';
 const PROXY_DEEP_SC_ID = '337832878';
+const PROXY_HEALTH_ERR_MAX = 60;
 
 function clampNumber(value, min, max) {
   const n = Number(value);
@@ -34,6 +36,8 @@ function loadProxyStats() {
       out[base] = {
         healthOk: stat.healthOk === true ? true : stat.healthOk === false ? false : null,
         healthMs: stat.healthMs != null ? clampNumber(stat.healthMs, 0, 15000) : null,
+        healthErr: typeof stat.healthErr === 'string' && stat.healthErr ? stat.healthErr.slice(0, PROXY_HEALTH_ERR_MAX) : '',
+        healthFailMs: stat.healthFailMs != null ? clampNumber(stat.healthFailMs, 0, 15000) : null,
         reqMs: clampNumber(stat.reqMs, 0, 15000),
         fails: Math.max(0, Math.round(Number(stat.fails) || 0)),
         at,
@@ -50,9 +54,18 @@ function loadProxyStats() {
 
 function proxyScore(base, stat, configured, index) {
   if (!stat) return 900 + index * 7;
+  const deepOk = stat.scOk === true || stat.ytOk === true;
+  const deepFail = stat.scOk === false || stat.ytOk === false;
   const healthMs = stat.healthMs != null ? stat.healthMs : stat.reqMs || 800;
-  const healthPenalty = stat.healthOk === false ? 5000 + (stat.fails || 0) * 700 : Math.min(healthMs, 5000);
-  let score = healthPenalty + Math.min(stat.fails || 0, 10) * 900;
+  // A blocked /health on a slow carrier does not prove the proxy is dead: when
+  // a real stream probe (deepOk) succeeded, trust that over the health check.
+  // When only health failed, keep the origin suspicious but still reachable
+  // by hedged requests instead of burying it behind a 5 s penalty.
+  let healthPenalty;
+  if (deepOk) healthPenalty = Math.min(healthMs, 5000);
+  else if (stat.healthOk === false) healthPenalty = deepFail ? 5000 : 1400;
+  else healthPenalty = Math.min(healthMs, 5000);
+  let score = healthPenalty + Math.min(stat.fails || 0, 10) * (deepOk ? 120 : 500);
   if (stat.ytOk === false) score += 1600;
   if (stat.scOk === false) score += 700;
   if (configured && base === configured) score -= 70;
@@ -346,6 +359,8 @@ export class Api {
     return {
       healthOk: prev.healthOk === true ? true : prev.healthOk === false ? false : null,
       healthMs: prev.healthMs != null ? clampNumber(prev.healthMs, 0, 15000) : null,
+      healthErr: typeof prev.healthErr === 'string' && prev.healthErr ? prev.healthErr.slice(0, PROXY_HEALTH_ERR_MAX) : '',
+      healthFailMs: prev.healthFailMs != null ? clampNumber(prev.healthFailMs, 0, 15000) : null,
       reqMs: clampNumber(prev.reqMs || 0, 0, 15000),
       fails: Math.max(0, Math.round(Number(prev.fails) || 0)),
       at: Number(prev.at) || 0,
@@ -384,7 +399,7 @@ export class Api {
     this._saveStats();
   }
 
-  _recordHealth(base, ok, ms) {
+  _recordHealth(base, ok, ms, err = '') {
     if (!isHttpBase(base)) return;
     const prev = this._emptyStat(this.proxyStats[base] || {});
     const value = clampNumber(ms, 0, 15000);
@@ -392,6 +407,8 @@ export class Api {
       ...prev,
       healthOk: !!ok,
       healthMs: ok ? (prev.healthMs != null ? Math.round(prev.healthMs * 0.45 + value * 0.55) : Math.round(value)) : prev.healthMs,
+      healthErr: ok ? '' : String(err || 'fail').slice(0, PROXY_HEALTH_ERR_MAX),
+      healthFailMs: ok ? null : Math.round(value),
       fails: ok ? 0 : Math.min(20, prev.fails + 1),
       at: Date.now(),
     };
@@ -415,13 +432,17 @@ export class Api {
   /** Sorted fleet snapshot for Settings and diagnostics. */
   fleetStatus() {
     const configured = this.configuredBase();
-    return this.probeBases().map((base) => {
+    return this.probeBases().map((base, index) => {
       const stat = this.proxyStats[base];
       return {
         base,
+        index,
         configured: base === configured,
         healthOk: stat ? stat.healthOk : null,
         healthMs: stat ? stat.healthMs : null,
+        healthErr: stat ? stat.healthErr || '' : '',
+        healthFailMs: stat ? stat.healthFailMs : null,
+        alive: !!(stat && (stat.healthOk === true || stat.scOk === true || stat.ytOk === true)),
         ytOk: stat ? stat.ytOk : null,
         scOk: stat ? stat.scOk : null,
         deepMs: stat ? stat.deepMs : null,
@@ -429,7 +450,7 @@ export class Api {
         score: proxyScore(base, stat, configured, 0),
         at: stat ? stat.at : 0,
       };
-    }).sort((a, b) => a.score - b.score || a.base.localeCompare(b.base));
+    }).sort((a, b) => a.score - b.score || a.index - b.index);
   }
 
   /**
@@ -447,46 +468,126 @@ export class Api {
 
   async _probeFleetInner() {
     const bases = this.probeBases();
-    if (!bases.length) return { tested: 0, alive: 0, best: '', deepTested: 0, deepOk: 0, at: Date.now() };
+    if (!bases.length) {
+      return {
+        tested: 0,
+        alive: 0,
+        aliveHealth: 0,
+        best: '',
+        deepTested: 0,
+        deepOk: 0,
+        ms: 0,
+        at: Date.now(),
+        results: [],
+      };
+    }
     const startedAt = Date.now();
+    const probeHealth = async (base, timeoutMs = this.probeTimeoutMs) => {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      const t0 = Date.now();
+      let err = '';
+      let ok = false;
+      try {
+        const res = await fetch(`${base}/health`, {
+          method: 'GET',
+          cache: 'no-store',
+          signal: controller ? controller.signal : undefined,
+        });
+        const ct = String((res.headers && res.headers.get && res.headers.get('content-type')) || '');
+        const text = await res.text();
+        let data = null;
+        try {
+          data = JSON.parse(text);
+        } catch {
+          data = null;
+        }
+        if (!res.ok) {
+          err = `http ${res.status}${/html/i.test(ct) || /^\s*</.test(text) ? ' html' : ''}`;
+        } else if (!data || typeof data !== 'object') {
+          err = /^\s*</.test(text) || /html/i.test(ct) ? 'html' : 'bad json';
+        } else if (data.ok !== true) {
+          err = 'ok=false';
+        } else {
+          ok = true;
+        }
+      } catch (e) {
+        const aborted = !!(controller && controller.signal && controller.signal.aborted);
+        if (aborted || (e && e.name === 'AbortError')) err = `timeout ${(timeoutMs / 1000).toFixed(1)}s`;
+        else err = `net ${e && e.name ? e.name : 'error'}`;
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+      const ms = Date.now() - t0;
+      this._recordHealth(base, ok, ms, err);
+      return {
+        base,
+        ok,
+        ms: ok ? ms : null,
+        failMs: ok ? null : ms,
+        err: ok ? '' : err || 'fail',
+        scOk: null,
+        ytOk: null,
+        deepMs: null,
+        alive: ok,
+      };
+    };
+
     const results = [];
     let cursor = 0;
     const worker = async () => {
       for (;;) {
         const index = cursor++;
         if (index >= bases.length) return;
-        const base = bases[index];
-        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-        const timer = controller ? setTimeout(() => controller.abort(), this.probeTimeoutMs) : null;
-        const t0 = Date.now();
-        try {
-          const res = await fetch(`${base}/health`, {
-            method: 'GET',
-            cache: 'no-store',
-            signal: controller ? controller.signal : undefined,
-          });
-          const data = await res.json().catch(() => null);
-          const ms = Date.now() - t0;
-          const ok = !!(res.ok && data && data.ok === true);
-          this._recordHealth(base, ok, ms);
-          results.push({ base, ok, ms: ok ? ms : null, scOk: null, ytOk: null, deepMs: null });
-        } catch {
-          const ms = Date.now() - t0;
-          this._recordHealth(base, false, ms);
-          results.push({ base, ok: false, ms: null, scOk: null, ytOk: null, deepMs: null });
-        } finally {
-          if (timer) clearTimeout(timer);
-        }
+        results.push(await probeHealth(bases[index]));
       }
     };
     await Promise.all(Array.from({ length: Math.min(6, bases.length) }, () => worker()));
-    const alive = results.filter((r) => r.ok).length;
+    results.sort((a, b) => bases.indexOf(a.base) - bases.indexOf(b.base));
 
-    const top = this.rankedBases().filter((base) => bases.includes(base)).slice(0, PROXY_DEEP_TOP);
+    let aliveHealth = results.filter((r) => r.ok).length;
+    // Fast carrier, dead route: one quick retry on a few network/timeout
+    // failures before declaring the whole fleet dark. Transient mobile radio
+    // wakeups and DNS hiccups recover within a couple of seconds.
+    if (aliveHealth === 0) {
+      const retry = results
+        .filter((r) => /^(timeout|net)/.test(r.err))
+        .slice(0, 4);
+      if (retry.length) {
+        await new Promise((resolve) => setTimeout(resolve, 900));
+        const again = await Promise.all(retry.map((r) => probeHealth(r.base, Math.min(this.probeTimeoutMs, 4000))));
+        for (const item of again) {
+          const index = results.findIndex((r) => r.base === item.base);
+          if (index >= 0) results[index] = item;
+        }
+        aliveHealth = results.filter((r) => r.ok).length;
+      }
+    }
+
+    // Deep stream readiness: always probe the best-ranked origins; if health
+    // itself is blocked or flaky, probe more of the origins that answered at
+    // all so a working stream path can still be found without /health.
+    const ranked = this.rankedBases().filter((base) => bases.includes(base));
+    const byBase = new Map(results.map((r) => [r.base, r]));
+    const deepList = [];
+    const addDeep = (base) => {
+      if (deepList.length < PROXY_DEEP_MAX && base && !deepList.includes(base)) deepList.push(base);
+    };
+    for (const base of ranked) {
+      if (deepList.length >= PROXY_DEEP_TOP) break;
+      if (byBase.get(base)?.ok) addDeep(base);
+    }
+    if (deepList.length < PROXY_DEEP_TOP) {
+      for (const base of ranked) {
+        if (deepList.length >= PROXY_DEEP_MAX) break;
+        addDeep(base);
+      }
+    }
+
     let deepTested = 0;
     let deepOk = 0;
     const deepResults = await Promise.all(
-      top.map(async (base) => {
+      deepList.map(async (base) => {
         const deepStarted = Date.now();
         const fetchProbe = async (url, validate) => {
           const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -525,35 +626,44 @@ export class Api {
       })
     );
     for (const item of deepResults) {
-      const target = results.find((r) => r.base === item.base);
+      const target = byBase.get(item.base);
       if (target) {
         target.scOk = item.scOk;
         target.ytOk = item.ytOk;
         target.deepMs = item.deepMs;
+        // A real stream answer proves the origin works even when /health was
+        // eaten by a carrier filter, redirect or broken health route.
+        target.alive = !!(target.ok || item.scOk || item.ytOk);
       }
       deepTested++;
       if (item.scOk && item.ytOk) deepOk++;
     }
+    for (const r of results) {
+      if (r.alive == null) r.alive = !!r.ok;
+    }
 
-    const ranked = this.rankedBases();
-    const winner = ranked.find((base) => {
-      const r = results.find((x) => x.base === base);
-      return r && r.ok;
-    });
+    const alive = results.filter((r) => r.alive).length;
+    const rankedAfter = this.rankedBases();
+    const winner =
+      rankedAfter.find((base) => {
+        const r = byBase.get(base);
+        return r && r.alive;
+      }) || '';
     if (winner) {
       this.activeBase = winner;
     } else if (this.activeBase) {
-      const current = results.find((r) => r.base === this.activeBase);
-      if (current && !current.ok) this.activeBase = '';
+      const current = byBase.get(this.activeBase);
+      if (current && !current.alive) this.activeBase = '';
     }
     const summary = {
       tested: results.length,
       alive,
-      best: winner || '',
+      aliveHealth,
+      best: winner,
       deepTested,
       deepOk,
-      bestSc: results.find((r) => r.base === winner)?.scOk ?? null,
-      bestYt: results.find((r) => r.base === winner)?.ytOk ?? null,
+      bestSc: byBase.get(winner)?.scOk ?? null,
+      bestYt: byBase.get(winner)?.ytOk ?? null,
       ms: Date.now() - startedAt,
       at: Date.now(),
       results,
@@ -563,11 +673,43 @@ export class Api {
     this._log('proxy:probe', {
       tested: summary.tested,
       alive: summary.alive,
+      aliveHealth: summary.aliveHealth,
       best: summary.best,
       deepOk: summary.deepOk,
+      deepTested: summary.deepTested,
       ms: summary.ms,
     });
     return summary;
+  }
+
+  /** Multi-line copyable diagnostic report for the Settings card. */
+  fleetReport() {
+    const lines = [`proxy report ${new Date().toISOString()}`];
+    try {
+      if (typeof location !== 'undefined' && location && location.href) lines.push(`page ${location.href}`);
+    } catch {
+      // location unavailable
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator && navigator.userAgent) lines.push(`ua ${navigator.userAgent}`);
+    } catch {
+      // navigator unavailable
+    }
+    const s = this.proxySummary;
+    if (s) {
+      lines.push(
+        `sweep tested=${s.tested} alive=${s.alive} health=${s.aliveHealth ?? '-'} deep=${s.deepOk}/${s.deepTested} best=${s.best || '-'} ms=${s.ms}`
+      );
+    } else {
+      lines.push('sweep none');
+    }
+    for (const item of this.fleetStatus()) {
+      const host = item.base.replace(/^https?:\/\//, '');
+      const t = item.healthMs != null ? `${Math.round(item.healthMs)}ms` : item.healthFailMs != null ? `fail ${Math.round(item.healthFailMs)}ms` : '-';
+      const deep = item.scOk == null && item.ytOk == null ? '' : ` sc=${item.scOk} yt=${item.ytOk} ${item.deepMs != null ? Math.round(item.deepMs) + 'ms' : ''} `;
+      lines.push(`${host} health=${item.healthOk} ${t} ${item.healthErr ? '[' + item.healthErr + '] ' : ''}${deep}score=${Math.round(item.score)}`);
+    }
+    return lines.join('\n');
   }
 
   /** True when the last sweep is older than maxAgeMs. */

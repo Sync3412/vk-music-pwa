@@ -2277,9 +2277,16 @@ async function checkHealth() {
     renderProxyFleet();
     return true;
   } catch (e) {
-    setNet(false);
-    st.textContent = `Прокси недоступен: ${e.message}`;
-    st.className = 'status err';
+    const summary = api.proxySummary;
+    if (summary && summary.best) {
+      setNet(true);
+      st.textContent = `Health не отвечает, но поток идёт: ${summary.best} · сеть ${summary.alive}/${summary.tested}`;
+      st.className = 'status ok';
+    } else {
+      setNet(false);
+      st.textContent = `Прокси недоступен: ${e.message}`;
+      st.className = 'status err';
+    }
     renderProxyFleet();
     return false;
   }
@@ -2293,7 +2300,24 @@ function onProxyProbe(summary) {
     st.textContent = `Прокси отвечает: ${summary.best} · сеть ${summary.alive}/${summary.tested}`;
     st.className = 'status ok';
     setNet(true);
+  } else if (st && summary.tested) {
+    st.textContent = `Прокси не отвечают: сеть 0/${summary.tested} · проверено потоков ${summary.deepTested}`;
+    st.className = 'status err';
   }
+}
+
+function proxyErrorLabel(item) {
+  const err = String(item.healthErr || '');
+  if (!err) return '';
+  if (/^timeout/.test(err)) return 'таймаут ' + err.replace(/^timeout\s*/, '');
+  if (/^net\s+TypeError/.test(err)) return 'сеть (TypeError)';
+  if (/^net/.test(err)) return 'сеть ' + err.replace(/^net\s*/, '');
+  if (/^http\s+(\d+)\s+html/.test(err)) return `HTTP ${RegExp.$1} (HTML-заглушка)`;
+  if (/^http\s+(\d+)/.test(err)) return `HTTP ${RegExp.$1}`;
+  if (err === 'html') return 'HTML вместо JSON';
+  if (err === 'bad json') return 'не JSON';
+  if (err === 'ok=false') return 'ok=false';
+  return err;
 }
 
 function renderProxyFleet() {
@@ -2309,27 +2333,39 @@ function renderProxyFleet() {
   const summary = api.proxySummary;
   if (summary) {
     lines.push(
-      `Тест: ${new Date(summary.at).toLocaleTimeString('ru-RU')} · отвечают ${summary.alive}/${summary.tested} · поток OK ${summary.deepOk}/${summary.deepTested}`
+      `Тест: ${new Date(summary.at).toLocaleTimeString('ru-RU')} · отвечают ${summary.alive}/${summary.tested} · health ${summary.aliveHealth ?? '—'}/${summary.tested} · поток OK ${summary.deepOk}/${summary.deepTested}`
     );
   }
-  for (const item of list.slice(0, 8)) {
+  const shown = list.slice(0, 10);
+  for (const item of shown) {
     let host = item.base;
     try {
       host = new URL(item.base).host;
     } catch {
       // keep raw base
     }
-    const latency = item.healthMs != null ? `${Math.round(item.healthMs)} мс` : '—';
-    const health = item.healthOk === true ? 'ok' : item.healthOk === false ? 'down' : '?';
+    const latency = item.healthMs != null ? `${Math.round(item.healthMs)} мс` : item.healthFailMs != null ? `×${Math.round(item.healthFailMs)} мс` : '—';
+    let health;
+    if (item.healthOk === true) health = 'ok';
+    else if (item.alive) health = 'ok*';
+    else if (item.healthOk === false) health = 'down';
+    else health = '?';
     const flags = [];
     if (item.scOk === true) flags.push('SC ok');
     else if (item.scOk === false) flags.push('SC fail');
     if (item.ytOk === true) flags.push('YT ok');
     else if (item.ytOk === false) flags.push('YT fail');
-    lines.push(`${host}  ${health}  ${latency}${flags.length ? '  ' + flags.join(' · ') : ''}`);
+    const reason = item.healthOk === false && !item.alive ? proxyErrorLabel(item) : '';
+    lines.push(`${host}  ${health}  ${latency}${reason ? '  ' + reason : ''}${flags.length ? '  ' + flags.join(' · ') : ''}`);
   }
-  const aliveTotal = list.filter((item) => item.healthOk === true).length;
-  if (aliveTotal > 8) lines.push(`… ещё ${aliveTotal - 8} живых из ${list.length}`);
+  const aliveTotal = list.filter((item) => item.alive).length;
+  if (list.length > shown.length) {
+    const hiddenAlive = list.slice(shown.length).filter((item) => item.alive).length;
+    lines.push(`… ещё ${list.length - shown.length} (живых ${hiddenAlive})`);
+  }
+  if (aliveTotal === 0 && list.some((item) => item.healthOk === false)) {
+    lines.push('Все health-проверки провалились — смотри причину выше (таймаут / сеть / HTTP / HTML).');
+  }
   box.textContent = lines.join('\n');
 }
 
@@ -2338,6 +2374,7 @@ async function runProxyTest() {
   const total = api.probeBases().length;
   st.textContent = `Проверяю прокси (${total})…`;
   st.className = 'status';
+  renderProxyFleet();
   try {
     const summary = await api.probeFleet();
     if (summary.best) {
@@ -2345,7 +2382,8 @@ async function runProxyTest() {
       st.className = 'status ok';
       setNet(true);
     } else {
-      st.textContent = `Нет живых прокси (проверено ${summary.tested})`;
+      const firstErr = summary.results.find((r) => r.err)?.err || '';
+      st.textContent = `Нет живых прокси (проверено ${summary.tested}${firstErr ? `, причина: ${firstErr}` : ''})`;
       st.className = 'status err';
     }
     renderProxyFleet();
@@ -2353,6 +2391,23 @@ async function runProxyTest() {
   } catch (e) {
     st.textContent = `Тест прокси не удался: ${e && e.message ? e.message : e}`;
     st.className = 'status err';
+  }
+}
+
+async function copyProxyDiag() {
+  const report = api.fleetReport();
+  const pre = $('proxyDiag');
+  if (pre) {
+    pre.hidden = false;
+    pre.textContent = report;
+  }
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(report);
+      toast('Диагностика скопирована', 1600);
+    }
+  } catch {
+    // clipboard may need a user gesture / permission; the report is visible on screen
   }
 }
 
@@ -2911,6 +2966,8 @@ function wireEvents() {
   $('proxySave').addEventListener('click', saveProxy);
   const proxyTestBtn = $('proxyTest');
   if (proxyTestBtn) proxyTestBtn.addEventListener('click', runProxyTest);
+  const proxyDiagBtn = $('proxyDiagCopy');
+  if (proxyDiagBtn) proxyDiagBtn.addEventListener('click', copyProxyDiag);
   $('quickLogsBtn').addEventListener('click', copyLogs);
   $('copyLogsBtn').addEventListener('click', copyLogs);
   $('refreshLogsBtn').addEventListener('click', () => {

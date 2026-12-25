@@ -30,4 +30,4 @@ export const PROXY_URLS = [
 ];
 export const PROXY_FLEET = PROXY_URLS.slice();
 export const PROXY_STATS_KEY = 'vkmu_proxy_stats_v1';
-export const APP_VERSION = '0.2.6';
+export const APP_VERSION = '0.2.7';
