@@ -66,8 +66,13 @@ function makeElement(tag) {
 }
 
 const windowListeners = { message: [] };
+const documentListeners = { visibilitychange: [] };
 let host = null;
 const documentStub = {
+  visibilityState: 'visible',
+  addEventListener(name, fn) {
+    (documentListeners[name] ||= []).push(fn);
+  },
   body: {
     children: [],
     appendChild(child) {
@@ -240,6 +245,29 @@ try {
   await new Promise((resolve) => setTimeout(resolve, 40));
   assert.equal(player._yt.state, 3);
   assert.equal(events.includes('pause'), false, 'buffering must not be forced into paused');
+  player.stop();
+
+  // An embed that stayed cued while the tab was hidden gets another playVideo
+  // as soon as the page becomes visible again (starts the track on return).
+  player.loadYouTube('cuedVid777', track);
+  dispatchYt(persistent.contentWindow, { event: 'onStateChange', info: 5 });
+  assert.equal(player._yt.state, 5);
+  documentStub.visibilityState = 'hidden';
+  for (const fn of documentListeners.visibilitychange || []) fn();
+  const whileHidden = persistent.messages.filter((m) => m.event === 'command' && m.func === 'playVideo').length;
+  documentStub.visibilityState = 'visible';
+  for (const fn of documentListeners.visibilitychange || []) fn();
+  const afterVisible = persistent.messages.filter((m) => m.event === 'command' && m.func === 'playVideo').length;
+  assert.equal(afterVisible, whileHidden + 1, 'returning to foreground re-requests playback once');
+  // A playing embed is not interrupted by a visibility change.
+  dispatchYt(persistent.contentWindow, { event: 'onStateChange', info: 1 });
+  const beforePlayingVis = persistent.messages.length;
+  for (const fn of documentListeners.visibilitychange || []) fn();
+  assert.equal(
+    persistent.messages.slice(beforePlayingVis).filter((m) => m.event === 'command' && m.func === 'playVideo').length,
+    0,
+    'already playing embed is left alone'
+  );
   player.stop();
 } finally {
   globalThis.Audio = saved.Audio;

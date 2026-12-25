@@ -163,7 +163,16 @@ let currentTrack = null;
 let playToken = 0;
 let loading = false;
 let streamLoaded = false;
-let prefetch = { trackId: '', stream: null };
+// Resolved streams kept warm for the next few queue tracks. A backgrounded
+// mobile tab gets suspended after the current audio ends, so auto-advance
+// must be able to load the next track synchronously from memory instead of
+// resolving YouTube/SoundCloud over the network in the background.
+const PREFETCH_AHEAD = 2;
+const PREFETCH_TTL_MS = 10 * 60 * 1000;
+const prefetch = new Map(); // trackId -> { stream, at }
+const prefetching = new Map(); // trackId -> true while resolution is in flight
+const prefetchFailures = new Map(); // trackId -> failed attempts
+let prefetchRetryTimer = null;
 let queue = { tracks: [], index: -1, kind: 'search' };
 let waveQueue = [];
 let waveExtending = false;
@@ -876,29 +885,88 @@ function handlePlaybackError(err) {
   });
 }
 
+function prefetchTake(trackId) {
+  const id = String(trackId || '');
+  const hit = prefetch.get(id);
+  if (!hit) return null;
+  prefetch.delete(id);
+  if (!hit.stream || Date.now() - hit.at > PREFETCH_TTL_MS) return null;
+  return hit.stream;
+}
+
+function prefetchHas(trackId) {
+  const hit = prefetch.get(String(trackId || ''));
+  return !!hit && !!hit.stream && Date.now() - hit.at <= PREFETCH_TTL_MS;
+}
+
+function prefetchDrop(trackId) {
+  const id = String(trackId || '');
+  prefetch.delete(id);
+  prefetching.delete(id);
+  prefetchFailures.delete(id);
+}
+
+function prefetchUpcoming() {
+  if (queue.index < 0) return [];
+  const out = [];
+  for (let offset = 1; offset <= PREFETCH_AHEAD; offset++) {
+    const t = queue.tracks[queue.index + offset];
+    if (!t || !t.id) continue;
+    if (currentTrack && t.id === currentTrack.id) continue;
+    out.push(t);
+  }
+  return out;
+}
+
+function schedulePrefetchRetry() {
+  if (prefetchRetryTimer) return;
+  prefetchRetryTimer = setTimeout(() => {
+    prefetchRetryTimer = null;
+    if (queue.index >= 0) prefetchNext();
+  }, 4000);
+}
+
 function prefetchNext() {
   if (queue.index < 0) return;
-  const next = queue.tracks[queue.index + 1];
-  if (!next || next.id === (currentTrack && currentTrack.id)) return;
-  if (prefetch.trackId === next.id) return;
-  prefetch = { trackId: next.id, stream: null };
-  trace('prefetch', 'start', { track: next.id, title: next.title || '' });
-  getStream(next)
-    .then((stream) => {
-      if (prefetch.trackId === next.id) {
-        prefetch.stream = stream;
-        trace('prefetch', 'ready', { track: next.id, provider: stream.provider || '', embed: !!stream.embed });
+  const upcoming = prefetchUpcoming();
+  const wanted = new Set(upcoming.map((t) => t.id));
+  // Drop cached streams for tracks that are no longer right ahead of the queue.
+  for (const id of [...prefetch.keys()]) {
+    if (!wanted.has(id)) prefetch.delete(id);
+  }
+  for (const id of [...prefetchFailures.keys()]) {
+    if (!wanted.has(id)) prefetchFailures.delete(id);
+  }
+  for (const track of upcoming) {
+    if (prefetchHas(track.id) || prefetching.has(track.id)) continue;
+    if ((prefetchFailures.get(track.id) || 0) >= 2) continue;
+    prefetching.set(track.id, true);
+    trace('prefetch', 'start', { track: track.id, title: track.title || '' });
+    getStream(track)
+      .then((stream) => {
+        prefetching.delete(track.id);
+        prefetchFailures.delete(track.id);
+        const stillUpcoming = prefetchUpcoming().some((t) => t.id === track.id);
+        if (!stillUpcoming) return;
+        prefetch.set(track.id, { stream, at: Date.now() });
+        trace('prefetch', 'ready', { track: track.id, provider: stream.provider || '', embed: !!stream.embed });
         refreshRowBadges();
-        if (stream.embed && stream.videoId) player.prewarmYouTube(stream.videoId, next, { liked: Store.isFavorite(state, next.id) });
-      }
-    })
-    .catch((e) => {
-      trace('prefetch', 'failed', {
-        track: next.id,
-        error: e && e.message ? e.message : String(e),
+        if (stream.embed && stream.videoId) {
+          player.prewarmYouTube(stream.videoId, track, { liked: Store.isFavorite(state, track.id) });
+        }
+      })
+      .catch((e) => {
+        prefetching.delete(track.id);
+        const tries = (prefetchFailures.get(track.id) || 0) + 1;
+        prefetchFailures.set(track.id, tries);
+        trace('prefetch', 'failed', {
+          track: track.id,
+          tries,
+          error: e && e.message ? e.message : String(e),
+        });
+        if (tries < 2) schedulePrefetchRetry();
       });
-      if (prefetch.trackId === next.id) prefetch = { trackId: '', stream: null };
-    });
+  }
 }
 
 async function playQueue(index, { userGesture = false } = {}) {
@@ -932,8 +1000,8 @@ async function playQueue(index, { userGesture = false } = {}) {
   state.waveStats[track.id] = st;
   persist();
 
-  const ready = prefetch.trackId === track.id && prefetch.stream ? prefetch.stream : null;
-  prefetch = { trackId: '', stream: null };
+  const ready = prefetchTake(track.id);
+  if (ready) prefetching.delete(track.id);
   trace('playback', 'queue', {
     index,
     kind: queue.kind,
@@ -1019,12 +1087,19 @@ async function onTrackEnded() {
 
 async function advance(delta, fromEnded) {
   if (!queue.tracks.length) return;
-  if (queue.kind === 'wave') await ensureWaveQueue();
   let next = queue.index + delta;
   if (next >= queue.tracks.length) {
     if (queue.kind === 'wave') {
-      await ensureWaveQueue(true);
-      next = queue.index + delta;
+      // ensureWaveQueue appends the local batch synchronously before its
+      // network top-up; when that batch already covers `next`, start playback
+      // without awaiting the network so a hidden tab does not stall here.
+      const extend = ensureWaveQueue(true);
+      if (next < queue.tracks.length) {
+        extend.catch(() => {});
+      } else {
+        await extend;
+        next = queue.index + delta;
+      }
     }
     if (next >= queue.tracks.length) {
       player.stop();
@@ -1040,7 +1115,12 @@ async function advance(delta, fromEnded) {
     player.seek(0);
     return;
   }
-  await playQueue(next, { userGesture: false });
+  // Start the next track first, without an await in front of it: on a
+  // backgrounded mobile tab the OS may suspend the page between tracks, so
+  // the prefetched stream must reach <audio> synchronously from `ended`.
+  const pendingNext = playQueue(next, { userGesture: false });
+  if (queue.kind === 'wave' && delta > 0) ensureWaveQueue().catch(() => {});
+  await pendingNext;
   if (queue.kind === 'wave' && delta > 0) rebalanceWaveFuture();
 }
 
@@ -1807,15 +1887,16 @@ function applySearchView({ query, soundcloud = [], youtube = [], errors = {}, ca
       player.prewarmYouTube(topYt.sourceKey, topYt, { liked: Store.isFavorite(state, topYt.id) });
     }
     // Warm the first result when nothing is playing so the first tap starts
-    // immediately; never steal the prefetch slot of an active queue.
-    if (!currentTrack && searchResults[0] && prefetch.trackId !== searchResults[0].id) {
+    // immediately; never steal the prefetch slots of an active queue.
+    if (!currentTrack && searchResults[0] && !prefetchHas(searchResults[0].id) && !prefetching.has(searchResults[0].id)) {
       const first = searchResults[0];
-      prefetch = { trackId: first.id, stream: null };
+      prefetching.set(first.id, true);
       trace('prefetch', 'warm', { track: first.id, title: first.title || '', source: first.source || '' });
       getStream(first)
         .then((stream) => {
-          if (prefetch.trackId === first.id) {
-            prefetch.stream = stream;
+          prefetching.delete(first.id);
+          if (searchResults[0] && searchResults[0].id === first.id) {
+            prefetch.set(first.id, { stream, at: Date.now() });
             if (stream.embed && stream.videoId) {
               trace('prefetch', 'prewarm-embed', { track: first.id, videoId: stream.videoId });
               player.prewarmYouTube(stream.videoId, first, { liked: Store.isFavorite(state, first.id) });
@@ -1823,11 +1904,11 @@ function applySearchView({ query, soundcloud = [], youtube = [], errors = {}, ca
           }
         })
         .catch((e) => {
+          prefetching.delete(first.id);
           trace('prefetch', 'warm-failed', {
             track: first.id,
             error: e && e.message ? e.message : String(e),
           });
-          if (prefetch.trackId === first.id) prefetch = { trackId: '', stream: null };
         });
     }
   } else {
@@ -2110,7 +2191,7 @@ function detachTrack(trackId) {
   if (waveQueue.some((t) => t && t.id === trackId)) {
     waveQueue = waveQueue.filter((t) => t && t.id !== trackId);
   }
-  if (prefetch.trackId === trackId) prefetch = { trackId: '', stream: null };
+  prefetchDrop(trackId);
   if (wasCurrent) {
     playToken++;
     loading = false;
@@ -2731,7 +2812,7 @@ function wireEvents() {
     const value = $('npSource').value;
     Store.setSourcePref(state, currentTrack.id, value);
     persist();
-    if (prefetch.trackId === currentTrack.id) prefetch = { trackId: '', stream: null };
+    prefetchDrop(currentTrack.id);
     updateNowPlayingUI();
     updatePlayerBarBadge(currentTrack, loading);
     const label = value === 'soundcloud' ? 'SoundCloud' : value === 'youtube' ? 'YouTube' : 'авто (SoundCloud → YouTube)';

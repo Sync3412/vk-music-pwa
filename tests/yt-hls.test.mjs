@@ -624,4 +624,47 @@ assert.equal(ytKindSkipToken('direct'), 'yt-direct');
 assert.equal(ytKindSkipToken('api'), 'yt-alt');
 assert.equal(ytKindSkipToken('worker'), 'yt-worker');
 
+// Background-safe HLS preference: even when the public companion answers
+// first (after the hedge timer), a Worker /yt/hls response inside the grace
+// window wins, because the companion stream is relayed through a service
+// worker that iOS suspends while the app is hidden.
+{
+  const scCand = { provider: 'soundcloud', providerId: '777', title: 'Song', artist: 'Artist', durationSec: 180 };
+  const api = fakeApi({
+    ytProxyHls: (id) => {
+      api.calls.push({ fn: 'ytProxyHls', id });
+      return { url: `https://proxy.test/yt/hls?id=${id}`, protocol: 'hls', ytKind: 'proxy-hls' };
+    },
+    ytAltHls: async (id) => {
+      api.calls.push({ fn: 'ytAltHls', id });
+      return { url: 'https://yt.example/hls/audio.m3u8', protocol: 'hls', ytKind: 'alt-hls' };
+    },
+    scSearch: async (q, limit) => {
+      api.calls.push({ fn: 'scSearch', q, limit });
+      return [scCand];
+    },
+  });
+  const track = {
+    id: 'online:youtube:kJQP7kiw5Fk',
+    source: 'youtube',
+    sourceKey: 'kJQP7kiw5Fk',
+    title: 'Despacito',
+    artist: 'Luis Fonsi',
+  };
+  const res = await resolveTrackStream(api, track, {
+    preferHls: true,
+    // The public fallback starts at 1s and resolves at once; the Worker probe
+    // finishes 120 ms later, still inside the grace window.
+    probe: async (stream) => {
+      if (String(stream.url).includes('/yt/hls')) await new Promise((r) => setTimeout(r, 1120));
+      return stream;
+    },
+  });
+  assert.equal(res.provider, 'youtube');
+  assert.equal(res.stream.ytKind, 'proxy-hls');
+  assert.equal(res.stream.url, 'https://proxy.test/yt/hls?id=kJQP7kiw5Fk');
+  assert.ok(api.calls.some((c) => c.fn === 'ytAltHls'), 'public hedge still ran');
+  assert.ok(!api.calls.some((c) => c.fn === 'scSearch'), 'no SoundCloud fallback needed');
+}
+
 console.log('yt-hls.test.mjs: PASS');

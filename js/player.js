@@ -52,6 +52,26 @@ export class Player {
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('message', (e) => this._handleYtMessage(e));
     }
+    // A YouTube embed started while the page is hidden can stay cued until
+    // the browser gives the iframe a visible tick. Re-issue playVideo when the
+    // app returns to the foreground if the user still wants playback.
+    if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
+      document.addEventListener('visibilitychange', () => {
+        if (document.visibilityState !== 'visible') return;
+        const yt = this._yt;
+        if (
+          this._mode === 'youtube' &&
+          yt &&
+          yt.ready &&
+          yt.wantPlay &&
+          yt.state !== 1 &&
+          yt.state !== 0 &&
+          yt.state !== 3
+        ) {
+          this._requestYtPlay();
+        }
+      });
+    }
 
     const emit = (name, ...args) => {
       const fn = this.handlers[name];

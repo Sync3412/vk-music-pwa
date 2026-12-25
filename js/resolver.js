@@ -264,6 +264,11 @@ const YT_KIND_SKIP = {
 // the extra public API round-trip; a slow or failing Worker is hedged before
 // its timeout instead of serialising two multi-second waits on iOS.
 const YT_HLS_ALT_HEDGE_MS = 1000;
+// Even when the public Invidious companion answers first, give our Worker's
+// own /yt/hls a short grace window: the companion stream is relayed through
+// the service worker, which iOS suspends while the app is hidden, so it can
+// stall a background auto-transition that the Worker stream would have started.
+const YT_HLS_PROXY_GRACE_MS = 1400;
 
 /** Skip token that disables one native YouTube candidate kind. */
 export function ytKindSkipToken(kind) {
@@ -453,8 +458,10 @@ function ytProxyHlsAttempt(api, providerId, meta = {}, skipped = new Set(), prob
  * Preferred HLS attempt: proxy-generated HLS with a hedged public Invidious
  * HLS fallback. If the proxy rejects immediately the fallback starts at once;
  * if the proxy is still pending after YT_HLS_ALT_HEDGE_MS the fallback starts
- * alongside it and the first playable playlist wins. A fast proxy answer
- * never touches the public host.
+ * alongside it. A fast proxy answer never touches the public host. When the
+ * public fallback resolves first, the proxy still gets YT_HLS_PROXY_GRACE_MS
+ * to answer so the background-safe Worker stream is preferred whenever it is
+ * usable at all.
  */
 function ytHlsAttempt(api, providerId, meta = {}, skipped = new Set(), probe = null) {
   if (skipYtKind(skipped, 'hls')) return null;
@@ -470,38 +477,73 @@ function ytHlsAttempt(api, providerId, meta = {}, skipped = new Set(), probe = n
   return (async () => {
     let altTimer = null;
     let altStarted = false;
-    let launchAlt = null;
     const proxyPromise = ytProxyHlsAttempt(api, providerId, meta, skipped, probe);
-    const altDeferred = new Promise((resolve, reject) => {
-      launchAlt = () => {
-        if (altStarted) return;
-        altStarted = true;
-        if (altTimer) {
-          clearTimeout(altTimer);
-          altTimer = null;
-        }
-        const altPromise = ytAltHlsAttempt(api, providerId, meta, skipped);
-        if (!altPromise) {
-          reject(new Error('YouTube (HLS): недоступен'));
-          return;
-        }
-        altPromise.then(resolve, reject);
-      };
-      if (proxyPromise) altTimer = setTimeout(launchAlt, YT_HLS_ALT_HEDGE_MS);
-      else launchAlt();
+    const proxySettled = proxyPromise
+      ? proxyPromise.then(
+          (res) => ({ source: 'proxy', ok: true, res }),
+          (err) => ({ source: 'proxy', ok: false, err })
+        )
+      : Promise.resolve({ source: 'proxy', ok: false, err: new Error('YouTube (HLS): недоступен') });
+    let settleAlt = null;
+    const altSettled = new Promise((resolve) => {
+      settleAlt = resolve;
     });
+    const launchAlt = () => {
+      if (altStarted) return;
+      altStarted = true;
+      if (altTimer) {
+        clearTimeout(altTimer);
+        altTimer = null;
+      }
+      const altPromise = ytAltHlsAttempt(api, providerId, meta, skipped);
+      if (!altPromise) {
+        settleAlt({ source: 'alt', ok: false, err: new Error('YouTube (HLS): недоступен') });
+        return;
+      }
+      altPromise.then(
+        (res) => settleAlt({ source: 'alt', ok: true, res }),
+        (err) => settleAlt({ source: 'alt', ok: false, err })
+      );
+    };
     if (proxyPromise) {
+      altTimer = setTimeout(launchAlt, YT_HLS_ALT_HEDGE_MS);
       // A fast proxy failure (e.g. the Worker's JSON 502) starts the fallback
       // without waiting for the hedge timer.
-      proxyPromise.catch(() => launchAlt());
+      proxySettled.then((out) => {
+        if (!out.ok) launchAlt();
+      });
+    } else {
+      launchAlt();
     }
     try {
-      return await Promise.any(proxyPromise ? [proxyPromise, altDeferred] : [altDeferred]);
-    } catch (agg) {
-      const errors = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
-      throw errors[0] || new Error('YouTube (HLS): недоступен');
+      const first = await Promise.race([proxySettled, altSettled]);
+      if (first.source === 'proxy') {
+        if (first.ok) return first.res;
+        const alt = await altSettled;
+        if (alt.ok) return alt.res;
+        throw alt.err || first.err || new Error('YouTube (HLS): недоступен');
+      }
+      if (!first.ok) {
+        const proxy = await proxySettled;
+        if (proxy.ok) return proxy.res;
+        throw proxy.err || first.err || new Error('YouTube (HLS): недоступен');
+      }
+      if (!proxyPromise) return first.res;
+      // The public companion answered first. Prefer the Worker stream if it
+      // lands within the grace window; otherwise keep the public fallback.
+      const grace = await Promise.race([
+        proxySettled,
+        new Promise((resolve) => setTimeout(() => resolve({ source: 'grace', ok: false }), YT_HLS_PROXY_GRACE_MS)),
+      ]);
+      if (grace.ok) return grace.res;
+      return first.res;
+    } catch (err) {
+      throw (err && err.err) || err || new Error('YouTube (HLS): недоступен');
     } finally {
-      if (altTimer) clearTimeout(altTimer);
+      if (altTimer) {
+        clearTimeout(altTimer);
+        altTimer = null;
+      }
     }
   })();
 }
