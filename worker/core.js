@@ -1383,7 +1383,10 @@ async function vkLoginValidate(state, payload) {
   if (!nextMethod || nextMethod === 'password') return vkLoginPasswordChallenge(state);
   const methods = await vkLoginMethods(state, jar);
   state.otpMethods = methods;
-  return await vkLoginDeliverOtp(state, jar, methods, nextMethod, payload, 'validate');
+  // The captcha token in payload was spent on validateAccount; forwarding it
+  // to sendOtp* makes VK answer 8 Invalid request, so the first send goes out
+  // clean. A captcha raised by sendOtp* itself is retried in the branch above.
+  return await vkLoginDeliverOtp(state, jar, methods, nextMethod, {}, 'validate');
 }
 
 async function handleVkLoginStart(payload) {
@@ -1531,7 +1534,7 @@ async function vkLoginConnectAuthorize(state, jar, password, payload) {
 // auth_token: need_validate / need_2fa / need_verify continue the login with
 // an OTP step (the app already speaks that challenge), while registration /
 // inactive / linked-provider replies cannot be completed here.
-async function vkLoginPasswordFollowUp(state, jar, responseType, result, payload) {
+async function vkLoginPasswordFollowUp(state, jar, responseType, result) {
   if (responseType === 'need_fields') {
     throw vkLoginError('VK просит заполнить данные профиля — заверши вход в браузере VK и войди по cookies ниже');
   }
@@ -1569,7 +1572,7 @@ async function vkLoginPasswordFollowUp(state, jar, responseType, result, payload
         methods.find((m) => m.canFallback && sendable(m.name)) || methods.find((m) => sendable(m.name));
       if (candidate) chosen = candidate.name;
     }
-    if (chosen) return await vkLoginDeliverOtp(state, jar, methods, chosen, payload, 'password');
+    if (chosen) return await vkLoginDeliverOtp(state, jar, methods, chosen, {}, 'password');
     if (state.otpMethods.length) {
       return vkLoginOtpChallenge(state, preferred || state.otpMethods[0].name, methods);
     }
@@ -1669,7 +1672,7 @@ async function handleVkLoginPassword(payload) {
       state.agreementShown = true;
       continue;
     }
-    const followUp = await vkLoginPasswordFollowUp(state, jar, responseType, result, payload);
+    const followUp = await vkLoginPasswordFollowUp(state, jar, responseType, result);
     state.cookies = Object.fromEntries(jar);
     return json(followUp);
   }

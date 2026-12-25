@@ -429,6 +429,76 @@ async function post(path, body) {
   );
 }
 
+// captcha solved on validateAccount -> next_step sms: the sendOtpSms call must
+// NOT replay the spent success_token/captcha_* fields (VK answers 8 Invalid
+// request); it sends the fresh sid and returns the OTP challenge
+{
+  const calls = [];
+  let validateCount = 0;
+  await withFetchMock(
+    async (url, opts) => {
+      const u = String(url);
+      calls.push({ url: u, body: opts.body ? String(opts.body) : '' });
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validateAccount')) {
+        validateCount++;
+        if (validateCount === 1) {
+          return jsonResponse({
+            error: {
+              error_code: 14,
+              error_msg: 'Captcha needed',
+              redirect_uri: 'https://id.vk.ru/not_robot_captcha?domain=vk.com&session_token=CAP2',
+              remixstlid: 'RLS2',
+              captcha_sid: 'CAPSID2',
+              captcha_ts: 1798200003,
+              captcha_attempt: 1,
+            },
+          });
+        }
+        return jsonResponse({ response: { sid: 'SIDCAP', next_step: { verification_method: 'sms' } } });
+      }
+      if (u.includes('/method/ecosystem.getVerificationMethods')) {
+        return jsonResponse({ response: { methods: [{ name: 'sms', can_fallback: true }] } });
+      }
+      if (u.includes('/method/ecosystem.sendOtpSms')) {
+        return jsonResponse({ response: { status: 'ok' } });
+      }
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const first = await post('/vklogin/start', { login: '79990000000', state: '' });
+      assert.equal(first.body.challenge.type, 'captcha');
+      const second = await post('/vklogin/start', {
+        login: '79990000000',
+        state: first.body.challenge.state,
+        successToken: 'SPENT-TOKEN',
+        remixstlid: 'RLS2',
+        captchaSid: 'CAPSID2',
+        captchaTs: '1798200003',
+        captchaAttempt: '1',
+      });
+      assert.equal(second.status, 200);
+      assert.equal(second.body.challenge.type, 'otp');
+      assert.equal(second.body.challenge.method, 'sms');
+      const validateCalls = calls.filter((c) => c.url.includes('/method/auth.validateAccount'));
+      assert.equal(validateCalls.length, 2);
+      const retryValidate = new URLSearchParams(validateCalls[1].body);
+      assert.equal(retryValidate.get('success_token'), 'SPENT-TOKEN');
+      const smsCalls = calls.filter((c) => c.url.includes('ecosystem.sendOtpSms'));
+      assert.equal(smsCalls.length, 1);
+      const sp = new URLSearchParams(smsCalls[0].body);
+      assert.equal(sp.get('sid'), 'SIDCAP');
+      assert.equal(sp.get('success_token'), null);
+      assert.equal(sp.get('captcha_sid'), null);
+      assert.equal(sp.get('captcha_ts'), null);
+      assert.equal(sp.get('captcha_attempt'), null);
+      assert.equal(sp.get('remixstlid'), null);
+      assert.equal(sp.get('captcha_key'), null);
+      assert.equal(sp.get('anonymous_token'), 'AN1');
+    }
+  );
+}
+
 // push-only 2FA -> otp challenge -> checkOtp -> password challenge
 {
   const calls = [];
