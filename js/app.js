@@ -1,7 +1,7 @@
 import { Api } from './api.js';
 import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
-import { buildWave } from './wave.js';
+import { buildAffinity, buildWave, pickDiscoverySeeds } from './wave.js';
 import { Player } from './player.js';
 import { APP_VERSION } from './config.js';
 import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js';
@@ -168,6 +168,27 @@ let queue = { tracks: [], index: -1, kind: 'search' };
 let waveQueue = [];
 let waveExtending = false;
 let waveExtendPromise = null;
+const waveSeen = new Map(); // discovered online ids -> timestamp, TTL 6h
+const WAVE_SEEN_TTL_MS = 6 * 3600 * 1000;
+const WAVE_EXTERNAL_TTL_MS = 10 * 60 * 1000;
+const WAVE_EXTERNAL_RETRY_MS = 60 * 1000;
+const waveExternal = { fetchedAt: 0, attemptedAt: 0, busy: null, offset: 0 };
+const WAVE_MODES = {
+  familiar: { novelty: 0.25, label: 'Знакомое' },
+  balanced: { novelty: 0.5, label: 'Баланс' },
+  fresh: { novelty: 0.8, label: 'Новое' },
+};
+const VK_GENRE_QUERIES = {
+  1: 'pop', 2: 'rap', 3: 'indie rock', 4: 'rock', 5: 'house', 6: 'dance', 7: 'electro', 8: 'rnb',
+  9: 'acoustic', 10: 'metal', 11: 'indie', 12: 'music', 14: 'jazz', 15: 'classical', 16: 'folk',
+  17: 'soundtrack', 18: 'reggae', 19: 'trance', 20: 'blues', 21: 'country', 22: 'hard rock', 24: 'techno',
+  27: 'drum and bass', 28: 'dubstep', 30: 'dub', 31: 'bass', 32: 'disco', 33: 'funk', 34: 'electronic',
+  35: 'soul', 36: 'lounge', 37: 'chillout', 38: 'ambient', 39: 'downtempo', 40: 'psychedelic',
+  41: 'psychedelic rock', 42: 'rhythm and blues', 43: 'garage rock', 44: 'britpop', 46: 'grunge',
+  47: 'new wave', 48: 'ska', 49: 'punk', 50: 'industrial', 51: 'post-punk', 54: 'instrumental',
+  59: 'pop rock', 60: 'symphonic rock', 64: 'thrash metal', 66: 'gothic metal', 72: 'metalcore',
+  73: 'hardcore', 74: 'deathcore',
+};
 let searchResult = null;
 let searchResults = [];
 let catalogView = { playlistId: null };
@@ -389,6 +410,17 @@ function updateNowPlayingUI() {
   favBtn.classList.toggle('on', fav);
   favBtn.setAttribute('aria-pressed', fav ? 'true' : 'false');
   favBtn.textContent = fav ? '\u2665 В избранном' : '\u2661 В избранное';
+  const dislikeBtn = $('npDislike');
+  if (dislikeBtn) {
+    const inWave = queue.kind === 'wave';
+    dislikeBtn.hidden = !inWave;
+    if (inWave) {
+      const banned = Array.isArray(state.waveDisliked) && state.waveDisliked.includes(currentTrack.id);
+      dislikeBtn.classList.toggle('on', banned);
+      dislikeBtn.setAttribute('aria-pressed', banned ? 'true' : 'false');
+      dislikeBtn.textContent = banned ? '\u21ba Вернуть в волну' : '\u2298 Не нравится';
+    }
+  }
   const sourceWrap = $('npSourceWrap');
   if (sourceWrap) {
     const showSource = !isOnlineTrack(currentTrack);
@@ -968,7 +1000,10 @@ function setMediaMeta(track) {
 function markSkipIfEarly() {
   if (!currentTrack) return;
   const dur = player.duration || (currentTrack.durationMs || 0) / 1000;
-  if (dur > 20 && player.currentTime < dur - 5) {
+  if (!(dur > 20)) return;
+  const pos = Number(player.currentTime) || 0;
+  const threshold = Math.min(30, Math.max(10, dur * 0.4));
+  if (pos > 0.5 && pos < threshold) {
     Store.bumpStats(state, currentTrack.id, 'skips');
     persist();
   }
@@ -1006,6 +1041,7 @@ async function advance(delta, fromEnded) {
     return;
   }
   await playQueue(next, { userGesture: false });
+  if (queue.kind === 'wave' && delta > 0) rebalanceWaveFuture();
 }
 
 function manualNext() {
@@ -1024,64 +1060,544 @@ function manualPrev() {
 /* ------------------------------------------------------------------ */
 /*  Wave                                                               */
 /* ------------------------------------------------------------------ */
+function waveModeKey() {
+  return WAVE_MODES[state.config.waveMode] ? state.config.waveMode : 'balanced';
+}
+
+function waveModeConfig() {
+  return WAVE_MODES[waveModeKey()];
+}
+
+function waveTracksMap() {
+  const map = {};
+  for (const [id, t] of Object.entries(state.catalog || {})) {
+    if (t && typeof t === 'object') map[t.id || id] = t;
+  }
+  // Online favorites (SoundCloud / YouTube) are real playable tracks too:
+  // keep them in the wave pool so they can seed discovery and play mixed in.
+  for (const t of state.onlineFavorites || []) {
+    if (t && t.id) map[t.id] = t;
+  }
+  return map;
+}
+
+function waveFavoriteIds() {
+  const ids = Array.isArray(state.favorites) ? state.favorites.slice() : [];
+  for (const t of state.onlineFavorites || []) {
+    if (t && t.id && !ids.includes(t.id)) ids.push(t.id);
+  }
+  return ids;
+}
+
 function waveData() {
   return {
-    tracks: state.catalog,
-    favorites: state.favorites,
-    playlists: state.playlists,
-    waveStats: state.waveStats,
+    tracks: waveTracksMap(),
+    favorites: waveFavoriteIds(),
+    playlists: state.playlists || [],
+    wavePool: state.wavePool || {},
+    waveStats: state.waveStats || {},
+    dislikes: state.waveDisliked || [],
   };
 }
 
-async function discoverForWave(excludeTracks = []) {
-  const all = Object.values(state.catalog).filter((t) => t && t.artist);
-  if (!all.length) return [];
-  const seeds = Store.favoriteTracks(state).filter((t) => t && t.artist && t.source !== 'soundcloud' && t.source !== 'youtube');
-  const pool = seeds.length ? seeds : all;
-  const seed = pool[Math.floor(Math.random() * pool.length)];
-  const res = await api.scSearch(seed.artist, 15);
-  const known = new Set(excludeTracks.map((t) => t && t.id));
-  for (const id of Object.keys(state.catalog)) known.add(id);
-  for (const m of Object.values(state.sourceMap)) if (m && m.providerId) known.add(`online:soundcloud:${m.providerId}`);
-  for (const t of state.onlineFavorites || []) if (t && t.id) known.add(t.id);
+function waveBuildOptions(count, excludeIds = [], avoid = null) {
+  const mode = waveModeConfig();
+  const disliked = new Set(state.waveDisliked || []);
+  const exclude = [...new Set([...(excludeIds || []).map(String), ...disliked])];
+  return {
+    count,
+    exclude,
+    avoid,
+    discoveryShare: Math.min(0.85, Math.max(0.2, 0.25 + 0.55 * mode.novelty)),
+    novelty: mode.novelty,
+    diversity: mode.novelty,
+    dislikes: [...disliked],
+  };
+}
+
+function newWaveBatch(count, excludeIds = [], avoid = null) {
+  const map = waveTracksMap();
+  const ids = buildWave(waveData(), waveBuildOptions(count, excludeIds, avoid));
+  return ids
+    .map((id) => map[id])
+    .filter(Boolean)
+    .map((t) => ({ ...t }));
+}
+
+function recentPlayedIds(hours = 3) {
+  const now = Date.now();
   const out = [];
-  for (const r of res) {
-    if (!r.providerId) continue;
-    const track = trackFromSearch(r);
-    if (known.has(track.id)) continue;
-    if (artistScore(seed.artist, r.artist) < 0.6) continue;
-    track.discovered = true;
-    out.push(track);
-    if (out.length >= 2) break;
+  for (const [id, st] of Object.entries(state.waveStats || {})) {
+    if (st && st.lastPlayedAt && now - Number(st.lastPlayedAt) < hours * 3600_000) out.push(id);
   }
   return out;
 }
 
-function newWaveBatch(count, excludeIds) {
-  const ids = buildWave(waveData(), { count, exclude: excludeIds });
-  return ids.map((id) => state.catalog[id]).filter(Boolean).map((t) => ({ ...t }));
+function markWaveSeen(ids) {
+  const now = Date.now();
+  for (const id of ids || []) if (id) waveSeen.set(String(id), now);
+  for (const [id, at] of waveSeen) {
+    if (now - at > WAVE_SEEN_TTL_MS) waveSeen.delete(id);
+  }
+  while (waveSeen.size > 400) waveSeen.delete(waveSeen.keys().next().value);
+}
+
+function wasWaveSeen(id) {
+  const key = String(id || '');
+  const at = waveSeen.get(key);
+  if (!at) return false;
+  if (Date.now() - at > WAVE_SEEN_TTL_MS) {
+    waveSeen.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function waveExternalProviders() {
+  return {
+    vk: vkHasCookies() || (!!state.config.vkToken && vkTokenAlive()),
+    yandex: !!state.config.yandexToken,
+  };
+}
+
+function wavePoolUnseenCount() {
+  const map = waveTracksMap();
+  const pool = state.wavePool || {};
+  const active = new Set((queue.kind === 'wave' ? queue.tracks : waveQueue).map((t) => t && t.id));
+  const now = Date.now();
+  let n = 0;
+  for (const id of Object.keys(pool)) {
+    if (!map[id] || active.has(id)) continue;
+    const st = state.waveStats[id];
+    if (st && st.lastPlayedAt && now - Number(st.lastPlayedAt) < 6 * 3600_000) continue;
+    n++;
+  }
+  return n;
+}
+
+async function runWaveExternalFetch() {
+  const providers = waveExternalProviders();
+  const offset = Math.max(0, Number(waveExternal.offset) || 0);
+  const jobs = [];
+  if (providers.vk) {
+    jobs.push(
+      Vk.fetchRecommendations(api, state.config.vkToken || 'web-cookies', state.config.vkUid || null, {
+        count: 50,
+        offset,
+      }).then((tracks) => ({ provider: 'vk', tracks, offset }))
+    );
+  }
+  if (providers.yandex) {
+    jobs.push(
+      Yandex.fetchWaveTracks(api, state.config.yandexToken, { limit: 50 }).then((tracks) => ({
+        provider: 'yandex',
+        tracks,
+      }))
+    );
+  }
+  if (!jobs.length) return { added: 0, existing: 0, providers: [] };
+  const settled = await Promise.allSettled(jobs);
+  const found = [];
+  const notes = [];
+  for (const r of settled) {
+    if (r.status === 'fulfilled') {
+      const list = Array.isArray(r.value.tracks) ? r.value.tracks : [];
+      notes.push(`${r.value.provider}:${list.length}${r.value.offset ? '@' + r.value.offset : ''}`);
+      for (const t of list) {
+        if (!t || !t.id) continue;
+        found.push({
+          ...t,
+          metrics: { ...(t.metrics || {}), recommended: (t.metrics && t.metrics.recommended) || r.value.provider },
+        });
+      }
+      if (r.value.provider === 'vk') {
+        if (list.length) waveExternal.offset = offset + list.length;
+        else if (offset > 0) waveExternal.offset = 0;
+      }
+    } else {
+      const msg = (r.reason && r.reason.message) || 'failed';
+      notes.push(`error:${String(msg).slice(0, 140)}`);
+    }
+  }
+  if (!found.length) {
+    trace('wave', 'external-empty', { providers: notes });
+    return { added: 0, existing: 0, providers: notes };
+  }
+  const byId = new Map();
+  for (const t of found) if (!byId.has(t.id)) byId.set(t.id, t);
+  const stats = Store.addWavePoolTracks(state, [...byId.values()], 'wave');
+  if (offset > 0 && stats.added === 0) waveExternal.offset = 0;
+  if (stats.added || stats.existing) persist();
+  trace('wave', 'external', { providers: notes, added: stats.added, existing: stats.existing });
+  if ((stats.added || stats.existing) && queue.kind !== 'wave') buildWavePreview();
+  return { ...stats, providers: notes };
+}
+
+function refreshWaveExternal({ force = false, wait = false } = {}) {
+  const now = Date.now();
+  const providers = waveExternalProviders();
+  if (!providers.vk && !providers.yandex) return Promise.resolve({ skipped: true, added: 0, existing: 0 });
+  if (!force && waveExternal.fetchedAt && now - waveExternal.fetchedAt < WAVE_EXTERNAL_TTL_MS) {
+    return Promise.resolve({ skipped: true, added: 0, existing: 0 });
+  }
+  if (force && waveExternal.attemptedAt && now - waveExternal.attemptedAt < WAVE_EXTERNAL_RETRY_MS) {
+    return Promise.resolve({ skipped: true, added: 0, existing: 0 });
+  }
+  if (waveExternal.busy) return wait ? waveExternal.busy : Promise.resolve({ busy: true });
+  waveExternal.attemptedAt = now;
+  const run = runWaveExternalFetch()
+    .catch((e) => {
+      trace('wave', 'external-error', { error: (e && e.message) || String(e) });
+      return { added: 0, existing: 0, providers: [] };
+    })
+    .finally(() => {
+      waveExternal.fetchedAt = Date.now();
+      if (waveExternal.busy === run) waveExternal.busy = null;
+    });
+  waveExternal.busy = run;
+  return wait ? run : Promise.resolve({ started: true });
+}
+
+function maybeReplenishWavePool() {
+  const providers = waveExternalProviders();
+  if (!providers.vk && !providers.yandex) return;
+  if (waveExternal.busy) return;
+  if (wavePoolUnseenCount() >= 10) return;
+  refreshWaveExternal({ force: true }).catch(() => {});
+}
+
+function waveSeedProviderId(track) {
+  if (!track) return '';
+  const id = String(track.id || '');
+  if (id.startsWith('online:soundcloud:')) {
+    return String(track.sourceKey || track.providerId || id.split(':')[2] || '');
+  }
+  const map = state.sourceMap && state.sourceMap[track.id];
+  if (map && map.provider === 'soundcloud' && map.providerId) return String(map.providerId);
+  if (track.source === 'soundcloud' && (track.sourceKey || track.providerId)) {
+    return String(track.sourceKey || track.providerId);
+  }
+  return '';
+}
+
+function waveKnownIds(extraIds = []) {
+  const known = new Set();
+  for (const id of Object.keys(state.catalog || {})) known.add(id);
+  for (const t of state.onlineFavorites || []) if (t && t.id) known.add(t.id);
+  for (const m of Object.values(state.sourceMap || {})) {
+    if (m && m.providerId && (m.provider === 'soundcloud' || m.provider === 'youtube')) {
+      known.add(`online:${m.provider}:${m.providerId}`);
+    }
+  }
+  for (const id of state.waveDisliked || []) known.add(String(id));
+  for (const id of extraIds || []) if (id) known.add(String(id));
+  return known;
+}
+
+function discoveryDurationOk(r, { minSec = 45, maxSec = 900 } = {}) {
+  if (!r || !r.providerId) return false;
+  const sec = Number(r.durationSec) || 0;
+  if (!(sec >= minSec && sec <= maxSec)) return false;
+  return !!(String(r.title || '').trim() && String(r.artist || '').trim());
+}
+
+function waveGenreQueries(data, limit = 2) {
+  const affinity = buildAffinity(data || {});
+  return [...affinity.genre.entries()]
+    .filter(([id, value]) => VK_GENRE_QUERIES[id] && value > 0)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([id]) => VK_GENRE_QUERIES[id]);
+}
+
+function withSoftTimeout(promise, ms, fallback) {
+  let timer = null;
+  return Promise.race([
+    Promise.resolve(promise).catch(() => fallback),
+    new Promise((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function waveCandidateFromSearch(r, source, weight) {
+  const track = trackFromSearch(r);
+  track.discovered = true;
+  track.discoveredFrom = source;
+  track.metrics = { ...(track.metrics || {}), recommended: source };
+  track._waveWeight = weight;
+  return track;
+}
+
+async function discoverForWave(excludeTracks = [], { limit = null } = {}) {
+  const data = waveData();
+  const mode = waveModeConfig();
+  const wanted = limit !== null ? limit : Math.max(2, Math.min(6, 2 + Math.round(mode.novelty * 4)));
+  const seeds = pickDiscoverySeeds(data, { count: 4 });
+  if (!seeds.length) return [];
+  const known = waveKnownIds((excludeTracks || []).map((t) => t && t.id));
+  const affinity = buildAffinity(data);
+  const artistCandidates = [];
+  const relatedCandidates = [];
+  const jobs = [];
+
+  // 1) SoundCloud related graph: a real "radio" from SoundCloud favorites,
+  //    cached matches and tracks already playing in the wave.
+  const relatedSeeds = [];
+  const addRelatedSeed = (pid, artist) => {
+    const id = String(pid || '').replace(/[^0-9]/g, '');
+    if (!id || relatedSeeds.some((s) => s.id === id)) return;
+    relatedSeeds.push({ id, artist: artist || '' });
+  };
+  for (const t of seeds) {
+    if (relatedSeeds.length >= 2) break;
+    const pid = waveSeedProviderId(t);
+    if (pid) addRelatedSeed(pid, t.artist);
+  }
+  for (const t of excludeTracks || []) {
+    if (relatedSeeds.length >= 2) break;
+    if (t && t.source === 'soundcloud') addRelatedSeed(t.sourceKey || t.providerId, t.artist);
+  }
+  for (const s of relatedSeeds) {
+    jobs.push(
+      withSoftTimeout(api.scRelated(s.id, 20), 7000, []).then((list) => {
+        for (const r of list || []) {
+          if (!discoveryDurationOk(r)) continue;
+          const t = waveCandidateFromSearch(r, 'soundcloud-related', 1.6);
+          if (known.has(t.id) || wasWaveSeen(t.id)) continue;
+          const aff = affinity.artist.get(String(r.artist || '').trim().toLowerCase()) || 0;
+          const seedMatch = s.artist && artistScore(s.artist, r.artist) >= 0.55 ? 1.1 : 0;
+          t._waveWeight = 1.6 + Math.max(0, aff) + seedMatch;
+          relatedCandidates.push(t);
+        }
+      })
+    );
+  }
+
+  // 2) Artist searches: new tracks by the strongest seed artists.
+  const artistSeeds = seeds.filter((t) => t && t.artist).slice(0, 2);
+  for (const seed of artistSeeds) {
+    jobs.push(
+      withSoftTimeout(api.scSearch(seed.artist, 15), 7000, []).then((list) => {
+        let taken = 0;
+        const seedAff = affinity.artist.get(String(seed.artist).trim().toLowerCase()) || 0;
+        for (const r of list || []) {
+          if (taken >= 3) break;
+          if (!discoveryDurationOk(r)) continue;
+          if (artistScore(seed.artist, r.artist) < 0.55) continue;
+          const t = waveCandidateFromSearch(r, 'soundcloud-artist', 2.2);
+          if (known.has(t.id) || wasWaveSeen(t.id)) continue;
+          t._waveWeight = 2.2 + Math.max(0, seedAff) * 0.5 - taken * 0.35;
+          artistCandidates.push(t);
+          taken++;
+        }
+      })
+    );
+  }
+
+  // 3) Genre exploration from the library's strongest genreId.
+  const genreQuery = waveGenreQueries(data, 1)[0];
+  if (genreQuery) {
+    jobs.push(
+      withSoftTimeout(api.scSearch(genreQuery, 20), 7000, []).then((list) => {
+        let taken = 0;
+        for (const r of list || []) {
+          if (taken >= 4) break;
+          if (!discoveryDurationOk(r, { minSec: 60, maxSec: 900 })) continue;
+          const t = waveCandidateFromSearch(r, 'soundcloud-genre', 1.1);
+          if (known.has(t.id) || wasWaveSeen(t.id)) continue;
+          const aff = affinity.artist.get(String(r.artist || '').trim().toLowerCase()) || 0;
+          t._waveWeight = 1.1 + Math.max(0, aff) * 0.6;
+          artistCandidates.push(t);
+          taken++;
+        }
+      })
+    );
+  }
+
+  if (jobs.length) await Promise.allSettled(jobs);
+
+  // 4) YouTube fallback when SoundCloud returned almost nothing.
+  if (artistCandidates.length + relatedCandidates.length < Math.min(2, wanted) && artistSeeds[0]) {
+    try {
+      const yt = await withSoftTimeout(api.ytSearch(artistSeeds[0].artist, 10), 7000, []);
+      let taken = 0;
+      for (const r of yt || []) {
+        if (taken >= 2) break;
+        if (!discoveryDurationOk(r)) continue;
+        if (artistScore(artistSeeds[0].artist, r.artist || r.title) < 0.5) continue;
+        const t = waveCandidateFromSearch(r, 'youtube-search', 1.0);
+        if (known.has(t.id) || wasWaveSeen(t.id)) continue;
+        t._waveWeight = 1.0;
+        artistCandidates.push(t);
+        taken++;
+      }
+    } catch {
+      // Both providers failed: keep the local wave going.
+    }
+  }
+
+  const merged = [...artistCandidates, ...relatedCandidates].sort(
+    (a, b) => (b._waveWeight || 0) - (a._waveWeight || 0)
+  );
+  const picked = [];
+  const seenIds = new Set();
+  const seenNames = new Set();
+  const artistCounts = new Map();
+  for (const t of merged) {
+    if (picked.length >= wanted) break;
+    if (seenIds.has(t.id) || known.has(t.id) || wasWaveSeen(t.id)) continue;
+    const artist = String(t.artist || '').trim().toLowerCase();
+    const nameKey = `${artist}|${String(t.title || '').trim().toLowerCase()}`;
+    if (seenNames.has(nameKey)) continue;
+    if ((artistCounts.get(artist) || 0) >= 2) continue;
+    seenIds.add(t.id);
+    seenNames.add(nameKey);
+    artistCounts.set(artist, (artistCounts.get(artist) || 0) + 1);
+    picked.push(t);
+  }
+  for (let i = picked.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [picked[i], picked[j]] = [picked[j], picked[i]];
+  }
+  for (const t of picked) markWaveSeen([t.id]);
+  return picked.map((t) => {
+    const { _waveWeight, ...clean } = t;
+    return clean;
+  });
+}
+
+function waveHintText() {
+  const providers = waveExternalProviders();
+  const ext = [providers.vk ? 'VK' : '', providers.yandex ? 'Яндекс' : ''].filter(Boolean);
+  const base = 'Бесконечная: избранное, история, похожие треки из SoundCloud';
+  if (ext.length) {
+    return `${base} и рекомендации ${ext.join(' + ')}. ♥ — нравится, ⊘ — не показывать.`;
+  }
+  return `${base}. Подключи VK или Яндекс в настройках — подтянутся их рекомендации. ♥ — нравится, ⊘ — не показывать.`;
+}
+
+function updateWaveModeButtons() {
+  const key = waveModeKey();
+  document.querySelectorAll('[data-wave-mode]').forEach((btn) => {
+    const active = btn.dataset.waveMode === key;
+    btn.classList.toggle('active', active);
+    btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+  });
+}
+
+function setWaveMode(mode) {
+  if (!WAVE_MODES[mode]) return;
+  state.config.waveMode = mode;
+  persist();
+  updateWaveModeButtons();
+  if (queue.kind === 'wave' && currentTrack) {
+    rebalanceWaveFuture();
+    renderWave();
+  } else {
+    waveQueue = newWaveBatch(20, recentPlayedIds());
+    renderWave();
+  }
+  toast(`Волна: ${WAVE_MODES[mode].label.toLowerCase()}`, 1600);
 }
 
 function buildWavePreview(count = 20) {
-  if (queue.kind === 'wave' && queue.tracks.length) return;
-  waveQueue = newWaveBatch(count, []);
+  if (queue.kind !== 'wave' || !queue.tracks.length) {
+    waveQueue = newWaveBatch(count, recentPlayedIds());
+  }
+  updateWaveModeButtons();
+  if (!$('waveHint')) return;
   $('waveHint').textContent = waveQueue.length
-    ? 'Листай — волна бесконечная, по пути подтянет похожие треки из SoundCloud.'
+    ? waveHintText()
     : 'Каталог пуст: добавь треки в избранное, найди их в поиске или импортируй плейлисты в настройках.';
   renderWave();
 }
 
 function renderWave() {
+  if (!$('waveList')) return;
+  updateWaveModeButtons();
   const list = queue.kind === 'wave' && queue.tracks.length ? queue.tracks : waveQueue;
+  const hint = $('waveHint');
+  if (hint) {
+    hint.textContent = list.length
+      ? waveHintText()
+      : 'Каталог пуст: добавь треки в избранное, найди их в поиске или импортируй плейлисты в настройках.';
+  }
   $('waveList').innerHTML = list
     .map((t, i) => {
       const cur = queue.kind === 'wave' && !!currentTrack && i === queue.index;
-      return rowHtml(t, i, { current: cur, durationSec: (t.durationMs || 0) / 1000 });
+      return rowHtml(t, i, { current: cur, durationSec: (t.durationMs || 0) / 1000, dislike: true });
     })
     .join('');
   highlightCurrent();
   const active = queue.kind === 'wave' && !!currentTrack;
   $('wavePlay').textContent = active ? (player.paused ? 'Продолжить волну' : 'Играет') : 'Включить волну';
+  $('wavePlay').disabled = !list.length;
+}
+
+/**
+ * Rewrite the future part of an active wave after a feedback signal (skip,
+ * like, dislike, mode switch), keeping current track and the already
+ * prefetched next one untouched.
+ */
+function rebalanceWaveFuture() {
+  if (queue.kind !== 'wave' || queue.index < 0 || !queue.tracks.length) return;
+  const keep = Math.min(queue.tracks.length, queue.index + 2);
+  const head = queue.tracks.slice(0, keep);
+  const headIds = new Set(head.map((t) => t.id));
+  const keepFuture = queue.tracks.slice(keep).filter((t) => t && t.discovered && !headIds.has(t.id));
+  const keepFutureIds = new Set(keepFuture.map((t) => t.id));
+  const exclude = queue.tracks
+    .slice(Math.max(0, queue.index - 12), keep)
+    .map((t) => t.id)
+    .filter((id) => !keepFutureIds.has(id));
+  const fresh = [...new Set(exclude)].length
+    ? newWaveBatch(12, exclude).filter((t) => !headIds.has(t.id) && !keepFutureIds.has(t.id))
+    : [];
+  if (!fresh.length && !keepFuture.length && queue.tracks.length > keep) return;
+  queue.tracks = head.concat(fresh, keepFuture);
+  waveQueue = queue.tracks;
+  renderWave();
+  prefetchNext();
+}
+
+let waveDiscoveryPromise = null;
+async function topUpWaveDiscovery() {
+  if (queue.kind !== 'wave' || !queue.tracks.length) return [];
+  if (waveDiscoveryPromise) return waveDiscoveryPromise;
+  waveDiscoveryPromise = (async () => {
+    try {
+      const discovered = await discoverForWave(queue.tracks.slice()).catch(() => []);
+      if (queue.kind !== 'wave' || !discovered.length) return [];
+      const seen = new Set(queue.tracks.map((t) => t.id));
+      const picked = discovered.filter((t) => t && !seen.has(t.id));
+      if (!picked.length) return [];
+      const baseIndex = Math.max(0, queue.index);
+      const tailLen = Math.max(1, queue.tracks.length - (baseIndex + 1));
+      const gap = Math.max(1, Math.floor(tailLen / (picked.length + 1)));
+      let offset = Math.max(baseIndex + 1, baseIndex + 2);
+      let added = 0;
+      for (const t of picked) {
+        if (seen.has(t.id)) continue;
+        const pos = Math.min(queue.tracks.length, Math.max(baseIndex + 1, offset));
+        queue.tracks.splice(pos, 0, t);
+        seen.add(t.id);
+        added++;
+        offset = pos + 1 + gap;
+      }
+      if (added) {
+        waveQueue = queue.tracks;
+        renderWave();
+        prefetchNext();
+      }
+      return picked.slice(0, added);
+    } finally {
+      waveDiscoveryPromise = null;
+    }
+  })();
+  return waveDiscoveryPromise;
 }
 
 async function ensureWaveQueue(force = false) {
@@ -1097,19 +1613,11 @@ async function ensureWaveQueue(force = false) {
   waveExtendPromise = (async () => {
     try {
       const exclude = queue.tracks.slice(Math.max(0, queue.index - 12)).map((t) => t.id);
-      const local = newWaveBatch(12, exclude);
+      const avoid = queue.tracks.length ? queue.tracks[queue.tracks.length - 1].id : null;
+      const local = newWaveBatch(12, exclude, avoid);
       const seen = new Set(queue.tracks.map((t) => t.id));
-      for (const t of local) {
-        if (!seen.has(t.id)) {
-          queue.tracks.push(t);
-          seen.add(t.id);
-        }
-      }
-      waveQueue = queue.tracks;
-      renderWave();
-      const discovered = await discoverForWave(queue.tracks).catch(() => []);
       let added = 0;
-      for (const t of discovered) {
+      for (const t of local) {
         if (!seen.has(t.id)) {
           queue.tracks.push(t);
           seen.add(t.id);
@@ -1121,6 +1629,10 @@ async function ensureWaveQueue(force = false) {
         renderWave();
         prefetchNext();
       }
+      if (queue.tracks.length - queue.index < 8) {
+        await topUpWaveDiscovery();
+      }
+      maybeReplenishWavePool();
     } finally {
       waveExtending = false;
       waveExtendPromise = null;
@@ -1141,20 +1653,83 @@ async function playWaveFrom(index = 0, { userGesture = false } = {}) {
   }
   await playQueue(index, { userGesture });
   ensureWaveQueue();
+  topUpWaveDiscovery();
+  maybeReplenishWavePool();
 }
 
 function refreshWaveStart() {
   queue = { tracks: [], index: -1, kind: 'wave' };
-  waveQueue = newWaveBatch(20, []);
-  if (!waveQueue.length) buildWavePreview();
-  else renderWave();
-  if (waveQueue.length) {
+  const avoid = recentPlayedIds(3)[0] || null;
+  waveQueue = newWaveBatch(20, recentPlayedIds(3), avoid);
+  if (!waveQueue.length) {
+    buildWavePreview();
+    if (!waveQueue.length) return;
     queue.tracks = waveQueue.slice();
     playQueue(0, { userGesture: true });
     ensureWaveQueue();
-  } else {
-    buildWavePreview();
+    topUpWaveDiscovery();
+    maybeReplenishWavePool();
+    return;
   }
+  renderWave();
+  queue.tracks = waveQueue.slice();
+  playQueue(0, { userGesture: true });
+  ensureWaveQueue();
+  topUpWaveDiscovery();
+  maybeReplenishWavePool();
+}
+
+async function dislikeTrack(track, { silent = false } = {}) {
+  if (!track || !track.id) return;
+  const id = String(track.id);
+  if (!Array.isArray(state.waveDisliked)) state.waveDisliked = [];
+  const already = state.waveDisliked.includes(id);
+  if (already) {
+    state.waveDisliked = state.waveDisliked.filter((x) => x !== id);
+    persist();
+    if (!silent) toast('Вернули в волну', 1500);
+    renderWave();
+    updateNowPlayingUI();
+    return;
+  }
+  state.waveDisliked.unshift(id);
+  if (state.waveDisliked.length > 500) state.waveDisliked.length = 500;
+  Store.bumpStats(state, id, 'dislikes');
+  persist();
+  if (!silent) toast('Больше не появится в волне', 1700);
+  updateNowPlayingUI();
+  const wasCurrentWave = queue.kind === 'wave' && !!currentTrack && currentTrack.id === id;
+  if (wasCurrentWave) {
+    // Skip first so the wave keeps playing; advance() recalibrates the future
+    // using the dislike that was just recorded.
+    await advance(1, false);
+    const qi = queue.tracks.findIndex((t) => t && t.id === id);
+    if (qi >= 0) {
+      queue.tracks.splice(qi, 1);
+      if (qi < queue.index) queue.index--;
+      else if (qi === queue.index) queue.index = Math.max(-1, qi - 1);
+    }
+    waveQueue = queue.tracks;
+    persist();
+    renderWave();
+    updateNowPlayingUI();
+    return;
+  }
+  if (queue.kind === 'wave') {
+    const qi = queue.tracks.findIndex((t) => t && t.id === id);
+    if (qi >= 0) {
+      queue.tracks.splice(qi, 1);
+      if (qi < queue.index) queue.index--;
+      else if (qi === queue.index) queue.index = Math.max(-1, qi - 1);
+    }
+    waveQueue = queue.tracks;
+  } else {
+    waveQueue = waveQueue.filter((t) => t && t.id !== id);
+  }
+  persist();
+  renderWave();
+  if (queue.kind === 'wave' && currentTrack) rebalanceWaveFuture();
+  updateNowPlayingUI();
 }
 
 /* ------------------------------------------------------------------ */
@@ -1167,11 +1742,14 @@ function coverHtml(cover, cls = '') {
   return `<div class="cover ${cls}">\u266A</div>`;
 }
 
-function rowHtml(track, idx, { current = false, durationSec = null, cover = null, deletable = false } = {}) {
+function rowHtml(track, idx, { current = false, durationSec = null, cover = null, deletable = false, dislike = false } = {}) {
   const dur = durationSec !== null ? durationSec : (track.durationMs || 0) / 1000;
   const fav = Store.isFavorite(state, track.id);
   const delBtn = deletable
     ? `<button class="icon-btn del" data-act="del" data-idx="${idx}" aria-label="Удалить трек" title="Удалить трек"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2zM6 9h12l-1 12H7L6 9zm4 2h1.5v8H10zm3 0h1.5v8H13z"/></svg></button>`
+    : '';
+  const dislikeBtn = dislike
+    ? `<button class="icon-btn dislike" data-act="dislike" data-idx="${idx}" aria-label="Не нравится" title="Не нравится — больше не показывать в волне"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm3.5 13.1-1.4 1.4L12 14.4l-2.1 2.1-1.4-1.4 2.1-2.1-2.1-2.1 1.4-1.4L12 11.6l2.1-2.1 1.4 1.4-2.1 2.1 2.1 2.1z"/></svg></button>`
     : '';
   return `<div class="row-item${current ? ' current' : ''}" data-idx="${idx}" data-track-id="${esc(track.id)}" data-track-source="${esc(track.source || '')}" data-track-online="${isOnlineTrack(track) ? '1' : '0'}">
     ${coverHtml(cover !== null ? cover : track.cover)}
@@ -1181,6 +1759,7 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
     </div>
     ${dur > 0 ? `<div class="t-dur">${fmtTime(dur)}</div>` : ''}
     ${delBtn}
+    ${dislikeBtn}
     <button class="icon-btn${fav ? ' fav' : ''}" data-act="fav" data-idx="${idx}" aria-label="В избранное">${fav ? '\u2665' : '\u2661'}</button>
   </div>`;
 }
@@ -1503,6 +2082,7 @@ function toggleFavTrack(track, { silent = false } = {}) {
   renderCatalog();
   renderWave();
   if (queue.kind !== 'wave') buildWavePreview();
+  else if (currentTrack) rebalanceWaveFuture();
   if (currentTrack) {
     updateNowPlayingUI();
     if (currentTrack.id === track.id) setMediaMeta(currentTrack);
@@ -2012,12 +2592,20 @@ function wireEvents() {
     playWaveFrom(0, { userGesture: true });
   });
   $('waveRefresh').addEventListener('click', refreshWaveStart);
+  document.querySelectorAll('[data-wave-mode]').forEach((btn) => {
+    btn.addEventListener('click', () => setWaveMode(btn.dataset.waveMode));
+  });
   $('waveList').addEventListener('click', (e) => {
+    const dislikeBtn = e.target.closest('[data-act="dislike"]');
     const favBtn = e.target.closest('[data-act="fav"]');
     const row = e.target.closest('.row-item');
     if (!row) return;
     const idx = Number(row.dataset.idx);
     const list = queue.kind === 'wave' && queue.tracks.length ? queue.tracks : waveQueue;
+    if (dislikeBtn) {
+      dislikeTrack(list[idx]);
+      return;
+    }
     if (favBtn) {
       toggleFavTrack(list[idx]);
       return;
@@ -2131,6 +2719,13 @@ function wireEvents() {
     if (!currentTrack) return;
     toggleFavTrack(currentTrack);
   });
+  const npDislike = $('npDislike');
+  if (npDislike) {
+    npDislike.addEventListener('click', () => {
+      if (!currentTrack) return;
+      dislikeTrack(currentTrack);
+    });
+  }
   $('npSource').addEventListener('change', () => {
     if (!currentTrack || isOnlineTrack(currentTrack)) return;
     const value = $('npSource').value;

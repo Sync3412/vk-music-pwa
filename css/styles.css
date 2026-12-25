@@ -668,6 +668,52 @@ svg {
   fill: currentColor;
 }
 
+.wave-modes {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  margin-top: 12px;
+  padding: 3px;
+  border-radius: 999px;
+  background: rgba(8, 20, 56, 0.28);
+}
+
+.wave-mode {
+  min-height: 30px;
+  padding: 0 12px;
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.82);
+  font-size: 12.5px;
+  font-weight: 650;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s;
+}
+
+.wave-mode.active {
+  background: #fff;
+  color: #0b2c66;
+}
+
+.icon-btn.dislike {
+  width: 34px;
+  height: 34px;
+  color: #6c768d;
+}
+
+.icon-btn.dislike svg {
+  width: 19px;
+  height: 19px;
+}
+
+.icon-btn.dislike:hover,
+.icon-btn.dislike:active {
+  color: #ffb347;
+  background: rgba(255, 179, 71, 0.12);
+}
+
 /* ------------------------------------------------------------------ */
 /*  Catalog                                                            */
 /* ------------------------------------------------------------------ */

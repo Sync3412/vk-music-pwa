@@ -181,18 +181,10 @@ function pickCover(track) {
   return /^https:\/\//i.test(cover) ? cover : '';
 }
 
-async function handleScSearch(url, env) {
-  const q = String(url.searchParams.get('q') || '').trim();
-  if (q.length < 2) return json({ collection: [], query: q }, 200, { 'cache-control': 'public, max-age=60' });
-  const lim = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
-  const cacheKey = `${q.toLowerCase()}|${lim}`;
-  const cached = cacheGet(scSearchCache, cacheKey);
-  if (cached) return json(cached, 200, { 'cache-control': 'public, max-age=120' });
-  const data = await scApi(env, `/search/tracks?q=${encodeURIComponent(q)}&limit=${lim}&app_locale=ru`);
-  const raw = Array.isArray(data.collection) ? data.collection : [];
+function normalizeScCollection(raw, lim) {
   const seen = new Set();
   const collection = [];
-  for (const t of raw) {
+  for (const t of Array.isArray(raw) ? raw : []) {
     if (!t || !t.id) continue;
     const id = String(t.id);
     if (seen.has(id)) continue;
@@ -211,7 +203,39 @@ async function handleScSearch(url, env) {
     });
     if (collection.length >= lim) break;
   }
+  return collection;
+}
+
+async function handleScSearch(url, env) {
+  const q = String(url.searchParams.get('q') || '').trim();
+  if (q.length < 2) return json({ collection: [], query: q }, 200, { 'cache-control': 'public, max-age=60' });
+  const lim = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+  const cacheKey = `${q.toLowerCase()}|${lim}`;
+  const cached = cacheGet(scSearchCache, cacheKey);
+  if (cached) return json(cached, 200, { 'cache-control': 'public, max-age=120' });
+  const data = await scApi(env, `/search/tracks?q=${encodeURIComponent(q)}&limit=${lim}&app_locale=ru`);
+  const collection = normalizeScCollection(data && data.collection, lim);
   const payload = { collection, query: q };
+  cacheSet(scSearchCache, cacheKey, payload);
+  return json(payload, 200, { 'cache-control': 'public, max-age=120' });
+}
+
+async function handleScRelated(url, env) {
+  const id = String(url.searchParams.get('id') || '').replace(/[^0-9]/g, '');
+  if (!id) return json({ collection: [], id: '' }, 400, { 'cache-control': 'no-store' });
+  const lim = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
+  const cacheKey = `rel:${id}|${lim}`;
+  const cached = cacheGet(scSearchCache, cacheKey);
+  if (cached) return json(cached, 200, { 'cache-control': 'public, max-age=120' });
+  let data = null;
+  try {
+    data = await scApi(env, `/tracks/${id}/related?limit=${lim}&app_locale=ru`);
+  } catch {
+    // Related is best-effort: a dead/private track must not fail wave discovery.
+    return json({ collection: [], id }, 200, { 'cache-control': 'no-store' });
+  }
+  const collection = normalizeScCollection(data && data.collection, lim);
+  const payload = { collection, id };
   cacheSet(scSearchCache, cacheKey, payload);
   return json(payload, 200, { 'cache-control': 'public, max-age=120' });
 }
@@ -2497,6 +2521,7 @@ export async function handle(request, env = {}, ctx = null) {
       ctx && typeof ctx.baseUrl === 'string' && ctx.baseUrl ? ctx.baseUrl : url.origin
     ).replace(/\/+$/, '');
     if (url.pathname === '/sc/search') return await handleScSearch(url, env);
+    if (url.pathname === '/sc/related') return await handleScRelated(url, env);
     if (url.pathname === '/sc/stream') return await handleScStream(url, env, origin);
     if (url.pathname === '/sc/hls' || url.pathname === '/sc/hls.m3u8')
       return await handleScHls(request, url, env, origin);

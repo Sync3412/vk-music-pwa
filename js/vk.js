@@ -224,6 +224,34 @@ async function fetchPlaylistAudios(api, token, playlist) {
   return [];
 }
 
+/**
+ * VK "Моя волна": recommended tracks (metadata only; VK stream URLs are
+ * dropped). The caller feeds the result into the wavePool. Works with cookies
+ * (web_token via /vkweb) and with a legacy token (Kate/legacy profiles).
+ */
+export async function fetchRecommendations(api, token, userId, { count = 50, offset = 0 } = {}) {
+  const params = {
+    count: Math.max(1, Math.min(300, Number(count) || 50)),
+    offset: Math.max(0, Number(offset) || 0),
+  };
+  if (userId !== undefined && userId !== null && userId !== '') params.user_id = userId;
+  let resp;
+  try {
+    resp = await api.vkCall(token, 'audio.getRecommendations', params);
+  } catch (primaryError) {
+    try {
+      resp = await api.vkLegacyCall('audio.getRecommendations', token, params);
+    } catch {
+      throw primaryError;
+    }
+  }
+  const items = Array.isArray(resp) ? resp : (resp && (resp.items || resp.audios)) || [];
+  return parseAudioItems(items).map((t) => ({
+    ...t,
+    metrics: { ...(t.metrics || {}), recommended: 'vk' },
+  }));
+}
+
 export async function importVk(api, token, log = () => {}) {
   const users = await api.vkCall(token, 'users.get', { fields: 'photo_100' });
   const user = Array.isArray(users) ? users[0] : users;

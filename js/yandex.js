@@ -153,6 +153,85 @@ export async function normalizeTracks(api, token, rawItems, log = () => {}) {
   return tracks;
 }
 
+function extractSequence(sequence) {
+  const direct = [];
+  const ids = [];
+  for (const item of Array.isArray(sequence) ? sequence : []) {
+    if (!item || (item.type && item.type !== 'track')) continue;
+    const tr = item.track;
+    if (tr === undefined || tr === null) continue;
+    if (typeof tr === 'string' || typeof tr === 'number') {
+      ids.push(String(tr));
+      continue;
+    }
+    if (typeof tr !== 'object') continue;
+    if (tr.title) {
+      direct.push(tr);
+      continue;
+    }
+    if (tr.id !== undefined && tr.id !== null) {
+      const albumId =
+        tr.album_id !== undefined && tr.album_id !== null
+          ? tr.album_id
+          : Array.isArray(tr.albums) && tr.albums[0] && tr.albums[0].id;
+      ids.push(albumId !== undefined && albumId !== null ? `${tr.id}:${albumId}` : String(tr.id));
+    }
+  }
+  return { direct, ids };
+}
+
+/**
+ * Yandex "Моя волна": request the user's onyourwave rotor session and take
+ * track metadata only. Stream URLs are never requested. Falls back to the
+ * station endpoint for API versions where /rotor/session/new is unavailable.
+ */
+export async function fetchWaveTracks(api, token, { limit = 30 } = {}) {
+  const cap = Math.max(1, Math.min(100, Number(limit) || 30));
+  let sequence = null;
+  let lastError = null;
+  const attempts = [
+    () =>
+      api.ymApi(token, '/rotor/session/new', {
+        method: 'POST',
+        body: { seeds: ['user:onyourwave'], includeTracksInResponse: true },
+      }),
+    () => api.ymApi(token, '/rotor/station/user:onyourwave/tracks?settings2=true'),
+  ];
+  for (const call of attempts) {
+    try {
+      const res = await call();
+      if (res && Array.isArray(res.sequence) && res.sequence.length) {
+        sequence = res.sequence;
+        break;
+      }
+    } catch (e) {
+      lastError = e;
+    }
+  }
+  if (!sequence) {
+    if (lastError) throw lastError;
+    return [];
+  }
+  const { direct, ids } = extractSequence(sequence);
+  const out = [];
+  const seen = new Set();
+  const add = (t) => {
+    if (!t || seen.has(t.id)) return;
+    seen.add(t.id);
+    out.push({ ...t, metrics: { ...(t.metrics || {}), recommended: 'yandex-wave' } });
+  };
+  for (const raw of direct) add(parseTrack(raw));
+  if (ids.length && out.length < cap) {
+    try {
+      const fetched = await fetchTracksByIds(api, token, ids.slice(0, cap));
+      for (const raw of fetched) add(parseTrack(raw));
+    } catch {
+      // Only direct tracks made it into the response.
+    }
+  }
+  return out.slice(0, cap);
+}
+
 export async function importYandex(api, token, log = () => {}) {
   const status = await accountStatus(api, token);
   const uid = status.uid;

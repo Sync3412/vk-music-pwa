@@ -8,10 +8,13 @@ const DEFAULTS = {
   onlineFavorites: [], // online:provider:providerId -> track objects (SoundCloud / YouTube search results)
   sourceMap: {}, // trackId -> { provider, providerId, score, matchTitle, matchArtist, at }
   sourcePrefs: {}, // trackId -> 'soundcloud' | 'youtube' (catalog tracks only)
-  waveStats: {}, // trackId -> { plays, completions, skips, lastPlayedAt }
+  waveStats: {}, // trackId -> { plays, completions, skips, dislikes, lastPlayedAt }
+  wavePool: {}, // trackId -> { source, addedAt } — VK/Yandex recommendations fed into the wave
+  waveDisliked: [], // track ids explicitly banned from the wave ("не нравится")
   config: {
     proxy: '',
     volume: 1,
+    waveMode: 'balanced', // familiar | balanced | fresh
     yandexToken: '',
     yandexRefresh: '',
     yandexUid: '',
@@ -85,6 +88,8 @@ export function loadState() {
       sourceMap: parsed.sourceMap && typeof parsed.sourceMap === 'object' ? parsed.sourceMap : {},
       sourcePrefs: parsed.sourcePrefs && typeof parsed.sourcePrefs === 'object' ? parsed.sourcePrefs : {},
       waveStats: parsed.waveStats && typeof parsed.waveStats === 'object' ? parsed.waveStats : {},
+      wavePool: parsed.wavePool && typeof parsed.wavePool === 'object' ? parsed.wavePool : {},
+      waveDisliked: Array.isArray(parsed.waveDisliked) ? parsed.waveDisliked.filter(Boolean).map(String) : [],
       config: { ...base.config, ...(parsed.config || {}) },
     };
     migrateLegacyOnline(state);
@@ -201,9 +206,62 @@ export function setSourcePref(state, id, provider) {
 
 export function bumpStats(state, id, field, delta = 1) {
   if (!id) return;
-  const st = state.waveStats[id] || { plays: 0, completions: 0, skips: 0, lastPlayedAt: 0 };
+  const st = state.waveStats[id] || { plays: 0, completions: 0, skips: 0, dislikes: 0, lastPlayedAt: 0 };
   st[field] = (Number(st[field]) || 0) + delta;
   state.waveStats[id] = st;
+}
+
+/**
+ * Merge externally recommended tracks (VK audio.getRecommendations / Yandex
+ * rotor wave) into the catalog and mark them as wavePool entries. Metadata
+ * only — playback still resolves through SoundCloud/YouTube like any catalog
+ * track. Old pool entries are pruned so localStorage stays bounded.
+ */
+export function addWavePoolTracks(state, tracks = [], source = 'wave') {
+  if (!state || typeof state !== 'object') return { added: 0, existing: 0 };
+  if (!state.catalog || typeof state.catalog !== 'object') state.catalog = {};
+  if (!state.wavePool || typeof state.wavePool !== 'object') state.wavePool = {};
+  const now = Date.now();
+  let added = 0;
+  let existing = 0;
+  for (const t of tracks || []) {
+    if (!t || !t.id) continue;
+    const id = String(t.id);
+    const prev = state.catalog[id];
+    if (prev) {
+      existing++;
+      state.catalog[id] = {
+        ...prev,
+        ...t,
+        id,
+        metrics: { ...((prev && prev.metrics) || {}), ...((t && t.metrics) || {}) },
+      };
+    } else {
+      added++;
+      state.catalog[id] = { ...t, id, importedAt: t.importedAt || now };
+    }
+    state.wavePool[id] = {
+      source: (t.metrics && t.metrics.recommended) || source,
+      addedAt: (state.wavePool[id] && state.wavePool[id].addedAt) || now,
+    };
+  }
+  const MAX_POOL = 600;
+  const poolIds = Object.keys(state.wavePool);
+  if (poolIds.length > MAX_POOL) {
+    poolIds.sort((a, b) => ((state.wavePool[a] && state.wavePool[a].addedAt) || 0) - ((state.wavePool[b] && state.wavePool[b].addedAt) || 0));
+    for (const id of poolIds.slice(0, poolIds.length - MAX_POOL)) {
+      delete state.wavePool[id];
+      const referenced =
+        (state.favorites || []).includes(id) ||
+        (state.playlists || []).some((p) => p && Array.isArray(p.trackIds) && p.trackIds.includes(id));
+      if (!referenced) {
+        delete state.catalog[id];
+        if (state.waveStats) delete state.waveStats[id];
+        if (state.sourceMap) delete state.sourceMap[id];
+      }
+    }
+  }
+  return { added, existing };
 }
 
 /**
@@ -218,6 +276,9 @@ export function deleteTrack(state, trackId) {
   const onlineIdx = online.findIndex((t) => t && t.id === id);
   if (onlineIdx >= 0) {
     online.splice(onlineIdx, 1);
+    if (state.waveStats) delete state.waveStats[id];
+    if (state.wavePool) delete state.wavePool[id];
+    if (Array.isArray(state.waveDisliked)) state.waveDisliked = state.waveDisliked.filter((x) => x !== id);
     return true;
   }
   const existed = !!(state.catalog && state.catalog[id]);
@@ -233,6 +294,8 @@ export function deleteTrack(state, trackId) {
   if (state.sourceMap) delete state.sourceMap[id];
   if (state.sourcePrefs) delete state.sourcePrefs[id];
   if (state.waveStats) delete state.waveStats[id];
+  if (state.wavePool) delete state.wavePool[id];
+  if (Array.isArray(state.waveDisliked)) state.waveDisliked = state.waveDisliked.filter((x) => x !== id);
   return existed;
 }
 

@@ -62,6 +62,11 @@
               <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 5a7 7 0 0 1 6.32 4H16a1 1 0 0 0 0 2h5a1 1 0 0 0 1-1V5a1 1 0 1 0-2 0v1.8A9 9 0 0 0 3.5 9.4a1 1 0 1 0 1.9.6A7 7 0 0 1 12 5zm0 14a7 7 0 0 1-6.32-4H8a1 1 0 0 0 0-2H3a1 1 0 0 0-1 1v5a1 1 0 1 0 2 0v-1.8a9 9 0 0 0 15.5-2.6 1 1 0 1 0-1.9-.6A7 7 0 0 1 12 19z"/></svg>
             </button>
           </div>
+          <div class="wave-modes" role="group" aria-label="Настройка волны">
+            <button class="wave-mode" type="button" data-wave-mode="familiar" aria-pressed="false">Знакомое</button>
+            <button class="wave-mode active" type="button" data-wave-mode="balanced" aria-pressed="true">Баланс</button>
+            <button class="wave-mode" type="button" data-wave-mode="fresh" aria-pressed="false">Новое</button>
+          </div>
         </div>
         <div class="section-head">
           <div class="section-title">В очереди</div>
@@ -213,6 +218,7 @@
         </div>
         <div class="np-actions">
           <button id="npFav" class="np-action" type="button" aria-pressed="false">&#x2661; В избранное</button>
+          <button id="npDislike" class="np-action" type="button" hidden>&#x2298; Не нравится</button>
           <label id="npSourceWrap" class="np-source" hidden>
             <span>Источник</span>
             <select id="npSource" aria-label="Источник воспроизведения">

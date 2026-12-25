@@ -372,6 +372,11 @@ export class Api {
     return Array.isArray(data.collection) ? data.collection : [];
   }
 
+  async scRelated(providerId, limit = 20) {
+    const data = await this.request(`/sc/related?id=${encodeURIComponent(providerId)}&limit=${limit}`);
+    return Array.isArray(data.collection) ? data.collection : [];
+  }
+
   async scStream(providerId) {
     return this.request(`/sc/stream?id=${encodeURIComponent(providerId)}`);
   }
