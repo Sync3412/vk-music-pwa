@@ -2,6 +2,7 @@ import { Api } from './api.js';
 import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
 import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, MIN_WAVE_DURATION_MS } from './wave.js';
+import { buildArtistPlaylists, artistKey } from './artists.js';
 import { Player } from './player.js';
 import { APP_VERSION } from './config.js';
 import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js';
@@ -218,6 +219,18 @@ const WAVE_MODES = {
   familiar: { novelty: 0.25, label: 'Знакомое' },
   balanced: { novelty: 0.5, label: 'Баланс' },
   fresh: { novelty: 0.8, label: 'Новое' },
+};
+const WAVE_LANGUAGE_LABELS = { any: 'любой', ru: 'русский', en: 'английский', other: 'другой язык', none: 'без слов' };
+const WAVE_GENRE_LABELS = {
+  pop: 'поп', rap: 'хип-хоп', rock: 'рок', electronic: 'электроника', indie: 'инди', metal: 'метал',
+  folk: 'фолк', phonk: 'фонк', jazz: 'джаз', funk: 'фанк', ambient: 'эмбиент', punk: 'панк',
+};
+const WAVE_MOOD_LABELS = {
+  energetic: 'энергичное', calm: 'спокойное', happy: 'весёлое', sad: 'грустное',
+  romantic: 'романтичное', focus: 'для работы', night: 'ночное',
+};
+const WAVE_ERA_LABELS = {
+  fresh: 'новинки', '2020s': '2020-е', '2010s': '2010-е', '2000s': '2000-е', '90s': '90-е и раньше',
 };
 const VK_GENRE_QUERIES = {
   1: 'pop', 2: 'rap', 3: 'indie rock', 4: 'rock', 5: 'house', 6: 'dance', 7: 'electro', 8: 'rnb',
@@ -609,6 +622,7 @@ function cycleRepeat() {
 const QUEUE_KIND_LABELS = {
   wave: 'Волна',
   playlist: 'Плейлист',
+  artist: 'Исполнитель',
   search: 'Поиск',
   offline: 'Скачанные',
   recent: 'Недавнее',
@@ -791,6 +805,119 @@ function playHomePlaylist(id) {
   trace('home', 'play-playlist', { playlist: id, count: tracks.length });
 }
 
+/* ------------------------------------------------------------------ */
+/*  Home: artist playlists (performer mixes)                           */
+/* ------------------------------------------------------------------ */
+function artistPlaylistData() {
+  const tracks = waveTracksMap();
+  for (const entry of state.history || []) {
+    const t = entry && entry.track;
+    if (t && t.id && !tracks[t.id]) tracks[t.id] = t;
+  }
+  return {
+    tracks,
+    favorites: waveFavoriteIds(),
+    playlists: state.playlists || [],
+    waveStats: state.waveStats || {},
+    wavePool: state.wavePool || {},
+    dislikes: state.waveDisliked || [],
+  };
+}
+
+function artistGradient(name) {
+  let hash = 2166136261;
+  for (const ch of String(name || '')) {
+    hash ^= ch.codePointAt(0);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  const h1 = hash % 360;
+  const h2 = (h1 + 48) % 360;
+  return `background:linear-gradient(135deg,hsl(${h1} 68% 46%),hsl(${h2} 66% 30%))`;
+}
+
+function artistCardHtml(pl) {
+  const display = String(pl.artist || '').trim();
+  const initial = Array.from(display)[0] || '\u266A';
+  const cover = pl.cover
+    ? coverHtml(pl.cover, 'artist-cover')
+    : `<div class="cover artist-cover artist-cover-initial" style="${artistGradient(display)}">${esc(initial.toUpperCase())}</div>`;
+  const count = tracksCountLabel(pl.tracks.length);
+  return `<button type="button" class="artist-card" data-act="homeArtist" data-artist="${esc(display)}" aria-label="${esc(display)}: ${esc(count)}">
+    <div class="artist-cover-wrap">
+      ${cover}
+      <span class="artist-play" aria-hidden="true">\u25B6</span>
+    </div>
+    <div class="artist-card-name">${esc(display)}</div>
+    <div class="artist-card-sub">${esc(count)} · плейлист</div>
+  </button>`;
+}
+
+function playArtistPlaylist(artist) {
+  const name = String(artist || '').trim();
+  if (!name) return;
+  const key = artistKey(name);
+  const pl = buildArtistPlaylists(artistPlaylistData(), { limit: 500 }).find((p) => p.key === key);
+  if (!pl || !pl.tracks.length) {
+    toast('У этого исполнителя пока нет треков', 1600);
+    return;
+  }
+  queue = makeQueue(pl.tracks, 0, { kind: 'artist', artist: pl.artist });
+  playQueue(0, { userGesture: true });
+  trace('home', 'play-artist', { artist: pl.artist, count: pl.tracks.length });
+  extendArtistPlaylist(pl.artist).catch(() => {});
+}
+
+async function extendArtistPlaylist(artist) {
+  const name = String(artist || '').trim();
+  if (!name) return;
+  const key = artistKey(name);
+  const settled = await Promise.allSettled([
+    withSoftTimeout(api.scSearch(name, 25), 8000, []),
+    withSoftTimeout(api.ytSearch(name, 10), 8000, []),
+  ]);
+  const lists = settled.map((r) => (r.status === 'fulfilled' && Array.isArray(r.value) ? r.value : []));
+  if (queue.kind !== 'artist' || artistKey(queue.artist) !== key) return;
+  const seenIds = new Set(queue.tracks.map((t) => t && t.id).filter(Boolean));
+  const seenNames = new Set(
+    queue.tracks.map((t) => `${artistKey(t && t.artist)}|${String((t && t.title) || '').toLowerCase()}`)
+  );
+  const needle = name.toLowerCase();
+  const matchesArtist = (r) => {
+    if (artistScore(name, r.artist) >= 0.55) return true;
+    const artistText = String(r.artist || '').toLowerCase();
+    const titleText = String(r.title || '').toLowerCase();
+    if (needle.length < 3) return false;
+    return artistText.includes(needle) || titleText.includes(needle);
+  };
+  const picked = [];
+  const take = (list, maxAdd) => {
+    let added = 0;
+    for (const r of list) {
+      if (added >= maxAdd) break;
+      if (!discoveryDurationOk(r)) continue;
+      if (!matchesArtist(r)) continue;
+      const t = trackFromSearch(r);
+      if (!t || !t.id || t.preview || isPreviewTrack(t)) continue;
+      const nameKey = `${artistKey(t.artist)}|${String(t.title || '').toLowerCase()}`;
+      if (seenIds.has(t.id) || seenNames.has(nameKey)) continue;
+      seenIds.add(t.id);
+      seenNames.add(nameKey);
+      t.discoveredFrom = 'artist';
+      picked.push(t);
+      added++;
+    }
+  };
+  take(lists[0], 12);
+  take(lists[1], 6);
+  if (!picked.length) return;
+  if (queue.kind !== 'artist' || artistKey(queue.artist) !== key) return;
+  queue.tracks.push(...picked);
+  if (Array.isArray(queue.unshuffled)) queue.unshuffled.push(...picked);
+  prefetchNext();
+  refreshQueueSheet();
+  trace('home', 'artist-extend', { artist: name, added: picked.length });
+}
+
 function handleHomeContinue() {
   if (currentTrack) {
     togglePlayback();
@@ -856,6 +983,17 @@ function renderHome() {
       </button>
     </div>`;
 
+  const artistPlaylists = buildArtistPlaylists(artistPlaylistData(), { limit: 12 });
+  const artistSection = artistPlaylists.length
+    ? `<div class="section-head">
+        <div>
+          <div class="section-title">Плейлисты исполнителей</div>
+          <div class="section-sub">Тап — слушать подборку автора</div>
+        </div>
+      </div>
+      <div class="home-artists">${artistPlaylists.map(artistCardHtml).join('')}</div>`
+    : '';
+
   const recentList = recent.length
     ? `<div class="section-head">
         <div>
@@ -898,7 +1036,7 @@ function renderHome() {
     : `<div class="section-title">Плейлисты</div>
       <div class="empty">Импортированные плейлисты появятся здесь.<br>Подключи VK или Яндекс в «Настройках».</div>`;
 
-  root.innerHTML = `<div class="home-continue-wrap">${continueSection}${queueLink}</div>${mixes}${recentList}${playlistSection}`;
+  root.innerHTML = `<div class="home-continue-wrap">${continueSection}${queueLink}</div>${mixes}${artistSection}${recentList}${playlistSection}`;
 }
 
 function refreshHomeIfVisible() {
@@ -2589,6 +2727,9 @@ function waveFilters() {
   const c = state.config || {};
   return normalizeWaveFilters({
     language: c.waveLang,
+    genres: c.waveGenres,
+    moods: c.waveMoods,
+    eras: c.waveEras,
     hideExplicit: c.waveHideExplicit,
     hideRemixes: c.waveHideRemixes,
     maxDurationMin: c.waveMaxDuration ? 10 : 0,
@@ -2596,10 +2737,23 @@ function waveFilters() {
   });
 }
 
+function waveActiveFilterCount(filters = waveFilters()) {
+  let n = filters.language === 'any' ? 0 : 1;
+  n += filters.genres.length + filters.moods.length + filters.eras.length;
+  if (filters.hideExplicit) n++;
+  if (filters.hideRemixes) n++;
+  if (filters.maxDurationMin > 0) n++;
+  n += filters.sources.length;
+  return n;
+}
+
 function waveActiveFilterLabels() {
   const f = waveFilters();
   const out = [];
-  if (f.language !== 'any') out.push({ ru: 'русский', en: 'английский', other: 'другой язык' }[f.language]);
+  if (f.language !== 'any') out.push(WAVE_LANGUAGE_LABELS[f.language] || f.language);
+  if (f.genres.length) out.push(`жанр: ${f.genres.map((g) => WAVE_GENRE_LABELS[g] || g).join(', ')}`);
+  if (f.moods.length) out.push(`настроение: ${f.moods.map((m) => WAVE_MOOD_LABELS[m] || m).join(', ')}`);
+  if (f.eras.length) out.push(`год: ${f.eras.map((e) => WAVE_ERA_LABELS[e] || e).join(', ')}`);
   if (f.hideExplicit) out.push('без мата');
   if (f.hideRemixes) out.push('без ремиксов');
   if (f.maxDurationMin) out.push(`до ${f.maxDurationMin} мин`);
@@ -3017,6 +3171,18 @@ function updateWaveModeButtons() {
   });
 }
 
+function setWaveFiltersOpen(open) {
+  const panel = $('waveFiltersPanel');
+  const btn = $('waveFiltersToggle');
+  if (!panel) return;
+  const next = !!open;
+  panel.hidden = !next;
+  if (btn) {
+    btn.setAttribute('aria-expanded', next ? 'true' : 'false');
+    btn.classList.toggle('open', next);
+  }
+}
+
 function updateWaveControls() {
   updateWaveModeButtons();
   const filters = waveFilters();
@@ -3025,6 +3191,16 @@ function updateWaveControls() {
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   });
+  const toggleList = (selector, attr, selected) => {
+    document.querySelectorAll(selector).forEach((btn) => {
+      const active = selected.includes(btn.dataset[attr]);
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+    });
+  };
+  toggleList('[data-wave-genre]', 'waveGenre', filters.genres);
+  toggleList('[data-wave-mood]', 'waveMood', filters.moods);
+  toggleList('[data-wave-era]', 'waveEra', filters.eras);
   const flagState = {
     hideExplicit: filters.hideExplicit,
     hideRemixes: filters.hideRemixes,
@@ -3041,6 +3217,14 @@ function updateWaveControls() {
     btn.classList.toggle('active', active);
     btn.setAttribute('aria-pressed', active ? 'true' : 'false');
   });
+  const count = waveActiveFilterCount(filters);
+  const badge = $('waveFiltersCount');
+  if (badge) {
+    badge.textContent = String(count);
+    badge.hidden = count === 0;
+  }
+  const reset = $('waveFiltersReset');
+  if (reset) reset.hidden = count === 0;
 }
 
 function rebalanceWaveAfterFilterChange() {
@@ -3077,7 +3261,48 @@ function setWaveLanguage(lang) {
   const next = normalizeWaveFilters({ language: lang }).language;
   if (waveFilters().language === next) return;
   state.config.waveLang = next;
-  applyWaveFilterChange(`Волна: ${next === 'any' ? 'любой язык' : waveActiveFilterLabels().join(', ')}`);
+  applyWaveFilterChange(`Волна: ${next === 'any' ? 'любой язык' : WAVE_LANGUAGE_LABELS[next] || next}`);
+}
+
+function toggleWaveKeyList(storeKey, key, labels, kindLabel) {
+  if (!labels[key]) return;
+  const list = Array.isArray(state.config[storeKey]) ? state.config[storeKey].slice() : [];
+  const idx = list.indexOf(key);
+  if (idx >= 0) list.splice(idx, 1);
+  else list.push(key);
+  state.config[storeKey] = list;
+  const text = list.length ? list.map((k) => labels[k] || k).join(', ') : 'любой';
+  applyWaveFilterChange(`${kindLabel}: ${text}`);
+}
+
+function toggleWaveGenre(genre) {
+  toggleWaveKeyList('waveGenres', genre, WAVE_GENRE_LABELS, 'Жанр');
+}
+
+function toggleWaveMood(mood) {
+  toggleWaveKeyList('waveMoods', mood, WAVE_MOOD_LABELS, 'Настроение');
+}
+
+function toggleWaveEra(era) {
+  toggleWaveKeyList('waveEras', era, WAVE_ERA_LABELS, 'Год');
+}
+
+function resetWaveFilters() {
+  const c = state.config;
+  const had = waveActiveFilterCount() > 0;
+  c.waveLang = 'any';
+  c.waveGenres = [];
+  c.waveMoods = [];
+  c.waveEras = [];
+  c.waveHideExplicit = false;
+  c.waveHideRemixes = false;
+  c.waveMaxDuration = false;
+  c.waveSources = [];
+  if (!had) {
+    updateWaveControls();
+    return;
+  }
+  applyWaveFilterChange('Фильтры волны сброшены');
 }
 
 function toggleWaveFilter(key) {
@@ -4723,6 +4948,7 @@ function wireEvents() {
       } else if (act === 'homeRecent') {
         if (Store.historyTracks(state, 30).length) playRecentAt(0);
       } else if (act === 'homePlaylist') playHomePlaylist(actEl.dataset.playlist);
+      else if (act === 'homeArtist') playArtistPlaylist(actEl.dataset.artist);
       else if (act === 'homeAllPlaylists') setTab('catalog');
     });
   }
@@ -4800,12 +5026,30 @@ function wireEvents() {
   document.querySelectorAll('[data-wave-lang]').forEach((btn) => {
     btn.addEventListener('click', () => setWaveLanguage(btn.dataset.waveLang));
   });
+  document.querySelectorAll('[data-wave-genre]').forEach((btn) => {
+    btn.addEventListener('click', () => toggleWaveGenre(btn.dataset.waveGenre));
+  });
+  document.querySelectorAll('[data-wave-mood]').forEach((btn) => {
+    btn.addEventListener('click', () => toggleWaveMood(btn.dataset.waveMood));
+  });
+  document.querySelectorAll('[data-wave-era]').forEach((btn) => {
+    btn.addEventListener('click', () => toggleWaveEra(btn.dataset.waveEra));
+  });
   document.querySelectorAll('[data-wave-filter]').forEach((btn) => {
     btn.addEventListener('click', () => toggleWaveFilter(btn.dataset.waveFilter));
   });
   document.querySelectorAll('[data-wave-source]').forEach((btn) => {
     btn.addEventListener('click', () => toggleWaveSource(btn.dataset.waveSource));
   });
+  const waveFiltersToggle = $('waveFiltersToggle');
+  if (waveFiltersToggle) {
+    waveFiltersToggle.addEventListener('click', () => {
+      const panel = $('waveFiltersPanel');
+      setWaveFiltersOpen(panel ? panel.hidden : true);
+    });
+  }
+  const waveFiltersReset = $('waveFiltersReset');
+  if (waveFiltersReset) waveFiltersReset.addEventListener('click', resetWaveFilters);
   $('waveList').addEventListener('click', (e) => {
     const dislikeBtn = e.target.closest('[data-act="dislike"]');
     const favBtn = e.target.closest('[data-act="fav"]');
@@ -5090,6 +5334,7 @@ function init() {
   checkHealth();
   api.startProxyWatch({ onUpdate: onProxyProbe });
   buildWavePreview();
+  setWaveFiltersOpen(waveActiveFilterCount() > 0);
   if (vkHasCookies() && !state.playlists.some((p) => p && p.source === 'vk')) {
     setTimeout(() => runVkImport(), 800);
   }

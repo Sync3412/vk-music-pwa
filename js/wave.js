@@ -11,9 +11,71 @@
 //  - a novelty bonus for never-played tracks (tuned by the Знакомое/Новое mode).
 
 const MAX_WEIGHT = 60;
-const WAVE_FILTER_LANGS = new Set(['any', 'ru', 'en', 'other']);
+const WAVE_FILTER_LANGS = new Set(['any', 'ru', 'en', 'other', 'none']);
 const WAVE_FILTER_SOURCES = new Set(['vk', 'yandex', 'soundcloud', 'youtube']);
 const REMIX_TITLE_RE = /\b(remix|rmx|mashup|slowed|sped\s*up|speed\s*up|nightcore|bass\s*boosted|8d(?:\s+audio)?|reverb|karaoke)\b/i;
+
+// VK/Yandex-style wave filters: genre, mood and release era. Tracks imported
+// from VK carry metrics.genreId; Yandex/search tracks fall back to genre names
+// and title heuristics because their providers expose no mood field.
+export const WAVE_GENRE_KEYS = ['pop', 'rap', 'rock', 'electronic', 'indie', 'metal', 'folk', 'phonk', 'jazz', 'funk', 'ambient', 'punk'];
+export const WAVE_MOOD_KEYS = ['energetic', 'calm', 'happy', 'sad', 'romantic', 'focus', 'night'];
+export const WAVE_ERA_KEYS = ['fresh', '2020s', '2010s', '2000s', '90s'];
+
+const VK_GENRE_WAVE_KEYS = {
+  1: ['pop'], 2: ['rap'], 3: ['rock', 'indie'], 4: ['rock'], 5: ['electronic'], 6: ['electronic'], 7: ['electronic'],
+  8: [], 9: [], 10: ['metal'], 11: ['indie'], 14: ['jazz'], 16: ['folk'], 18: ['pop'], 19: ['electronic'],
+  20: ['jazz'], 21: ['folk'], 22: ['rock', 'metal'], 24: ['electronic'], 27: ['electronic'], 28: ['electronic'],
+  30: ['electronic'], 31: ['electronic'], 32: ['electronic'], 33: ['funk'], 34: ['electronic'], 35: ['jazz'],
+  36: ['ambient'], 37: ['ambient'], 38: ['ambient'], 39: ['ambient', 'electronic'], 40: ['rock', 'indie'],
+  41: ['rock', 'indie'], 42: ['jazz'], 43: ['rock', 'indie'], 44: ['rock', 'indie'], 46: ['rock', 'indie'],
+  47: ['rock', 'indie'], 48: ['punk'], 49: ['punk'], 50: ['electronic'], 51: ['punk'], 59: ['pop', 'rock'],
+  60: ['rock'], 64: ['metal'], 66: ['metal'], 72: ['metal'], 73: ['metal', 'punk'], 74: ['metal'],
+};
+
+const GENRE_NAME_RULES = [
+  [/phonk|фонк/i, 'phonk'],
+  [/\bpop\b|поп/i, 'pop'],
+  [/\brap\b|\bhip[\s-]?hop\b|рэп|хип[\s-]?хоп|\btrap\b/i, 'rap'],
+  [/metal|метал/i, 'metal'],
+  [/punk|панк/i, 'punk'],
+  [/indie|инди/i, 'indie'],
+  [/rock|рок/i, 'rock'],
+  [/electronic|electro|\bhouse\b|techno|\bdance\b|\bedm\b|trance|drum[\s-]?and[\s-]?bass|\bdnb\b|dubstep|synth|электрон/i, 'electronic'],
+  [/jazz|джаз|blues|блюз|soul|соул/i, 'jazz'],
+  [/funk|фанк/i, 'funk'],
+  [/ambient|chill|эмбиент|lounge|downtempo/i, 'ambient'],
+  [/folk|фолк|country/i, 'folk'],
+];
+
+const MOOD_GENRE_IDS = {
+  energetic: [1, 2, 4, 5, 6, 7, 10, 18, 19, 22, 24, 27, 28, 31, 32, 33, 34, 48, 49, 50, 59, 64, 72, 73, 74],
+  calm: [9, 14, 15, 16, 17, 20, 35, 36, 37, 38, 39, 54],
+  happy: [1, 6, 18, 32, 33, 48, 59],
+  sad: [20, 38, 39],
+  romantic: [8, 9, 14, 35, 42],
+  focus: [9, 15, 17, 36, 37, 38, 39, 54],
+  night: [5, 24, 34, 36, 37, 38, 39],
+};
+
+const MOOD_KEYWORD_RULES = {
+  energetic: [/(?:^|[\s([{«"'-])(?:dance|dancing|party|energy|power|run|workout|gym|fire|burn|jump)(?=$|[\s)\]}"'-])|танц|энерг|бег|спорт|огонь|прыг/i],
+  calm: [/calm|relax|chill|sleep|dream|ocean|rain|soft|slow|acoustic|тих|спокой|расслаб|сон|дожд|мечт|мягк/i],
+  happy: [/happy|sunshine|summer|smile|joy|holiday|celebrat|весел|радост|лето|солнц|улыб|счасть|праздн/i],
+  sad: [/sad|lonely|tears?|crying|pain|hurt|miss(?:ing)?|goodbye|sorrow|lost|груст|печал|слез|боль|одинок|тоск|прощай|потер/i],
+  romantic: [/love|kiss|heart|romance|darling|beloved|любов|любим|сердц|поцел|романт|милый|родн/i],
+  focus: [/focus|study|work|lo[\s-]?fi|piano|concentrat|reading|учёб|учеб|работ|концентрац|пиано/i],
+  night: [/night|midnight|moon|stars|nocturn|dark|ноч|полноч|луна|звезд|тёмн|темн/i],
+};
+
+const MOOD_LABEL_KEYS = {
+  энергич: 'energetic', бодр: 'energetic', весёл: 'happy', весел: 'happy', радост: 'happy',
+  спокой: 'calm', тих: 'calm', груст: 'sad', печал: 'sad', романт: 'romantic', любов: 'romantic',
+  работ: 'focus', учёб: 'focus', учеб: 'focus', сосредоточ: 'focus', ноч: 'night', танц: 'energetic',
+};
+
+const INSTRUMENTAL_EN_RE = /instrumental|(?:^|\s|\()inst\.?(?=$|\s|\))|off[\s-]?vocal|no\s+vocals?|karaoke/i;
+const INSTRUMENTAL_RU_RE = /без\s+слов|минус(?:овка)?|караоке/i;
 // 30-second SoundCloud SNIP previews and VK/Yandex snippets are shorter than
 // any real track the wave should play; discovery already uses the same floor.
 export const MIN_WAVE_DURATION_MS = 45_000;
@@ -94,6 +156,144 @@ export function trackLanguage(track) {
   return 'other';
 }
 
+function genreNames(track) {
+  const m = (track && track.metrics) || {};
+  const raw = [m.genre, m.genres, track && track.genre, track && track.genres];
+  const out = [];
+  for (const item of raw) {
+    if (Array.isArray(item)) {
+      for (const x of item) if (x) out.push(String(x));
+    } else if (item) {
+      out.push(String(item));
+    }
+  }
+  return out;
+}
+
+/** Canonical VK-style genre keys for a track, from genreId/name/title heuristics. */
+export function trackGenres(track) {
+  if (!track || typeof track !== 'object') return [];
+  const out = new Set();
+  const m = track.metrics || {};
+  const gid = Number(m.genreId);
+  if (Number.isFinite(gid) && VK_GENRE_WAVE_KEYS[gid]) {
+    for (const key of VK_GENRE_WAVE_KEYS[gid]) out.add(key);
+  }
+  for (const name of genreNames(track)) {
+    for (const [re, key] of GENRE_NAME_RULES) if (re.test(name)) out.add(key);
+  }
+  if (/\bphonk\b|фонк/i.test(String(track.title || ''))) out.add('phonk');
+  return [...out];
+}
+
+/** "Без слов": explicit flag, instrumental genre, or title/album markers. */
+export function isInstrumentalTrack(track) {
+  if (!track || typeof track !== 'object') return false;
+  const m = track.metrics || {};
+  if (track.instrumental === true || m.instrumental === true) return true;
+  const lang = String(track.language || track.lang || m.language || m.lang || '').trim().toLowerCase();
+  if (/^(inst|inst\.|instrumental|none|no[\s_-]?vocal|без\s+слов)$/.test(lang)) return true;
+  if (Number(m.genreId) === 54) return true;
+  for (const name of genreNames(track)) if (/instrumental|без слов/i.test(name)) return true;
+  const title = String(track.title || '');
+  return INSTRUMENTAL_EN_RE.test(title) || INSTRUMENTAL_RU_RE.test(title);
+}
+
+/** Canonical mood keys (VK/Yandex: energetic, calm, happy, sad, romantic, focus, night). */
+export function trackMoods(track) {
+  if (!track || typeof track !== 'object') return [];
+  const out = new Set();
+  const m = track.metrics || {};
+  const gid = Number(m.genreId);
+  if (Number.isFinite(gid)) {
+    for (const [mood, ids] of Object.entries(MOOD_GENRE_IDS)) {
+      if (ids.includes(gid)) out.add(mood);
+    }
+  }
+  const genres = trackGenres(track);
+  if (genres.includes('phonk')) {
+    out.add('energetic');
+    out.add('night');
+  }
+  if (genres.includes('metal') || genres.includes('rock') || genres.includes('rap') || genres.includes('punk') || genres.includes('electronic')) {
+    out.add('energetic');
+  }
+  if (genres.includes('ambient')) {
+    out.add('calm');
+    out.add('focus');
+    out.add('night');
+  }
+  if (genres.includes('jazz')) {
+    out.add('calm');
+    out.add('romantic');
+  }
+  if (genres.includes('folk') || genres.includes('indie')) out.add('calm');
+  if (genres.includes('pop') || genres.includes('funk')) out.add('happy');
+  const text = `${track.title || ''} ${track.album || ''}`;
+  for (const [mood, res] of Object.entries(MOOD_KEYWORD_RULES)) {
+    if (res.some((re) => re.test(text))) out.add(mood);
+  }
+  const explicitRaw = [m.mood, m.moods, track.mood, track.moods];
+  for (const raw of explicitRaw) {
+    const items = Array.isArray(raw) ? raw : raw ? [raw] : [];
+    for (const item of items) {
+      const value = String(item || '').trim().toLowerCase();
+      if (!value) continue;
+      if (WAVE_MOOD_KEYS.includes(value)) out.add(value);
+      for (const [needle, mood] of Object.entries(MOOD_LABEL_KEYS)) {
+        if (value.includes(needle)) out.add(mood);
+      }
+    }
+  }
+  return [...out];
+}
+
+/** Release year from metrics.year or metrics.date (unix seconds or ms), or 0. */
+export function trackYear(track) {
+  if (!track || typeof track !== 'object') return 0;
+  const m = track.metrics || {};
+  const explicit = Number(m.year ?? track.year);
+  if (Number.isFinite(explicit) && explicit >= 1900 && explicit <= 2100) return Math.floor(explicit);
+  const date = Number(m.date);
+  if (Number.isFinite(date) && date > 0) {
+    const ms = date > 1e12 ? date : date * 1000;
+    const year = new Date(ms).getUTCFullYear();
+    if (year >= 1900 && year <= 2100) return year;
+  }
+  return 0;
+}
+
+function matchesWaveEra(track, eras, nowMs) {
+  const year = trackYear(track);
+  const date = Number((track.metrics || {}).date);
+  for (const era of eras) {
+    if (era === 'fresh') {
+      if (date > 0) {
+        const ms = date > 1e12 ? date : date * 1000;
+        const ageDays = (nowMs - ms) / 86_400_000;
+        if (ageDays >= -1 && ageDays <= 730) return true;
+      } else if (year > 0) {
+        const nowYear = new Date(nowMs).getUTCFullYear();
+        if (year >= nowYear - 1) return true;
+      }
+    } else if (era === '2020s' && year >= 2020 && year <= 2029) return true;
+    else if (era === '2010s' && year >= 2010 && year <= 2019) return true;
+    else if (era === '2000s' && year >= 2000 && year <= 2009) return true;
+    else if (era === '90s' && year > 0 && year <= 1999) return true;
+  }
+  return false;
+}
+
+function normalizeKeyList(value, valid) {
+  const list = Array.isArray(value) ? value : [];
+  const out = [];
+  for (const raw of list) {
+    const key = String(raw || '').trim().toLowerCase();
+    if (valid.has(key) && !out.includes(key)) out.push(key);
+  }
+  return out;
+}
+
 export function normalizeWaveFilters(raw) {
   const f = raw && typeof raw === 'object' ? raw : {};
   const langRaw = String(f.language || f.lang || 'any').trim().toLowerCase();
@@ -104,6 +304,9 @@ export function normalizeWaveFilters(raw) {
   const maxDurationMin = Number.isFinite(maxRaw) && maxRaw > 0 ? maxRaw : 0;
   return {
     language,
+    genres: normalizeKeyList(f.genres, new Set(WAVE_GENRE_KEYS)),
+    moods: normalizeKeyList(f.moods, new Set(WAVE_MOOD_KEYS)),
+    eras: normalizeKeyList(f.eras, new Set(WAVE_ERA_KEYS)),
     hideExplicit: !!f.hideExplicit,
     hideRemixes: !!f.hideRemixes,
     maxDurationMin,
@@ -111,10 +314,24 @@ export function normalizeWaveFilters(raw) {
   };
 }
 
-function passesWaveFilters(track, filters) {
+function passesWaveFilters(track, filters, now = Date.now()) {
   if (!track) return false;
   if (isPreviewTrack(track)) return false;
-  if (filters.language !== 'any' && trackLanguage(track) !== filters.language) return false;
+  const instrumental = isInstrumentalTrack(track);
+  if (filters.language === 'none') {
+    if (!instrumental) return false;
+  } else if (filters.language !== 'any') {
+    if (instrumental || trackLanguage(track) !== filters.language) return false;
+  }
+  if (filters.genres.length) {
+    const genres = trackGenres(track);
+    if (!filters.genres.some((g) => genres.includes(g))) return false;
+  }
+  if (filters.moods.length) {
+    const moods = trackMoods(track);
+    if (!filters.moods.some((m) => moods.includes(m))) return false;
+  }
+  if (filters.eras.length && !matchesWaveEra(track, filters.eras, now)) return false;
   if (filters.hideExplicit) {
     const title = String(track.title || '');
     if (track.explicit === true || (track.metrics && track.metrics.explicit) || /\bexplicit\b/i.test(title)) return false;
@@ -131,8 +348,8 @@ function passesWaveFilters(track, filters) {
   return true;
 }
 
-export function matchesWaveFilters(track, filters) {
-  return passesWaveFilters(track, normalizeWaveFilters(filters));
+export function matchesWaveFilters(track, filters, { now = Date.now() } = {}) {
+  return passesWaveFilters(track, normalizeWaveFilters(filters), now);
 }
 
 /** 0..1 logarithmic normalization; values <= 0 give 0. */
@@ -337,7 +554,7 @@ export function buildWave(data, {
     .map(([id, t]) => ({ ...t, id: t.id || id }));
   if (!all.length || count <= 0) return [];
 
-  const filteredAll = all.filter((t) => passesWaveFilters(t, filter));
+  const filteredAll = all.filter((t) => passesWaveFilters(t, filter, now));
   if (!filteredAll.length) return [];
   const excluded = new Set((exclude || []).map(String));
   const usable = filteredAll.filter((t) => !disliked.has(t.id));
@@ -459,7 +676,7 @@ export function pickDiscoverySeeds(data, {
     if (!raw || typeof raw !== 'object') continue;
     const track = { ...raw, id: raw.id || id };
     if (disliked.has(track.id)) continue;
-    if (!passesWaveFilters(track, filter)) continue;
+    if (!passesWaveFilters(track, filter, nowMs)) continue;
     const a = artistKey(track);
     if (!a || excluded.has(a)) continue;
     const st = stats[track.id] || {};

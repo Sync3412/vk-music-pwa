@@ -82,6 +82,8 @@ export function parseTrack(raw) {
     if (Number.isFinite(ts)) metrics.date = Math.floor(ts / 1000);
   }
   if (tr.explicit) metrics.explicit = true;
+  const genreRaw = tr.genre || (albums[0] && albums[0].genre);
+  if (typeof genreRaw === 'string' && genreRaw.trim()) metrics.genre = genreRaw.trim();
   return {
     id: `ym:${tr.id}`,
     source: 'yandex',

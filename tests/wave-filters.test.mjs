@@ -3,6 +3,10 @@ import {
   buildWave,
   pickDiscoverySeeds,
   trackLanguage,
+  trackGenres,
+  trackMoods,
+  trackYear,
+  isInstrumentalTrack,
   normalizeWaveFilters,
   matchesWaveFilters,
 } from '../js/wave.js';
@@ -21,9 +25,12 @@ assert.equal(trackLanguage({ title: 'Song', artist: 'Исполнитель', me
 assert.equal(trackLanguage({ title: 'Песня', artist: '', language: 'en-US' }), 'en');
 assert.equal(trackLanguage({ title: 'Песня', artist: '', language: 'de' }), 'other');
 
-// Filter normalization keeps only known languages/sources and sane durations.
+// Filter normalization keeps only known languages/genres/moods/eras/sources and sane durations.
 assert.deepEqual(normalizeWaveFilters(null), {
   language: 'any',
+  genres: [],
+  moods: [],
+  eras: [],
   hideExplicit: false,
   hideRemixes: false,
   maxDurationMin: 0,
@@ -31,6 +38,9 @@ assert.deepEqual(normalizeWaveFilters(null), {
 });
 const normalized = normalizeWaveFilters({
   language: 'RU',
+  genres: ['rock', 'bogus', 'ROCK', 'indie'],
+  moods: ['energetic', 'unknown'],
+  eras: ['2020s', 'fresh', '1900s'],
   hideExplicit: 1,
   hideRemixes: true,
   maxDurationMin: 10,
@@ -38,6 +48,9 @@ const normalized = normalizeWaveFilters({
 });
 assert.deepEqual(normalized, {
   language: 'ru',
+  genres: ['rock', 'indie'],
+  moods: ['energetic'],
+  eras: ['2020s', 'fresh'],
   hideExplicit: true,
   hideRemixes: true,
   maxDurationMin: 10,
@@ -45,6 +58,7 @@ assert.deepEqual(normalized, {
 });
 assert.equal(normalizeWaveFilters({ language: 'xx', maxDurationMin: -5 }).language, 'any');
 assert.equal(normalizeWaveFilters({ language: 'xx', maxDurationMin: -5 }).maxDurationMin, 0);
+assert.equal(normalizeWaveFilters({ language: 'none' }).language, 'none');
 
 // Track-level filter checks.
 const ruTrack = { id: 'ru', title: 'Песня', artist: 'Артист', source: 'vk', durationMs: 180000 };
@@ -76,6 +90,118 @@ assert.equal(matchesWaveFilters(ruTrack, { sources: ['vk'] }), true);
 assert.equal(matchesWaveFilters(enTrack, { sources: ['vk'] }), false);
 assert.equal(matchesWaveFilters(enTrack, { sources: [] }), true);
 
+// VK/Yandex-style genre, mood, era and instrumental filters.
+assert.deepEqual(trackGenres({ title: 'X', metrics: { genreId: 4 } }), ['rock']);
+assert.deepEqual(trackGenres({ title: 'X', metrics: { genreId: 1 } }), ['pop']);
+assert.deepEqual(trackGenres({ title: 'X', genre: 'Indie Rock' }).sort(), ['indie', 'rock']);
+assert.deepEqual(trackGenres({ title: 'Night Phonk' }), ['phonk']);
+assert.deepEqual(trackGenres({ title: 'X', metrics: { genreId: 38 } }), ['ambient']);
+
+assert.equal(isInstrumentalTrack({ title: 'Prelude (Instrumental)' }), true);
+assert.equal(isInstrumentalTrack({ title: 'Песня (минус)' }), true);
+assert.equal(isInstrumentalTrack({ title: 'Track', metrics: { genreId: 54 } }), true);
+assert.equal(isInstrumentalTrack({ title: 'Track', metrics: { instrumental: true } }), true);
+assert.equal(isInstrumentalTrack({ title: 'Normal Song' }), false);
+
+assert.ok(trackMoods({ title: 'X', metrics: { genreId: 4 } }).includes('energetic'));
+assert.ok(trackMoods({ title: 'X', metrics: { genreId: 38 } }).includes('calm'));
+assert.ok(trackMoods({ title: 'X', metrics: { genreId: 38 } }).includes('focus'));
+assert.ok(trackMoods({ title: 'X', metrics: { genreId: 38 } }).includes('night'));
+assert.ok(trackMoods({ title: 'X', metrics: { genreId: 1 } }).includes('happy'));
+assert.ok(trackMoods({ title: 'Sad Love Song' }).includes('sad'));
+assert.ok(trackMoods({ title: 'Sad Love Song' }).includes('romantic'));
+assert.ok(trackMoods({ title: 'X', metrics: { mood: 'весёлое' } }).includes('happy'));
+
+assert.equal(trackYear({ metrics: { date: Date.UTC(2023, 5, 1) / 1000 } }), 2023);
+assert.equal(trackYear({ metrics: { date: Date.UTC(2015, 0, 1) } }), 2015);
+assert.equal(trackYear({ metrics: { year: 1998 } }), 1998);
+assert.equal(trackYear({ title: 'No date' }), 0);
+
+const rng = () => 0.42;
+const nowMs = Date.UTC(2026, 0, 1);
+const datedTrack = {
+  id: 'dated',
+  title: 'Song',
+  artist: 'Artist',
+  source: 'vk',
+  durationMs: 190_000,
+  metrics: { genreId: 4, date: Date.UTC(2025, 5, 1) / 1000 },
+};
+const popOldTrack = {
+  id: 'popOld',
+  title: 'Sunny Day',
+  artist: 'Band',
+  source: 'vk',
+  durationMs: 200_000,
+  metrics: { genreId: 1, date: Date.UTC(1998, 2, 1) / 1000 },
+};
+assert.equal(matchesWaveFilters(datedTrack, { genres: ['rock'] }, { now: nowMs }), true);
+assert.equal(matchesWaveFilters(datedTrack, { genres: ['pop'] }, { now: nowMs }), false);
+assert.equal(matchesWaveFilters(datedTrack, { moods: ['energetic'] }, { now: nowMs }), true);
+assert.equal(matchesWaveFilters(datedTrack, { moods: ['calm'] }, { now: nowMs }), false);
+assert.equal(matchesWaveFilters(datedTrack, { eras: ['2020s'] }, { now: nowMs }), true);
+assert.equal(matchesWaveFilters(datedTrack, { eras: ['fresh'] }, { now: nowMs }), true);
+assert.equal(matchesWaveFilters(datedTrack, { eras: ['90s'] }, { now: nowMs }), false);
+assert.equal(matchesWaveFilters(popOldTrack, { eras: ['90s'] }, { now: nowMs }), true);
+assert.equal(matchesWaveFilters(popOldTrack, { eras: ['fresh'] }, { now: nowMs }), false);
+assert.equal(matchesWaveFilters({ id: 'i', title: 'X (Instrumental)' }, { language: 'none' }), true);
+assert.equal(matchesWaveFilters({ id: 'i', title: 'X (Instrumental)', artist: 'Артист' }, { language: 'ru' }), false);
+assert.equal(matchesWaveFilters({ id: 'i', title: 'X (Instrumental)' }, { language: 'any' }), true);
+
+const moodData = {
+  tracks: {
+    rock2025: {
+      id: 'rock2025', title: 'Loud', artist: 'Band A', source: 'vk', durationMs: 190_000,
+      metrics: { genreId: 4, date: Date.UTC(2025, 5, 1) / 1000 },
+    },
+    pop1998: {
+      id: 'pop1998', title: 'Sunny', artist: 'Band B', source: 'vk', durationMs: 200_000,
+      metrics: { genreId: 1, date: Date.UTC(1998, 2, 1) / 1000 },
+    },
+    ambient2021: {
+      id: 'ambient2021', title: 'Calm Waves', artist: 'Band C', source: 'yandex', durationMs: 240_000,
+      metrics: { genreId: 38, date: Date.UTC(2021, 4, 1) / 1000 },
+    },
+    instr: {
+      id: 'instr', title: 'Prelude', artist: 'Band D', source: 'yandex', durationMs: 210_000,
+      metrics: { genreId: 54, date: Date.UTC(2018, 0, 1) / 1000 },
+    },
+  },
+  favorites: ['ambient2021'],
+  playlists: [],
+  waveStats: {},
+  wavePool: {},
+};
+assert.deepEqual(
+  buildWave(moodData, { count: 10, random: rng, now: nowMs, filters: { genres: ['rock'] } }),
+  ['rock2025']
+);
+assert.deepEqual(
+  buildWave(moodData, { count: 10, random: rng, now: nowMs, filters: { moods: ['calm'] } }).sort(),
+  ['ambient2021', 'instr'].sort()
+);
+assert.deepEqual(
+  buildWave(moodData, { count: 10, random: rng, now: nowMs, filters: { eras: ['90s'] } }),
+  ['pop1998']
+);
+assert.deepEqual(
+  buildWave(moodData, { count: 10, random: rng, now: nowMs, filters: { eras: ['fresh'] } }),
+  ['rock2025']
+);
+assert.deepEqual(
+  buildWave(moodData, { count: 10, random: rng, now: nowMs, filters: { language: 'none' } }),
+  ['instr']
+);
+assert.deepEqual(
+  buildWave(moodData, { count: 10, random: rng, now: nowMs, filters: { genres: ['rock', 'pop'], eras: ['90s'] } }),
+  ['pop1998']
+);
+assert.deepEqual(
+  buildWave(moodData, { count: 10, random: rng, now: nowMs, filters: { genres: ['jazz'] } }),
+  [],
+  'filters never leak non-matching tracks'
+);
+
 const data = {
   tracks: {
     ruFav: { id: 'ruFav', title: 'Любимая', artist: 'Русский Артист', source: 'vk', durationMs: 200000 },
@@ -99,7 +225,6 @@ const data = {
   waveStats: {},
   wavePool: {},
 };
-const rng = () => 0.42;
 
 // Language filter restricts buildWave output and favorites do not leak across languages.
 const ruWave = buildWave(data, { count: 10, random: rng, filters: { language: 'ru' } });
@@ -157,6 +282,9 @@ assert.ok(enSeeds.every((t) => trackLanguage(t) === 'en'));
 // Store defaults + migration expose the wave filter config.
 const defaults = Store.defaultState();
 assert.equal(defaults.config.waveLang, 'any');
+assert.deepEqual(defaults.config.waveGenres, []);
+assert.deepEqual(defaults.config.waveMoods, []);
+assert.deepEqual(defaults.config.waveEras, []);
 assert.equal(defaults.config.waveHideExplicit, false);
 assert.equal(defaults.config.waveHideRemixes, false);
 assert.equal(defaults.config.waveMaxDuration, false);
@@ -170,18 +298,34 @@ globalThis.localStorage = {
 };
 saved.set(
   'vkmu_pwa_v1',
-  JSON.stringify({ config: { waveMode: 'fresh', waveLang: 'ru', waveHideExplicit: true, waveSources: ['vk'] } })
+  JSON.stringify({
+    config: {
+      waveMode: 'fresh',
+      waveLang: 'ru',
+      waveGenres: ['rock', 'indie'],
+      waveMoods: ['energetic'],
+      waveEras: ['fresh'],
+      waveHideExplicit: true,
+      waveSources: ['vk'],
+    },
+  })
 );
 const loaded = Store.loadState();
 assert.equal(loaded.config.waveMode, 'fresh');
 assert.equal(loaded.config.waveLang, 'ru');
+assert.deepEqual(loaded.config.waveGenres, ['rock', 'indie']);
+assert.deepEqual(loaded.config.waveMoods, ['energetic']);
+assert.deepEqual(loaded.config.waveEras, ['fresh']);
 assert.equal(loaded.config.waveHideExplicit, true);
 assert.equal(loaded.config.waveHideRemixes, false);
 assert.deepEqual(loaded.config.waveSources, ['vk']);
 
-saved.set('vkmu_pwa_v1', JSON.stringify({ config: { waveSources: 'vk' } }));
+saved.set('vkmu_pwa_v1', JSON.stringify({ config: { waveSources: 'vk', waveGenres: 'rock', waveMoods: [1], waveEras: null } }));
 const repaired = Store.loadState();
 assert.deepEqual(repaired.config.waveSources, [], 'invalid sources value is repaired to []');
+assert.deepEqual(repaired.config.waveGenres, [], 'invalid genres value is repaired to []');
+assert.deepEqual(repaired.config.waveMoods, []);
+assert.deepEqual(repaired.config.waveEras, []);
 assert.equal(repaired.config.waveLang, 'any');
 
 console.log('wave-filters.test.mjs: PASS');

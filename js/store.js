@@ -21,7 +21,10 @@ const DEFAULTS = {
     repeat: 'off', // off | all | one
     shuffle: false,
     waveMode: 'balanced', // familiar | balanced | fresh
-    waveLang: 'any', // any | ru | en | other
+    waveLang: 'any', // any | ru | en | other | none (instrumental)
+    waveGenres: [], // canonical VK/Yandex genre keys (pop, rock, ...)
+    waveMoods: [], // energetic | calm | happy | sad | romantic | focus | night
+    waveEras: [], // fresh | 2020s | 2010s | 2000s | 90s
     waveHideExplicit: false,
     waveHideRemixes: false,
     waveMaxDuration: false, // hide tracks longer than 10 minutes
@@ -111,6 +114,15 @@ export function loadState() {
         shuffle: !!(parsed.config && parsed.config.shuffle),
         waveSources: Array.isArray(parsed.config && parsed.config.waveSources)
           ? parsed.config.waveSources.filter((s) => typeof s === 'string')
+          : [],
+        waveGenres: Array.isArray(parsed.config && parsed.config.waveGenres)
+          ? parsed.config.waveGenres.filter((s) => typeof s === 'string')
+          : [],
+        waveMoods: Array.isArray(parsed.config && parsed.config.waveMoods)
+          ? parsed.config.waveMoods.filter((s) => typeof s === 'string')
+          : [],
+        waveEras: Array.isArray(parsed.config && parsed.config.waveEras)
+          ? parsed.config.waveEras.filter((s) => typeof s === 'string')
           : [],
       },
     };
