@@ -329,11 +329,14 @@ export class Api {
     add(this.getConfiguredProxy());
     for (const url of PROXY_FLEET) add(url);
     add(PROXY_URL);
+    // The PWA origin itself relays proxy routes when deployed with the worker
+    // script, so a carrier that blocks every dedicated proxy hostname can still
+    // reach the app's own origin for search, streams and health.
     if (
       typeof location !== 'undefined' &&
       location &&
-      /^(localhost|127\.|\[::1\]$)/.test(location.hostname || '') &&
-      /^https?:$/.test(location.protocol || '')
+      /^https?:$/.test(location.protocol || '') &&
+      location.origin
     ) {
       add(location.origin);
     }
