@@ -64,4 +64,8 @@ export const PROXY_STATS_KEY = 'vkmu_proxy_stats_v1';
 // Accounts + cloud library Worker (worker/wrangler.toml, KV binding ACCOUNTS).
 // A future Windows port talks to this same base URL; see docs/ACCOUNT_API.md.
 export const ACCOUNT_URL = 'https://vkmu-accounts.vkmu-proxy-ru1.workers.dev';
-export const APP_VERSION = '0.8.0';
+// Optional default Spotify app Client ID (Authorization Code + PKCE public
+// client, no secret). Can also be entered in Settings → Spotify: stored in
+// localStorage on that device only and never synced to the cloud account.
+export const SPOTIFY_CLIENT_ID = '';
+export const APP_VERSION = '0.9.0';

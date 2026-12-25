@@ -96,6 +96,12 @@ assert.equal(validatePassword('secret123'), '');
       vkToken: 'vk-secret',
       vkP: 'p-secret',
       yandexToken: 'ya-secret',
+      spotifyClientId: 'sp-client-id',
+      spotifyToken: 'sp-access-secret',
+      spotifyRefresh: 'sp-refresh-secret',
+      spotifyExpiresAt: 1234567890,
+      spotifyUid: 'sp-uid',
+      spotifyName: 'sp-name',
     },
   });
   assert.deepEqual(cleaned.favorites, ['a', 'b']);
@@ -109,8 +115,23 @@ assert.equal(validatePassword('secret123'), '');
   assert.equal(cleaned.config.vkToken, undefined);
   assert.equal(cleaned.config.vkP, undefined);
   assert.equal(cleaned.config.yandexToken, undefined);
+  for (const key of ['spotifyClientId', 'spotifyToken', 'spotifyRefresh', 'spotifyExpiresAt', 'spotifyUid', 'spotifyName']) {
+    assert.equal(cleaned.config[key], undefined, `sanitizer must drop config.${key}`);
+  }
   const json = JSON.stringify(cleaned);
-  for (const secret of ['proxy.secret', 'vk-secret', 'p-secret', 'ya-secret']) assert.ok(!json.includes(secret));
+  for (const secret of [
+    'proxy.secret',
+    'vk-secret',
+    'p-secret',
+    'ya-secret',
+    'sp-client-id',
+    'sp-access-secret',
+    'sp-refresh-secret',
+    'sp-uid',
+    'sp-name',
+  ]) {
+    assert.ok(!json.includes(secret));
+  }
 }
 
 // mergeLibrary unions saved music/history and keeps the newer stats/sourceMap.
@@ -583,6 +604,12 @@ let rev = 0;
   st.config.vkRemixnsid = 'nsid-secret';
   st.config.yandexToken = 'ya-secret';
   st.config.yandexRefresh = 'ya-refresh';
+  st.config.spotifyClientId = 'sp-client-id';
+  st.config.spotifyToken = 'sp-access-secret';
+  st.config.spotifyRefresh = 'sp-refresh-secret';
+  st.config.spotifyExpiresAt = 1700000000000;
+  st.config.spotifyUid = 'sp-uid';
+  st.config.spotifyName = 'sp-name';
   st.config.waveMode = 'fresh';
   st.config.volume = 0.5;
   st.config.waveGenres = ['rap'];
@@ -596,7 +623,20 @@ let rev = 0;
   assert.deepEqual(Object.keys(snap.config).sort(), [...Store.SYNC_CONFIG_KEYS].sort());
   assert.deepEqual([...Store.SYNC_CONFIG_KEYS].sort(), [...SYNC_CONFIG_KEYS].sort());
   const snapJson = JSON.stringify(snap);
-  for (const secret of ['my-proxy', 'vk-secret', 'p-secret', 'remix-secret', 'nsid-secret', 'ya-secret', 'ya-refresh']) {
+  for (const secret of [
+    'my-proxy',
+    'vk-secret',
+    'p-secret',
+    'remix-secret',
+    'nsid-secret',
+    'ya-secret',
+    'ya-refresh',
+    'sp-client-id',
+    'sp-access-secret',
+    'sp-refresh-secret',
+    'sp-uid',
+    'sp-name',
+  ]) {
     assert.ok(!snapJson.includes(secret), `snapshot must not contain ${secret}`);
   }
 
@@ -623,6 +663,17 @@ let rev = 0;
   assert.equal(st.config.vkRemixsid, 'remix-secret');
   assert.equal(st.config.yandexToken, 'ya-secret');
   assert.equal(st.config.yandexRefresh, 'ya-refresh');
+  assert.equal(st.config.spotifyClientId, 'sp-client-id');
+  assert.equal(st.config.spotifyToken, 'sp-access-secret');
+  assert.equal(st.config.spotifyRefresh, 'sp-refresh-secret');
+  assert.equal(st.config.spotifyExpiresAt, 1700000000000);
+  assert.equal(st.config.spotifyUid, 'sp-uid');
+  assert.equal(st.config.spotifyName, 'sp-name');
+
+  const defaults = Store.defaultState();
+  for (const key of ['spotifyClientId', 'spotifyToken', 'spotifyRefresh', 'spotifyExpiresAt', 'spotifyUid', 'spotifyName']) {
+    assert.ok(Object.prototype.hasOwnProperty.call(defaults.config, key), `default config must define ${key}`);
+  }
 }
 
 console.log('account.test.mjs: PASS');

@@ -226,14 +226,46 @@
           <pre id="proxyDiag" class="log" hidden></pre>
         </div>
 
-        <div class="card">
+        <div class="card" id="spotifyCard">
           <h2>Spotify</h2>
-          <p class="hint">Импорт одного трека по ссылке. Вставь <code>https://open.spotify.com/track/…</code> или <code>spotify:track:…</code> — трек добавится в каталог (плейлист Spotify) и заиграет из SoundCloud/YouTube.</p>
-          <div class="row">
-            <input id="spotifyInput" type="url" placeholder="https://open.spotify.com/track/…" autocapitalize="off" autocomplete="off" spellcheck="false" />
-            <button id="spotifyImportBtn" class="btn primary" type="button">Импортировать</button>
+          <p class="hint">Вход в аккаунт Spotify: импорт «Мне нравится» и твоих плейлистов целиком. Звук идёт из SoundCloud/YouTube по названию и исполнителю. Токен Spotify хранится только на этом устройстве и в облако аккаунта не уходит.</p>
+          <div id="spStatus" class="status">Не подключён</div>
+          <div class="row wrap">
+            <button id="spLoginBtn" class="btn primary" type="button">Войти через Spotify</button>
+            <button id="spImportBtn" class="btn" type="button" hidden>Импортировать заново</button>
+            <button id="spLogoutBtn" class="btn ghost" type="button" hidden>Выйти</button>
           </div>
-          <div id="spotifyStatus" class="status"></div>
+          <details id="spSetup" class="guide">
+            <summary>Настройка входа (один раз): Client ID из Spotify for Developers</summary>
+            <ol>
+              <li>Открой <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">developer.spotify.com/dashboard</a>, войди и нажми <b>Create app</b>.</li>
+              <li>В поле <b>Redirect URI</b> вставь точно этот адрес: <code id="spRedirectUri">…</code> — и добавь его в настройках приложения.</li>
+              <li>Отметь <b>Web API</b>, сохрани и скопируй <b>Client ID</b> приложения (Client Secret не нужен).</li>
+              <li>Вставь Client ID сюда, сохрани и нажми «Войти через Spotify».</li>
+            </ol>
+            <div class="row wrap">
+              <input id="spClientIdInput" type="text" placeholder="Spotify Client ID" autocapitalize="off" autocomplete="off" spellcheck="false" />
+              <button id="spClientIdSaveBtn" class="btn" type="button">Сохранить Client ID</button>
+            </div>
+          </details>
+          <details id="spManual" class="guide">
+            <summary>Если после входа открылся Safari, а не приложение</summary>
+            <p class="hint">Скопируй из Safari адрес страницы (он начинается с <code>https://sync3412.github.io/…</code> и содержит <code>code=…</code>) и вставь его сюда — вход завершится в приложении.</p>
+            <div class="row wrap">
+              <input id="spCallbackInput" type="url" placeholder="https://…?code=…&amp;state=…" autocapitalize="off" autocomplete="off" spellcheck="false" />
+              <button id="spCallbackBtn" class="btn" type="button">Завершить вход</button>
+            </div>
+          </details>
+          <pre id="spLog" class="log" hidden></pre>
+          <details class="guide">
+            <summary>Импорт одного трека по ссылке</summary>
+            <p class="hint">Вставь <code>https://open.spotify.com/track/…</code> или <code>spotify:track:…</code> — трек добавится в каталог (плейлист Spotify) и заиграет из SoundCloud/YouTube.</p>
+            <div class="row">
+              <input id="spotifyInput" type="url" placeholder="https://open.spotify.com/track/…" autocapitalize="off" autocomplete="off" spellcheck="false" />
+              <button id="spotifyImportBtn" class="btn" type="button">Импортировать</button>
+            </div>
+            <div id="spotifyStatus" class="status"></div>
+          </details>
         </div>
 
         <div class="card">
