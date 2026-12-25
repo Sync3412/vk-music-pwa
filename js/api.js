@@ -11,12 +11,6 @@ const PROXY_DEEP_MAX = 5;
 const PROXY_DEEP_YT_ID = 'kJQP7kiw5Fk';
 const PROXY_DEEP_SC_ID = '337832878';
 const PROXY_HEALTH_ERR_MAX = 60;
-// VK login steps are multi-hop (auth page -> validateAccount ->
-// getVerificationMethods -> sendOtp + fallback channels): the worker can
-// legitimately need 10-20s, so they get their own per-attempt window instead
-// of the 6s short-POST failover budget.
-const VK_LOGIN_TIMEOUT_MS = 70000;
-const VK_LOGIN_ATTEMPT_TIMEOUT_MS = 30000;
 
 function clampNumber(value, min, max) {
   const n = Number(value);
@@ -869,17 +863,7 @@ export class Api {
    */
   async request(
     path,
-    {
-      method = 'GET',
-      body,
-      headers = {},
-      allowError = false,
-      timeoutMs = 20000,
-      hedge = true,
-      bases: forcedBases = null,
-      credentials = 'same-origin',
-      attemptTimeoutMs = 0,
-    } = {}
+    { method = 'GET', body, headers = {}, allowError = false, timeoutMs = 20000, hedge = true } = {}
   ) {
     if (!this.activeBase && this._pendingHealth) {
       try {
@@ -889,29 +873,13 @@ export class Api {
       }
     }
     const bases = [];
-    if (Array.isArray(forcedBases) && forcedBases.length) {
-      // Endpoints that only exist on the primary deployment (e.g. /vklogin/*)
-      // must not be sent to an older fleet worker that answers 404 with JSON.
-      for (const value of forcedBases) {
-        const base = String(value || '').trim().replace(/\/+$/, '');
-        if (base && !bases.includes(base)) bases.push(base);
-      }
-    } else {
-      if (this.activeBase) bases.push(this.activeBase);
-      for (const b of this.rankedBases()) if (!bases.includes(b)) bases.push(b);
-      for (const b of this.candidates()) if (!bases.includes(b)) bases.push(b);
-    }
+    if (this.activeBase) bases.push(this.activeBase);
+    for (const b of this.rankedBases()) if (!bases.includes(b)) bases.push(b);
+    for (const b of this.candidates()) if (!bases.includes(b)) bases.push(b);
     const route = String(path).split('?')[0];
     const canHedge = hedge && (method === 'GET' || method === 'HEAD') && bases.length > 1;
     const maxActive = canHedge ? Math.min(PROXY_MAX_HEDGE, bases.length) : 1;
-    const customAttempt = Number(attemptTimeoutMs) > 0 ? Number(attemptTimeoutMs) : 0;
-    const attemptTimeout = customAttempt
-      ? timeoutMs > 0
-        ? Math.min(customAttempt, timeoutMs)
-        : customAttempt
-      : bases.length > 1
-        ? Math.min(timeoutMs, 6000)
-        : timeoutMs;
+    const attemptTimeout = bases.length > 1 ? Math.min(timeoutMs, 6000) : timeoutMs;
     const globalTimeout = timeoutMs > 0 ? timeoutMs : 0;
     return new Promise((resolve, reject) => {
       let nextIndex = 0;
@@ -975,7 +943,6 @@ export class Api {
           allowError,
           timeoutMs: attemptTimeout,
           controller,
-          credentials,
         }).then(
           (data) => {
             active--;
@@ -1040,13 +1007,8 @@ export class Api {
     });
   }
 
-  async _requestBase(
-    base,
-    path,
-    { method, body, headers, allowError, timeoutMs, controller: providedController = null, credentials = 'same-origin' }
-  ) {
+  async _requestBase(base, path, { method, body, headers, allowError, timeoutMs, controller: providedController = null }) {
     const opts = { method, headers: { ...headers } };
-    if (credentials && credentials !== 'same-origin') opts.credentials = credentials;
     if (body !== undefined && body !== null) {
       if (typeof body === 'string' || body instanceof URLSearchParams || body instanceof FormData) {
         opts.body = body;
@@ -1504,125 +1466,6 @@ export class Api {
     // Yandex wraps responses in { result: ... }; mirror desktop ymRequest().
     if (data && typeof data === 'object' && data.result !== undefined) return data.result;
     return data;
-  }
-
-  vkLoginBases() {
-    const list = [];
-    const add = (value) => {
-      const base = String(value || '').trim().replace(/\/+$/, '');
-      if (base && !list.includes(base)) list.push(base);
-    };
-    // The base that answered the previous /vklogin/* call goes first so the
-    // captcha iframe and follow-up calls share one origin (cookies from the
-    // captcha session live on that origin and are sent back with credentials).
-    add(this.vkLoginLastBase || '');
-    // An explicitly configured proxy (Settings → proxy URL) is the user's
-    // escape hatch for VK login: try it before the built-in fleet.
-    add(this.configuredBase());
-    add(PROXY_URL);
-    add('https://vkmu-proxy-ru1.vkmu-proxy-ru1.workers.dev');
-    add(this.activeBase);
-    return list;
-  }
-
-  // The VK ID captcha iframe must load from the same proxy that answered
-  // /vklogin/start: id.vk.ru's CSP blocks third-party framing, so the Worker
-  // serves the page under /vklogin/captcha with its API under /method/*.
-  vkLoginCaptchaUrl(redirectUri) {
-    const raw = String(redirectUri || '');
-    const base = String(
-      this.vkLoginLastBase || this.activeBase || this.configuredBase() || PROXY_URL
-    ).replace(/\/+$/, '');
-    try {
-      const source = new URL(raw);
-      return `${base}/vklogin/captcha${source.search}`;
-    } catch {
-      return raw;
-    }
-  }
-
-  async vkLoginStart(login, state = '', opts = {}) {
-    const res = await this.request('/vklogin/start', {
-      method: 'POST',
-      bases: this.vkLoginBases(),
-      credentials: 'include',
-      timeoutMs: VK_LOGIN_TIMEOUT_MS,
-      attemptTimeoutMs: VK_LOGIN_ATTEMPT_TIMEOUT_MS,
-      body: {
-        login,
-        state,
-        successToken: opts.successToken || '',
-        remixstlid: opts.remixstlid || '',
-        captchaSid: opts.captchaSid || '',
-        captchaTs: opts.captchaTs || '',
-        captchaAttempt: opts.captchaAttempt || '',
-      },
-    });
-    this.vkLoginLastBase = this.activeBase || this.vkLoginLastBase || '';
-    return res;
-  }
-
-  async vkLoginOtp(state, code, opts = {}) {
-    const res = await this.request('/vklogin/otp', {
-      method: 'POST',
-      bases: this.vkLoginBases(),
-      credentials: 'include',
-      timeoutMs: VK_LOGIN_TIMEOUT_MS,
-      attemptTimeoutMs: VK_LOGIN_ATTEMPT_TIMEOUT_MS,
-      body: {
-        state,
-        code,
-        successToken: opts.successToken || '',
-        remixstlid: opts.remixstlid || '',
-        captchaSid: opts.captchaSid || '',
-        captchaTs: opts.captchaTs || '',
-        captchaAttempt: opts.captchaAttempt || '',
-      },
-    });
-    this.vkLoginLastBase = this.activeBase || this.vkLoginLastBase || '';
-    return res;
-  }
-
-  async vkLoginOtpSend(state, method, opts = {}) {
-    const res = await this.request('/vklogin/otp/send', {
-      method: 'POST',
-      bases: this.vkLoginBases(),
-      credentials: 'include',
-      timeoutMs: VK_LOGIN_TIMEOUT_MS,
-      attemptTimeoutMs: VK_LOGIN_ATTEMPT_TIMEOUT_MS,
-      body: {
-        state,
-        method,
-        successToken: opts.successToken || '',
-        remixstlid: opts.remixstlid || '',
-        captchaSid: opts.captchaSid || '',
-        captchaTs: opts.captchaTs || '',
-        captchaAttempt: opts.captchaAttempt || '',
-      },
-    });
-    this.vkLoginLastBase = this.activeBase || this.vkLoginLastBase || '';
-    return res;
-  }
-
-  async vkLoginPassword(state, password, opts = {}) {
-    const res = await this.request('/vklogin/password', {
-      method: 'POST',
-      bases: this.vkLoginBases(),
-      credentials: 'include',
-      timeoutMs: VK_LOGIN_TIMEOUT_MS,
-      attemptTimeoutMs: VK_LOGIN_ATTEMPT_TIMEOUT_MS,
-      body: {
-        state,
-        password,
-        successToken: opts.successToken || '',
-        remixstlid: opts.remixstlid || '',
-        captchaSid: opts.captchaSid || '',
-        captchaTs: opts.captchaTs || '',
-        captchaAttempt: opts.captchaAttempt || '',
-      },
-    });
-    this.vkLoginLastBase = this.activeBase || this.vkLoginLastBase || '';
-    return res;
   }
 
   async vkWebCall(cookies, method, params = {}, version = '5.282') {
