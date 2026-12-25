@@ -1426,6 +1426,8 @@ async function ytResolveAudioHtml(videoId, excluded = new Set(), session = null)
 // request fast path first and fall back to the API format list.
 const YT_INVIDIOUS_HOSTS = [
   { base: 'https://invi.susurrando.com', latest: true },
+  { base: 'https://invidious.protokolla.fi', latest: true },
+  { base: 'https://inv.riverside.rocks', latest: true },
   { base: 'https://y.com.sb', latest: true },
   { base: 'https://yt.chocolatemoo53.com', latest: true },
   { base: 'https://invidious.darkness.services', latest: false },
@@ -2036,6 +2038,9 @@ async function handleYtResolve(url, ctx = null) {
 // answer in ~1s. Client Range requests are satisfied from a stream of bounded
 // chunks under one 206 response.
 const YT_STREAM_CHUNK = 1024 * 1024;
+// Startup only needs the first few seconds of audio: a smaller first upstream
+// slice reaches the player sooner, the 1 MiB chunks keep flowing afterwards.
+const YT_STREAM_FIRST_CHUNK = 256 * 1024;
 
 function ytParseByteRange(header) {
   if (!header) return { start: 0, end: null, suffix: null };
@@ -2205,17 +2210,44 @@ async function handleYtStream(request, url, ctx = null) {
     }
   }
 
-  let first;
-  try {
-    const firstEndRequested =
-      desiredEnd != null
-        ? Math.min(desiredStart + YT_STREAM_CHUNK - 1, desiredEnd)
-        : desiredStart + YT_STREAM_CHUNK - 1;
-    first = await openChunk(desiredStart, firstEndRequested, { allowSwitchProfile: true });
-  } catch (e) {
-    return fail(`YouTube stream: ${e && e.message ? e.message : e}`, 502);
+  // The resolver validated the first 16 KiB of the stream and cached it in
+  // entry.firstBytes. An open-ended or wider range that starts at 0 answers
+  // immediately from that prefix instead of paying a second upstream round-trip
+  // before the player gets its first bytes.
+  let first = null;
+  let firstBuf = null;
+  if (
+    parsedRange.suffix == null &&
+    desiredStart === 0 &&
+    entry.firstBytes &&
+    entry.firstBytes.length &&
+    total > 0
+  ) {
+    const maxFirst = desiredEnd - desiredStart + 1;
+    const prefixLen = Math.min(entry.firstBytes.length, maxFirst);
+    if (prefixLen > 0) {
+      first = {
+        status: 206,
+        headers: new Headers({
+          'content-type': entry.mimeType || 'audio/mp4',
+          'content-range': `bytes 0-${prefixLen - 1}/${total}`,
+        }),
+      };
+      firstBuf = entry.firstBytes.slice(0, prefixLen);
+    }
   }
-  if (!first) return fail('YouTube stream: все форматы отклонили запрос', 502);
+  if (!first) {
+    try {
+      const firstEndRequested =
+        desiredEnd != null
+          ? Math.min(desiredStart + YT_STREAM_FIRST_CHUNK - 1, desiredEnd)
+          : desiredStart + YT_STREAM_FIRST_CHUNK - 1;
+      first = await openChunk(desiredStart, firstEndRequested, { allowSwitchProfile: true });
+    } catch (e) {
+      return fail(`YouTube stream: ${e && e.message ? e.message : e}`, 502);
+    }
+    if (!first) return fail('YouTube stream: все форматы отклонили запрос', 502);
+  }
   if (first.status === 416) {
     const cr = ytParseContentRange(first.headers.get('content-range'));
     if (first.body && first.body.cancel) first.body.cancel().catch(() => {});
@@ -2248,11 +2280,12 @@ async function handleYtStream(request, url, ctx = null) {
     });
   }
 
-  let firstBuf;
-  try {
-    firstBuf = new Uint8Array(await first.arrayBuffer());
-  } catch (e) {
-    return fail(`YouTube stream: ${e && e.message ? e.message : e}`, 502);
+  if (!firstBuf) {
+    try {
+      firstBuf = new Uint8Array(await first.arrayBuffer());
+    } catch (e) {
+      return fail(`YouTube stream: ${e && e.message ? e.message : e}`, 502);
+    }
   }
   const cr = ytParseContentRange(first.headers.get('content-range'));
   if (first.status === 200) {
@@ -2452,6 +2485,10 @@ async function ytFetchFirstBytes(id, end, ctx = null) {
         continue;
       }
       if (bytes.length > end + 1) bytes = bytes.slice(0, end + 1);
+      // Keep the fetched prefix on the cached entry so the player's first
+      // /yt/stream or /yt/hls-init request is served from memory.
+      entry.firstBytes = bytes;
+      entry.firstEnd = bytes.length - 1;
       return { entry, bytes };
     }
     if (res.body && res.body.cancel) res.body.cancel().catch(() => {});

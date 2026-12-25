@@ -946,7 +946,14 @@ export class Player {
       } catch {
         // ignore
       }
-      const hls = new Hls({ enableWorker: true, maxBufferLength: 30, backBufferLength: 30 });
+      // startFragPrefetch fetches the first audio fragment as soon as the
+      // playlist arrives instead of waiting for a second internal tick.
+      const hls = new Hls({
+        enableWorker: true,
+        startFragPrefetch: true,
+        maxBufferLength: 30,
+        backBufferLength: 30,
+      });
       this.hls = hls;
       hls.on(Hls.Events.MEDIA_ATTACHED, () => {
         if (this.hls !== hls || seq !== this._loadSeq) return;

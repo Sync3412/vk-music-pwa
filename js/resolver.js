@@ -2,12 +2,16 @@
 // search and playback resolution rules): SoundCloud + YouTube searched in
 // parallel with a 2-minute cache, and catalog tracks resolved through
 // sourceMap -> SoundCloud (0.72) -> YouTube (0.70).
-import { pickBest } from './score.js';
+import { pickBest, scoreCandidate, isBadVersion, durationFits } from './score.js';
 
 export const SC_THRESHOLD = 0.72;
 export const YT_THRESHOLD = 0.7;
 export const SEARCH_LIMIT = 20;
 export const SEARCH_CACHE_TTL_MS = 120000;
+// A SoundCloud search can return more than one passing match; when the top
+// candidate's stream is dead or blocked, try the next best before falling back
+// to YouTube instead of paying another search round-trip there.
+export const SC_STREAM_ATTEMPTS = 3;
 
 export function isOnlineTrack(track) {
   return !!(
@@ -242,6 +246,38 @@ export function soundcloudQueries(track) {
   return out.slice(0, 2);
 }
 
+/**
+ * Rank every passing candidate by score (same filters as pickBest) so a
+ * failed stream on the top match can fall through to the runner-up without a
+ * second search.
+ */
+function rankCandidates(track, candidates, threshold, opts = {}) {
+  const wantedSec = (Number(track && track.durationMs) || 0) / 1000;
+  const scored = [];
+  const seen = new Set();
+  for (const cand of candidates || []) {
+    if (!cand) continue;
+    const id = String(cand.providerId || '');
+    if (id && seen.has(id)) continue;
+    const candSec = Number(cand.durationSec) || 0;
+    const shortClip = candSec > 0 && candSec <= 35 && !(wantedSec > 0 && wantedSec <= 35);
+    if (cand.preview === true || shortClip) continue;
+    if (isBadVersion(track.title, cand.title || '')) continue;
+    if (!durationFits(track.durationMs, cand.durationSec)) continue;
+    const s = scoreCandidate(track, cand, opts);
+    if (id) seen.add(id);
+    if (s.score >= threshold) scored.push({ candidate: cand, score: s.score });
+  }
+  scored.sort((a, b) => b.score - a.score);
+  return scored;
+}
+
+function startYtSearch(api, q) {
+  const pending = (async () => api.ytSearch(q, SEARCH_LIMIT))();
+  pending.catch(() => {});
+  return pending;
+}
+
 async function soundcloudCandidates(api, track, failedScId) {
   const queries = soundcloudQueries(track);
   if (!queries.length) return [];
@@ -335,12 +371,12 @@ const YT_KIND_SKIP = {
 // Invidious HLS fallback is started in parallel. A fast proxy answer avoids
 // the extra public API round-trip; a slow or failing Worker is hedged before
 // its timeout instead of serialising two multi-second waits on iOS.
-const YT_HLS_ALT_HEDGE_MS = 550;
+const YT_HLS_ALT_HEDGE_MS = 450;
 // Even when the public Invidious companion answers first, give our Worker's
 // own /yt/hls a short grace window: the companion stream is relayed through
 // the service worker, which iOS suspends while the app is hidden, so it can
 // stall a background auto-transition that the Worker stream would have started.
-const YT_HLS_PROXY_GRACE_MS = 900;
+const YT_HLS_PROXY_GRACE_MS = 700;
 
 /** Skip token that disables one native YouTube candidate kind. */
 export function ytKindSkipToken(kind) {
@@ -990,15 +1026,31 @@ export async function resolveCatalogTrack(
   const q = `${track.artist || ''} ${track.title || ''}`.trim();
   if (q.length < 2) throw new Error('пустое название трека');
 
-  if ((!forced || forced === 'soundcloud') && !skipped.has('soundcloud')) {
+  const wantSc = (!forced || forced === 'soundcloud') && !skipped.has('soundcloud');
+  const wantYt = (!forced || forced === 'youtube') && !skipped.has('youtube');
+  // SoundCloud and YouTube searches start together: whichever source matches
+  // is ready without waiting out a second search round-trip, and a later
+  // stream failure on SoundCloud falls back to YouTube that already answered.
+  let scCandidatesPromise = null;
+  if (wantSc) {
+    scCandidatesPromise = soundcloudCandidates(api, track, failedScId);
+    scCandidatesPromise.catch(() => {});
+  }
+  const ytSearchPromise = wantYt ? startYtSearch(api, q) : null;
+
+  if (scCandidatesPromise) {
     try {
-      const candidates = await soundcloudCandidates(api, track, failedScId);
+      const candidates = await scCandidatesPromise;
       const cleanTrack =
         cleanArtistName(track && track.artist) && cleanArtistName(track && track.artist) !== track.artist
           ? { ...track, artist: cleanArtistName(track.artist) }
           : track;
-      const { best, score } = pickBest(cleanTrack, candidates, SC_THRESHOLD, { artistInTitle: true });
-      if (best) {
+      const ranked = rankCandidates(cleanTrack, candidates, SC_THRESHOLD, { artistInTitle: true });
+      if (!ranked.length) errors.push('soundcloud: нет совпадения');
+      let attempts = 0;
+      for (const { candidate: best, score } of ranked) {
+        if (attempts >= SC_STREAM_ATTEMPTS) break;
+        attempts++;
         const providerId = String(best.providerId);
         try {
           const rawStream = await streamFor(api, 'soundcloud', providerId);
@@ -1015,17 +1067,15 @@ export async function resolveCatalogTrack(
         } catch (e) {
           errors.push(`soundcloud: ${errorText(e)}`);
         }
-      } else {
-        errors.push('soundcloud: нет совпадения');
       }
     } catch (e) {
       errors.push(`soundcloud: ${errorText(e)}`);
     }
   }
 
-  if ((!forced || forced === 'youtube') && !skipped.has('youtube')) {
+  if (wantYt && ytSearchPromise) {
     try {
-      const results = await api.ytSearch(q, SEARCH_LIMIT);
+      const results = await ytSearchPromise;
       const list = Array.isArray(results) ? results : [];
       const candidates = failedYtId ? list.filter((c) => String((c && c.providerId) || '') !== failedYtId) : list;
       const { best, score } = pickBest(track, candidates, YT_THRESHOLD);

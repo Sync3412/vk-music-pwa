@@ -521,4 +521,57 @@ function youtubeFailMock(calls) {
   assert.equal(res.stream.embed, true, 'SoundCloud had no match, embed is the last resort');
 }
 
+// Cached firstBytes prefix serves an open-ended /yt/stream response from memory
+// and only fetches the remainder from upstream starting at the prefix end.
+{
+  const id = 'prefVid0001';
+  const total = 1000;
+  const full = new Uint8Array(total);
+  for (let i = 0; i < total; i++) full[i] = i & 0xff;
+  const prefix = full.slice(0, 16);
+  const upstreamRanges = [];
+  __test__.ytAudioCache.set(id, {
+    url: 'https://rr1.googlevideo.com/videoplayback?expire=4102444800&x=prefixed',
+    profile: 'IOS',
+    ua: 'test-ua',
+    mimeType: 'audio/mp4',
+    contentLength: total,
+    expiresAt: Date.now() + 3600_000,
+    firstBytes: prefix,
+    firstEnd: prefix.length - 1,
+  });
+  try {
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = async (url, opts = {}) => {
+      const u = String(url);
+      assert.ok(u.startsWith('https://rr1.googlevideo.com/videoplayback'), `unexpected upstream ${u}`);
+      const range = opts.headers && (opts.headers.range || opts.headers.Range);
+      upstreamRanges.push(range);
+      const m = /^bytes=(\d+)-(\d+)$/.exec(String(range || ''));
+      assert.ok(m, 'upstream remainder must be a bounded range');
+      const start = Number(m[1]);
+      const end = Number(m[2]);
+      return new Response(full.slice(start, end + 1), {
+        status: 206,
+        headers: {
+          'content-type': 'audio/mp4',
+          'content-range': `bytes ${start}-${end}/${total}`,
+          'content-length': String(end - start + 1),
+        },
+      });
+    };
+    try {
+      const res = await handle(new Request(`https://proxy.test/yt/stream?id=${id}`, { headers: { range: 'bytes=0-' } }));
+      assert.equal(res.status, 206);
+      assert.equal(res.headers.get('content-range'), `bytes 0-${total - 1}/${total}`);
+      assert.deepEqual(new Uint8Array(await res.arrayBuffer()), full);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
+    assert.deepEqual(upstreamRanges, [`bytes=${prefix.length}-${total - 1}`]);
+  } finally {
+    __test__.ytAudioCache.delete(id);
+  }
+}
+
 console.log('yt-invidious.test.mjs: PASS');

@@ -166,9 +166,11 @@ assert.equal(YT_THRESHOLD, 0.7);
   assert.equal(res.provider, 'soundcloud');
   assert.equal(res.providerId, '777');
   assert.equal(res.fromSourceMap, false);
+  // YouTube search is kicked off alongside SoundCloud so a SoundCloud stream
+  // failure falls straight through to ready YouTube candidates.
   assert.deepEqual(
     calls.map((c) => c.fn),
-    ['scSearch', 'scSearch', 'scStream']
+    ['scSearch', 'scSearch', 'ytSearch', 'scStream']
   );
 }
 

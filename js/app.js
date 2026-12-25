@@ -2152,7 +2152,7 @@ async function getStream(track, { skip = [] } = {}) {
     };
     try {
       const streamUrl = String((stream && stream.url) || '');
-      const altHost = /^https:\/\/(?:[^/]+\.)?(?:y\.com\.sb|invi\.susurrando\.com|yt\.chocolatemoo53\.com)\//i.test(
+      const altHost = /^https:\/\/(?:[^/]+\.)?(?:y\.com\.sb|invi\.susurrando\.com|yt\.chocolatemoo53\.com|invidious\.darkness\.services|invidious\.protokolla\.fi|inv\.riverside\.rocks)\//i.test(
         streamUrl
       );
       // Device profile paces how long a dead candidate may hold the resolver;
@@ -2558,6 +2558,27 @@ function prefetchDrop(trackId) {
   prefetchFailures.delete(id);
 }
 
+// Warm the proxy/edge path and TLS connection for a prefetched stream: fetch
+// the first 64 KiB and drop the body. The Worker resolves and caches the
+// upstream audio entry on this request, so the tap that follows starts from a
+// warm connection instead of a cold resolve. Skipped for embeds and save-data.
+function warmStreamBytes(stream) {
+  if (!stream || stream.embed || typeof fetch !== 'function') return;
+  if (deviceProfile && deviceProfile.saveData) return;
+  if (stream.ytKind === 'direct' || stream.ytKind === 'alt-hls' || stream.alt === 'invidious') return;
+  const url = String(stream.url || '');
+  if (!/^https?:\/\//i.test(url)) return;
+  try {
+    fetch(url, { method: 'GET', headers: { range: 'bytes=0-65535' }, cache: 'force-cache', priority: 'low' })
+      .then((res) => {
+        if (res && res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => {});
+      })
+      .catch(() => {});
+  } catch {
+    // best-effort warm-up
+  }
+}
+
 function prefetchUpcoming() {
   if (queue.index < 0) return [];
   const out = [];
@@ -2603,6 +2624,7 @@ function prefetchNext() {
         prefetch.set(track.id, { stream, at: Date.now() });
         trace('prefetch', 'ready', { track: track.id, provider: stream.provider || '', embed: !!stream.embed });
         refreshRowBadges();
+        warmStreamBytes(stream);
         if (stream.embed && stream.videoId) {
           player.prewarmYouTube(stream.videoId, track, { liked: Store.isFavorite(state, track.id) });
         }
@@ -3840,6 +3862,7 @@ function applySearchView({ query, soundcloud = [], youtube = [], errors = {}, ca
           prefetching.delete(first.id);
           if (searchResults[0] && searchResults[0].id === first.id) {
             prefetch.set(first.id, { stream, at: Date.now() });
+            warmStreamBytes(stream);
             if (stream.embed && stream.videoId) {
               trace('prefetch', 'prewarm-embed', { track: first.id, videoId: stream.videoId });
               player.prewarmYouTube(stream.videoId, first, { liked: Store.isFavorite(state, first.id) });
@@ -5920,14 +5943,30 @@ function wireEvents() {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       syncPlayBtn();
-      if (api.probeStale(60000)) api.probeFleet().then(onProxyProbe).catch(() => {});
+      if (api.probeStale(60000)) {
+        api
+          .health()
+          .then(() => {
+            setNet(true);
+            renderProxyFleet();
+          })
+          .catch(() => {});
+      }
       if (accountHasSession()) runAccountSync({ silent: true }).catch(() => {});
     } else if (accountHasSession() && accountSync.session.dirty) {
       runAccountSync({ silent: true }).catch(() => {});
     }
   });
   window.addEventListener('online', () => {
-    if (api.probeStale(30000)) api.probeFleet().then(onProxyProbe).catch(() => {});
+    if (api.probeStale(30000)) {
+      api
+        .health()
+        .then(() => {
+          setNet(true);
+          renderProxyFleet();
+        })
+        .catch(() => {});
+    }
     if (accountHasSession()) runAccountSync({ silent: true }).catch(() => {});
   });
 }
@@ -5960,7 +5999,9 @@ function init() {
   }
   renderProxyFleet();
   checkHealth();
-  api.startProxyWatch({ onUpdate: onProxyProbe });
+  // Let the first search/play request use the radio before the full fleet
+  // sweep starts; health() has already picked a reachable origin.
+  api.startProxyWatch({ onUpdate: onProxyProbe, initialDelayMs: 3500 });
   renderAccountUI();
   initAccountSync();
   initSpotifySettings();

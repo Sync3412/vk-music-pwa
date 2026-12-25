@@ -63,9 +63,12 @@ function fakeApi(overrides = {}) {
     assert.equal(stream.protocol, 'hls');
     assert.equal(stream.mimeType, 'application/vnd.apple.mpegurl');
     assert.equal(stream.ytKind, 'alt-hls');
-    assert.equal(calls.length, 2);
-    assert.match(calls[0], /\/api\/v1\/videos\/kJQP7kiw5Fk\?fields=title,lengthSeconds,hlsUrl&local=true/);
-    assert.match(calls[1], /hls_variant\/abc\/file\/index\.m3u8\?local=true/);
+    // Every Invidious host is raced at once; each successful host makes the
+    // API call and then the master playlist call.
+    const apiCalls = calls.filter((u) => u.includes('/api/v1/videos/kJQP7kiw5Fk'));
+    assert.ok(apiCalls.length >= 1);
+    assert.match(apiCalls[0], /\/api\/v1\/videos\/kJQP7kiw5Fk\?fields=title,lengthSeconds,hlsUrl&local=true/);
+    assert.ok(calls.some((u) => /hls_variant\/abc\/file\/index\.m3u8\?local=true/.test(u)));
   } finally {
     globalThis.fetch = original;
   }
@@ -76,15 +79,18 @@ function fakeApi(overrides = {}) {
 // answered; repeating the call only delays the SoundCloud fallback).
 {
   const api = new Api(() => 'https://proxy.test');
-  let calls = 0;
+  const calls = [];
   const original = globalThis.fetch;
-  globalThis.fetch = async () => {
-    calls++;
+  globalThis.fetch = async (url) => {
+    calls.push(String(url));
     return jsonResponse({ title: 'Go', lengthSeconds: 0, hlsUrl: '' });
   };
   try {
     await assert.rejects(() => api.ytAltHls('I7z0gg-3YoI'), /нет HLS-потока/);
-    assert.equal(calls, 1);
+    // One attempt per raced host, no per-host retry on a clean "no stream" answer.
+    const hosts = new Set(calls.map((u) => new URL(u).origin));
+    assert.equal(calls.length, hosts.size);
+    assert.ok(hosts.size >= 2, 'more than one Invidious host should be raced');
   } finally {
     globalThis.fetch = original;
   }
@@ -106,7 +112,7 @@ function fakeApi(overrides = {}) {
   try {
     const stream = await api.ytAltHls('kJQP7kiw5Fk');
     assert.equal(stream.protocol, 'hls');
-    assert.equal(calls, 3);
+    assert.ok(calls >= 3);
   } finally {
     globalThis.fetch = original;
   }

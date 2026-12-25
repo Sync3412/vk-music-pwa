@@ -664,4 +664,56 @@ let rev = 0;
   }
 }
 
+// Prototype-polluting keys from persisted/synced JSON are dropped, not copied.
+{
+  const raw = JSON.parse(
+    '{"catalog":{"__proto__":{"id":"__proto__","title":"evil"},"ok":{"id":"ok","title":"Good"}},' +
+      '"sourcePrefs":{"__proto__":"youtube","ok":"soundcloud"},' +
+      '"waveStats":{"__proto__":{"plays":5}}}'
+  );
+  const clean = sanitizeLibrary(raw);
+  assert.equal(Object.prototype.hasOwnProperty.call(clean.catalog, '__proto__'), false);
+  assert.equal(clean.catalog.ok.title, 'Good');
+  assert.equal(Object.prototype.hasOwnProperty.call(clean.sourcePrefs, '__proto__'), false);
+  assert.equal(clean.sourcePrefs.ok, 'soundcloud');
+  assert.equal(Object.prototype.hasOwnProperty.call(clean.waveStats, '__proto__'), false);
+  assert.equal({}.title, undefined);
+  assert.equal({}.plays, undefined);
+}
+
+// Body limits are UTF-8 bytes, not UTF-16 character counts: 9000 Cyrillic
+// characters are ~18 KB on the wire and must be rejected as too large.
+{
+  const byteKv = makeKv();
+  const payload = JSON.stringify({ login: 'я'.repeat(9000), password: 'secret123' });
+  assert.ok(payload.length < 16 * 1024 && new TextEncoder().encode(payload).length > 16 * 1024);
+  const req = new Request('https://accounts.test/account/register', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.88' },
+    body: payload,
+  });
+  const res = await handleAccount(req, new URL(req.url), { ACCOUNTS: byteKv });
+  assert.equal(res.status, 413);
+  assert.equal(byteKv.stats.writes, 0);
+}
+
+// Credential endpoints throttle repeated attempts from one IP with 429.
+{
+  const rlKv = makeKv();
+  const rlEnv = { ACCOUNTS: rlKv };
+  let last = null;
+  for (let i = 0; i < 21; i++) {
+    const req = new Request('https://accounts.test/account/register', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'cf-connecting-ip': '203.0.113.77' },
+      body: JSON.stringify({ login: 'x', password: 'secret123' }),
+    });
+    last = await handleAccount(req, new URL(req.url), rlEnv);
+  }
+  assert.equal(last.status, 429);
+  assert.ok(Number(last.headers.get('retry-after')) >= 1);
+  assert.match((await last.json()).error, /Слишком много попыток/);
+  assert.equal(rlKv.stats.writes, 0);
+}
+
 console.log('account.test.mjs: PASS');

@@ -221,7 +221,13 @@ async function withFetchMock(mock, fn) {
       assert.equal(body.length, total);
     }
   );
-  assert.deepEqual(upstreamRanges, ['bytes=0-1048575', `bytes=1048576-${total - 1}`]);
+  // Startup pulls a short first slice so audio can start while the rest
+  // streams; subsequent slices use the full 1 MiB chunk.
+  assert.deepEqual(upstreamRanges, [
+    `bytes=0-${256 * 1024 - 1}`,
+    `bytes=${256 * 1024}-${256 * 1024 + 1024 * 1024 - 1}`,
+    `bytes=${256 * 1024 + 1024 * 1024}-${total - 1}`,
+  ]);
 
   // Out-of-range request returns 416 with the actual total, not a 502.
   await withFetchMock(

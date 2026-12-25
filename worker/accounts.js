@@ -65,6 +65,29 @@ function isObj(v) {
   return !!v && typeof v === 'object' && !Array.isArray(v);
 }
 
+// JSON.parse keeps an own "__proto__" key; copying it into a plain object
+// mutates the prototype instead of adding data. Drop prototype keys everywhere
+// a client-supplied id becomes an object key.
+function isSafeKey(key) {
+  return key !== '__proto__' && key !== 'prototype' && key !== 'constructor';
+}
+
+// UTF-8 byte length without allocating an encoded copy; string.length counts
+// UTF-16 units, so Cyrillic JSON is up to 3x larger on the wire than it looks.
+function utf8ByteLength(text) {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i);
+    if (c < 0x80) bytes += 1;
+    else if (c < 0x800) bytes += 2;
+    else if (c >= 0xd800 && c <= 0xdbff) {
+      bytes += 4;
+      i++;
+    } else bytes += 3;
+  }
+  return bytes;
+}
+
 function str(v, max = 512) {
   if (v === undefined || v === null) return '';
   const s = String(v);
@@ -198,10 +221,11 @@ function sanitizeTrackMap(raw, cap) {
   let count = 0;
   for (const [id, val] of Object.entries(raw)) {
     if (count >= cap) break;
+    if (!isSafeKey(id)) continue;
     const track = sanitizeTrack(val);
     if (!track) continue;
     const key = str(id, LIMITS.idLength);
-    if (!key) continue;
+    if (!key || !isSafeKey(key)) continue;
     if (!track.id) track.id = key;
     out[key] = track;
     count++;
@@ -254,10 +278,12 @@ function sanitizeSourceMap(raw) {
   let count = 0;
   for (const [id, val] of Object.entries(raw)) {
     if (count >= LIMITS.sourceMap) break;
-    if (!isObj(val)) continue;
+    if (!isSafeKey(id) || !isObj(val)) continue;
     const provider = str(val.provider, 32);
     if (!provider) continue;
-    out[str(id, LIMITS.idLength)] = {
+    const key = str(id, LIMITS.idLength);
+    if (!key || !isSafeKey(key)) continue;
+    out[key] = {
       provider,
       providerId: str(val.providerId, 256),
       score: finiteNumber(val.score, 0),
@@ -276,8 +302,10 @@ function sanitizeSourcePrefs(raw) {
   let count = 0;
   for (const [id, val] of Object.entries(raw)) {
     if (count >= LIMITS.sourcePrefs) break;
-    if (val !== 'soundcloud' && val !== 'youtube') continue;
-    out[str(id, LIMITS.idLength)] = val;
+    if (!isSafeKey(id) || (val !== 'soundcloud' && val !== 'youtube')) continue;
+    const key = str(id, LIMITS.idLength);
+    if (!key || !isSafeKey(key)) continue;
+    out[key] = val;
     count++;
   }
   return out;
@@ -289,14 +317,16 @@ function sanitizeWaveStats(raw) {
   let count = 0;
   for (const [id, val] of Object.entries(raw)) {
     if (count >= LIMITS.waveStats) break;
-    if (!isObj(val)) continue;
+    if (!isSafeKey(id) || !isObj(val)) continue;
     const rec = {};
     for (const field of STAT_FIELDS) {
       const n = Number(val[field]);
       if (Number.isFinite(n) && n > 0) rec[field] = n;
     }
     if (!Object.keys(rec).length) continue;
-    out[str(id, LIMITS.idLength)] = rec;
+    const key = str(id, LIMITS.idLength);
+    if (!key || !isSafeKey(key)) continue;
+    out[key] = rec;
     count++;
   }
   return out;
@@ -308,8 +338,10 @@ function sanitizeWavePool(raw) {
   let count = 0;
   for (const [id, val] of Object.entries(raw)) {
     if (count >= LIMITS.wavePool) break;
-    if (!isObj(val)) continue;
-    out[str(id, LIMITS.idLength)] = {
+    if (!isSafeKey(id) || !isObj(val)) continue;
+    const key = str(id, LIMITS.idLength);
+    if (!key || !isSafeKey(key)) continue;
+    out[key] = {
       source: str(val.source, 64) || 'wave',
       addedAt: finiteNumber(val.addedAt, 0),
     };
@@ -555,11 +587,86 @@ function httpError(message, status) {
   return err;
 }
 
+// Per-isolate sliding-window throttle for credential endpoints. Credential
+// checking is PBKDF2-heavy and KV writes are capped per day, so a client that
+// hammers register/login gets a 429 with retry-after instead of burning CPU.
+const authAttempts = new Map();
+const AUTH_RATE_LIMIT = 20;
+const AUTH_RATE_WINDOW_MS = 60000;
+
+function rateLimit(request, scope) {
+  let ip = '';
+  try {
+    ip = String(request.headers.get('cf-connecting-ip') || '').trim();
+  } catch {
+    ip = '';
+  }
+  const now = Date.now();
+  const key = `${scope}:${ip || 'unknown'}`;
+  let entry = authAttempts.get(key);
+  if (!entry || entry.resetAt <= now) {
+    entry = { count: 0, resetAt: now + AUTH_RATE_WINDOW_MS };
+    authAttempts.set(key, entry);
+  }
+  entry.count++;
+  if (authAttempts.size > 2000) {
+    for (const [k, v] of authAttempts) {
+      if (v.resetAt <= now) authAttempts.delete(k);
+    }
+    while (authAttempts.size > 2000) authAttempts.delete(authAttempts.keys().next().value);
+  }
+  if (entry.count > AUTH_RATE_LIMIT) {
+    const retry = Math.max(1, Math.ceil((entry.resetAt - now) / 1000));
+    return new Response(
+      JSON.stringify({ error: 'Слишком много попыток — попробуй позже', retryAfter: retry }),
+      {
+        status: 429,
+        headers: {
+          'content-type': 'application/json; charset=utf-8',
+          'cache-control': 'no-store',
+          'retry-after': String(retry),
+          ...CORS_HEADERS,
+        },
+      }
+    );
+  }
+  return null;
+}
+
 async function readJsonBody(request, maxBytes = MAX_SMALL_BODY_BYTES) {
   const declared = Number(request.headers.get('content-length'));
   if (Number.isFinite(declared) && declared > maxBytes) throw httpError('Слишком большой запрос', 413);
-  const text = await request.text();
-  if (text.length > maxBytes) throw httpError('Слишком большой запрос', 413);
+  let text = '';
+  const body = request.body;
+  if (body && typeof body.getReader === 'function') {
+    const reader = body.getReader();
+    const decoder = new TextDecoder();
+    let total = 0;
+    try {
+      for (;;) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        const value = chunk.value;
+        if (!value || !value.byteLength) continue;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          reader.cancel().catch(() => {});
+          throw httpError('Слишком большой запрос', 413);
+        }
+        text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // stream already cancelled/released
+      }
+    }
+  } else {
+    text = await request.text();
+    if (utf8ByteLength(text) > maxBytes) throw httpError('Слишком большой запрос', 413);
+  }
   if (!text) return {};
   let data;
   try {
@@ -658,6 +765,8 @@ async function findUserByLogin(kv, loginRaw) {
 /* ------------------------------------------------------------------ */
 
 async function registerRoute(request, kv) {
+  const limited = rateLimit(request, 'register');
+  if (limited) return limited;
   const body = await readJsonBody(request);
   const loginRaw = String(body.login ?? '').trim().normalize('NFKC');
   const loginErr = validateLogin(loginRaw);
@@ -689,6 +798,8 @@ async function registerRoute(request, kv) {
 }
 
 async function loginRoute(request, kv) {
+  const limited = rateLimit(request, 'login');
+  if (limited) return limited;
   const body = await readJsonBody(request);
   const loginRaw = String(body.login ?? '').trim().normalize('NFKC');
   const password = String(body.password ?? '');
@@ -750,7 +861,9 @@ async function syncRoute(request, kv) {
     nextData = mergeLibrary(doc.data, clientData);
   }
 
-  if (JSON.stringify(nextData) === JSON.stringify(doc.data)) {
+  const prevSerialized = JSON.stringify(doc.data);
+  const nextSerialized = JSON.stringify(nextData);
+  if (nextSerialized === prevSerialized) {
     return json({ ok: true, rev: doc.rev, updatedAt: doc.updatedAt, data: doc.data, unchanged: true });
   }
   const nextDoc = {
@@ -758,9 +871,11 @@ async function syncRoute(request, kv) {
     updatedAt: Date.now(),
     data: nextData,
   };
-  const serialized = JSON.stringify(nextDoc);
-  // KV value cap is 25 MiB; fail closed with a clear error instead of a raw KV failure.
-  if (serialized.length > 24 * 1024 * 1024) {
+  // Reuse the already-serialized data instead of stringifying the whole
+  // library a second time; KV rejects values above 25 MiB by bytes, not chars.
+  const meta = JSON.stringify({ rev: nextDoc.rev, updatedAt: nextDoc.updatedAt });
+  const serialized = `${meta.slice(0, -1)},"data":${nextSerialized}}`;
+  if (utf8ByteLength(serialized) > 24 * 1024 * 1024) {
     return fail('Библиотека слишком большая для облака (более 24 МБ). Удали лишние треки.', 413);
   }
   await kv.put('lib:' + auth.user.uid, serialized);
