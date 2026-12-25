@@ -3658,9 +3658,7 @@ function vkLoginFail(e) {
     msg = 'прокси недоступен — проверь соединение и попробуй снова';
   }
   if (/Сессия входа/i.test(msg)) {
-    vkLoginState = '';
-    vkOtpMethod = '';
-    vkPasswordOptional = false;
+    vkDirectForgetState();
     $('vkOtpBox').hidden = true;
   }
   vkLoginStatus('Вход не удался: ' + msg, 'err');
@@ -3713,7 +3711,10 @@ async function vkRunLoginStep(call, initialOpts = {}) {
     if (res && res.ok && res.cookies) return res;
     const ch = res && res.challenge;
     if (!ch) throw new Error('VK вернул неожиданный ответ');
-    if (ch.state) vkLoginState = ch.state;
+    if (ch.state) {
+      vkLoginState = ch.state;
+      vkLoginObj = vkDirectDecodeState(ch.state);
+    }
     if (ch.type === 'captcha') {
       if (ch.unsupported || !ch.redirectUri) {
         throw new Error('VK требует капчу, которую здесь не показать — войди по cookies в разделе «Для продвинутых»');
@@ -3733,6 +3734,526 @@ async function vkRunLoginStep(call, initialOpts = {}) {
     return { challenge: ch };
   }
   throw new Error('слишком много проверок подряд — попробуй позже');
+}
+
+/* --- VK ID direct login from the browser (JSONP to api.vk.ru) ---
+   VK flags Cloudflare/datacenter egress on ecosystem.sendOtp* with 8/1153
+   ("Failed to sign in"), even after auth.validateAccount succeeded through the
+   Worker. The browser can call api.vk.ru itself via JSONP (no CORS needed) from
+   the user's own IP; the Worker stays only for the final connect_authorize
+   password step that sets p/remixsid cookies. */
+const VK_DIRECT_APP_ID = '7913379';
+const VK_DIRECT_REDIRECT = 'https://vk.com/feed';
+const VK_DIRECT_WAYS =
+  'push,email,qr_code,codegen,sms,callreset,password,reserve_code,max_messenger,max_code,official_messenger';
+const VK_DIRECT_DEVICE_ALPHABET = 'useandom-26T198340PX75pxJACKVERYMINDBUSHWOLF_GQZbfghjklqvwyzrict';
+const VK_DIRECT_SEND = {
+  sms: 'ecosystem.sendOtpSms',
+  push: 'ecosystem.sendOtpPush',
+  email: 'ecosystem.sendOtpEmail',
+  callreset: 'ecosystem.sendOtpCallReset',
+  official_messenger: 'ecosystem.sendOtpOfficialMessenger',
+  telegram: 'ecosystem.sendOtpMessenger',
+  viber: 'ecosystem.sendOtpMessenger',
+  whatsapp: 'ecosystem.sendOtpMessenger',
+};
+const VK_DIRECT_MESSENGERS = new Set(['telegram', 'viber', 'whatsapp']);
+const VK_DIRECT_OTP_WRONG = new Set([9, 11, 1110]);
+const VK_DIRECT_ANON_EXPIRED = 1114;
+let vkLoginObj = null;
+
+function vkDirectRandom(length, alphabet = VK_DIRECT_DEVICE_ALPHABET) {
+  let out = '';
+  const bytes = new Uint8Array(length);
+  if (window.crypto && window.crypto.getRandomValues) window.crypto.getRandomValues(bytes);
+  else for (let i = 0; i < length; i++) bytes[i] = Math.floor(Math.random() * 256);
+  for (let i = 0; i < length; i++) out += alphabet[bytes[i] % alphabet.length];
+  return out;
+}
+
+function vkDirectDecodeState(raw) {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const normalized = raw.replace(/-/g, '+').replace(/_/g, '/');
+    const padded = normalized + '='.repeat((4 - (normalized.length % 4)) % 4);
+    const binary = atob(padded);
+    const bytes = Uint8Array.from(binary, (c) => c.charCodeAt(0));
+    const obj = JSON.parse(new TextDecoder().decode(bytes));
+    return obj && typeof obj === 'object' ? obj : null;
+  } catch {
+    return null;
+  }
+}
+
+function vkDirectEncodeState(obj) {
+  const bytes = new TextEncoder().encode(JSON.stringify(obj));
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function vkDirectStateObj() {
+  if (vkLoginObj) return vkLoginObj;
+  if (vkLoginState) vkLoginObj = vkDirectDecodeState(vkLoginState);
+  return vkLoginObj;
+}
+
+function vkDirectSaveState(obj) {
+  vkLoginObj = obj;
+  vkLoginState = vkDirectEncodeState(obj);
+}
+
+function vkDirectForgetState() {
+  vkLoginObj = null;
+  vkLoginState = '';
+  vkOtpMethod = '';
+  vkPasswordOptional = false;
+}
+
+function vkDirectRetryParams(params, opts) {
+  if (!opts || !opts.successToken) return;
+  params.success_token = String(opts.successToken);
+  params.captcha_key = '';
+  params.is_sound_captcha = '0';
+  if (opts.captchaSid) params.captcha_sid = String(opts.captchaSid);
+  if (opts.captchaTs !== undefined && opts.captchaTs !== null && opts.captchaTs !== '') {
+    params.captcha_ts = String(opts.captchaTs);
+  }
+  if (opts.captchaAttempt !== undefined && opts.captchaAttempt !== null && opts.captchaAttempt !== '') {
+    params.captcha_attempt = String(opts.captchaAttempt);
+  }
+  if (opts.remixstlid) params.remixstlid = String(opts.remixstlid);
+}
+
+function vkDirectDiag(method, err) {
+  const e = err && typeof err === 'object' ? err : {};
+  return {
+    method: String(method || ''),
+    error_code: Number(e.error_code) || 0,
+    error_subcode: Number(e.error_subcode) || 0,
+    error_msg: String(e.error_msg || '').slice(0, 200),
+    error_text: String(e.error_text || '').slice(0, 200),
+  };
+}
+
+function vkDirectErrText(method, err) {
+  const d = vkDirectDiag(method, err);
+  const detail =
+    [d.error_msg, d.error_text && d.error_text !== d.error_msg ? d.error_text : ''].filter(Boolean).join(' — ') ||
+    'ошибка VK';
+  const where = d.method ? ` [${d.method}]` : '';
+  if (d.error_code) {
+    const code = d.error_subcode ? `${d.error_code}/${d.error_subcode}` : String(d.error_code);
+    return `${detail} (код ${code})${where}`;
+  }
+  return `${detail}${where}`;
+}
+
+function vkDirectSendErrorText(err, method, state, tried) {
+  const d = vkDirectDiag(method, err);
+  const msg = d.error_msg;
+  const text = d.error_text;
+  const where = d.method ? ` [${d.method}]` : '';
+  let out;
+  if (d.error_code === 3616) {
+    out = `VK временно ограничил отправку кода — подожди минуту или выбери другой способ${where}`;
+  } else if (d.error_code === 3615) {
+    out = `VK не смог отправить код этим способом${msg ? `: ${msg}` : ''}${where} — выбери другой способ`;
+  } else if (d.error_code) {
+    const detail = [msg, text && text !== msg ? text : ''].filter(Boolean).join(' — ') || 'ошибка VK';
+    const code = d.error_subcode ? `${d.error_code}/${d.error_subcode}` : String(d.error_code);
+    out = `VK не отправил код подтверждения (код ${code}): ${detail}${where}`;
+  } else {
+    out = `VK не отправил код подтверждения: ${msg || 'ошибка сети'}${where}`;
+  }
+  const extras = [];
+  if (Array.isArray(tried) && tried.length > 1) extras.push(`пробовал: ${tried.join(',')}`);
+  const md = state && state.methodsDiag;
+  if (md && md.method) {
+    const mdCode = md.error_code
+      ? md.error_subcode
+        ? `${md.error_code}/${md.error_subcode}`
+        : String(md.error_code)
+      : '';
+    const mdMsg = [mdCode, md.error_msg || md.error_text].filter(Boolean).join(' ');
+    extras.push(`getVerificationMethods: ${mdMsg || 'ошибка'}`);
+  }
+  if (extras.length) out += ` (${extras.join('; ')})`;
+  return out.slice(0, 390);
+}
+
+function vkDirectCaptcha(error, stage) {
+  if (!error || Number(error.error_code) !== 14) return null;
+  const redirectUri = String(error.redirect_uri || '');
+  const remix = error.remixstlid;
+  const challenge = {
+    type: 'captcha',
+    stage,
+    redirectUri,
+    remixstlid: String(
+      (typeof remix === 'string' && remix) || (remix !== undefined && remix !== null ? remix : '') || ''
+    ),
+    captchaSid: String(error.captcha_sid || ''),
+    captchaTs: error.captcha_ts !== undefined && error.captcha_ts !== null ? String(error.captcha_ts) : '',
+    captchaAttempt:
+      error.captcha_attempt !== undefined && error.captcha_attempt !== null ? String(error.captcha_attempt) : '',
+  };
+  if (!redirectUri) challenge.unsupported = true;
+  return challenge;
+}
+
+async function vkRunDirectStep(call) {
+  let opts = {};
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const res = await call(opts);
+    if (!res || !res.challenge) return res;
+    const ch = res.challenge;
+    if (ch.state) {
+      vkLoginState = ch.state;
+      vkLoginObj = vkDirectDecodeState(ch.state) || vkLoginObj;
+    }
+    if (ch.type !== 'captcha') return { challenge: ch };
+    if (ch.unsupported || !ch.redirectUri) {
+      throw new Error('VK требует капчу, которую здесь не показать — войди по cookies в разделе «Для продвинутых»');
+    }
+    vkLoginStatus('VK просит подтвердить, что ты не робот…');
+    const token = await vkSolveCaptcha(ch);
+    opts = {
+      successToken: token,
+      remixstlid: ch.remixstlid || '',
+      captchaSid: ch.captchaSid || '',
+      captchaTs: ch.captchaTs || '',
+      captchaAttempt: ch.captchaAttempt || '',
+    };
+    vkLoginStatus('Проверяю подтверждение…');
+  }
+  throw new Error('слишком много проверок подряд — попробуй позже');
+}
+
+async function vkDirectBootstrap(login) {
+  const deviceId = vkDirectRandom(21);
+  const uuid = vkDirectRandom(11);
+  vkLoginStatus('Связываюсь с VK напрямую…');
+  const initData = await api.vkJsonp(
+    'auth.getAuthData',
+    {
+      app_id: VK_DIRECT_APP_ID,
+      response_type: 'silent_token',
+      redirect_uri: VK_DIRECT_REDIRECT,
+      uuid,
+      device_id: deviceId,
+      lang: 'ru',
+      initial_uri:
+        `https://id.vk.ru/auth?app_id=${VK_DIRECT_APP_ID}&response_type=silent_token&v=1.46.0` +
+        `&redirect_uri=${encodeURIComponent(VK_DIRECT_REDIRECT)}&uuid=${uuid}`,
+    },
+    VK_DIRECT_APP_ID
+  );
+  if (!initData || typeof initData !== 'object') throw new Error('VK не ответил на подготовку входа');
+  if (initData.error) throw new Error(vkDirectErrText('auth.getAuthData', initData.error));
+  const resp = initData.response && typeof initData.response === 'object' ? initData.response : {};
+  if (!resp.auth_token) throw new Error('VK ID не выдал токен входа — попробуй позже');
+  const anonData = await api.vkJsonp('auth.getAnonymToken', { device_id: deviceId }, VK_DIRECT_APP_ID);
+  if (!anonData || typeof anonData !== 'object') throw new Error('VK не выдал анонимный токен — попробуй позже');
+  if (anonData.error) throw new Error(vkDirectErrText('auth.getAnonymToken', anonData.error));
+  const anon = anonData.response && typeof anonData.response.token === 'string' ? anonData.response.token : '';
+  if (!anon) throw new Error('VK не выдал анонимный токен — попробуй позже');
+  const settings = resp.settings && typeof resp.settings === 'object' ? resp.settings : {};
+  const redirect = settings.redirect && typeof settings.redirect === 'object' ? settings.redirect : {};
+  const oauth = resp.oauth && typeof resp.oauth === 'object' ? resp.oauth : {};
+  const oauth2 = resp.oauth2 && typeof resp.oauth2 === 'object' ? resp.oauth2 : {};
+  const app = resp.app && typeof resp.app === 'object' ? resp.app : {};
+  const hashes =
+    oauth.hashes && typeof oauth.hashes === 'object' && !Array.isArray(oauth.hashes) ? oauth.hashes : {};
+  const obj = {
+    v: 1,
+    login,
+    deviceId,
+    uuid,
+    authToken: String(resp.auth_token),
+    appId: VK_DIRECT_APP_ID,
+    anonymousToken: anon,
+    serviceGroup: '',
+    cookies: {},
+    oauthResponseType: String(oauth.response_type || 'silent_token').slice(0, 40),
+    redirectUri: String(redirect.uri || VK_DIRECT_REDIRECT).slice(0, 500),
+    redirectState: String(redirect.state || '').slice(0, 200),
+    oauth2Enabled: !!oauth2.enabled,
+    oauthForceHash: !!oauth.force_hash,
+    oauthMigrated: !!app.authorize_using_oauth_process,
+    vkidOAuthHash: String(hashes.vkid_oauth_hash || '').slice(0,200),
+    direct: true,
+  };
+  vkDirectSaveState(obj);
+  return obj;
+}
+
+async function vkDirectMethods(state) {
+  let data = null;
+  try {
+    data = await api.vkJsonp(
+      'ecosystem.getVerificationMethods',
+      {
+        sid: state.sid,
+        device_id: state.deviceId,
+        anonymous_token: state.anonymousToken,
+      },
+      state.appId || VK_DIRECT_APP_ID
+    );
+  } catch (e) {
+    state.methodsDiag = {
+      method: 'ecosystem.getVerificationMethods',
+      error_msg: e && e.message ? String(e.message).slice(0, 200) : String(e).slice(0, 200),
+    };
+    return [];
+  }
+  if (!data || typeof data !== 'object') {
+    state.methodsDiag = { method: 'ecosystem.getVerificationMethods', error_msg: 'empty response' };
+    return [];
+  }
+  if (data.error) {
+    state.methodsDiag = vkDirectDiag('ecosystem.getVerificationMethods', data.error);
+    return [];
+  }
+  state.methodsDiag = null;
+  const raw = data.response && Array.isArray(data.response.methods) ? data.response.methods : [];
+  const out = [];
+  for (const m of raw.slice(0, 16)) {
+    const name = String((m && m.name) || '')
+      .trim()
+      .toLowerCase()
+      .slice(0, 40);
+    if (!name || out.some((x) => x.name === name)) continue;
+    out.push({ name, canFallback: !!(m && m.can_fallback), timeout: Number(m && m.timeout) || 0 });
+  }
+  return out;
+}
+
+function vkDirectStateMethods(state) {
+  const raw = Array.isArray(state && state.otpMethods) ? state.otpMethods : [];
+  const out = [];
+  for (const m of raw.slice(0, 16)) {
+    const name = String((m && m.name) || '')
+      .trim()
+      .toLowerCase()
+      .slice(0, 40);
+    if (!name || out.some((x) => x.name === name)) continue;
+    out.push({ name, canFallback: !!(m && m.canFallback), timeout: Number(m && m.timeout) || 0 });
+  }
+  return out;
+}
+
+async function vkDirectDeliverOtp(state, methods, preferred, opts) {
+  const list = vkDirectStateMethods({ otpMethods: methods });
+  const tried = [];
+  let lastErr = null;
+  let lastRpc = '';
+  let primaryErr = null;
+  let primaryRpc = '';
+  const attempt = async (name) => {
+    const rpc = VK_DIRECT_SEND[name];
+    tried.push(name);
+    const params = {
+      sid: state.sid,
+      device_id: state.deviceId,
+      anonymous_token: state.anonymousToken,
+    };
+    if (VK_DIRECT_MESSENGERS.has(name)) params.messenger = name;
+    else params.service_group = state.serviceGroup || '';
+    vkDirectRetryParams(params, opts);
+    let data = null;
+    try {
+      data = await api.vkJsonp(rpc, params, state.appId || VK_DIRECT_APP_ID);
+    } catch (e) {
+      lastErr = { error_msg: e && e.message ? e.message : String(e) };
+      lastRpc = rpc;
+      if (!primaryRpc) {
+        primaryErr = lastErr;
+        primaryRpc = lastRpc;
+      }
+      return { code: 0 };
+    }
+    if (!data || typeof data !== 'object') {
+      lastErr = { error_msg: 'VK не ответил на отправку кода' };
+      lastRpc = rpc;
+      if (!primaryRpc) {
+        primaryErr = lastErr;
+        primaryRpc = lastRpc;
+      }
+      return { code: 0 };
+    }
+    if (data.error) {
+      lastErr = data.error;
+      lastRpc = rpc;
+      if (!primaryRpc) {
+        primaryErr = lastErr;
+        primaryRpc = lastRpc;
+      }
+      const code = Number(data.error.error_code) || 0;
+      if (code === 14) {
+        state.otpMethod = name;
+        state.otpPending = true;
+        vkDirectSaveState(state);
+        const cap = vkDirectCaptcha(data.error, 'validate');
+        if (cap) return { challenge: cap };
+        state.otpPending = false;
+        vkDirectSaveState(state);
+      }
+      return { code };
+    }
+    state.otpMethod = name;
+    state.otpPending = false;
+    state.otpMethods = list;
+    vkDirectSaveState(state);
+    return { ok: true };
+  };
+  if (preferred && VK_DIRECT_SEND[preferred]) {
+    const r = await attempt(preferred);
+    if (r.ok) {
+      return { challenge: { type: 'otp', method: preferred, methods: list, state: vkLoginState } };
+    }
+    if (r.challenge) return { challenge: r.challenge };
+  } else if (preferred) {
+    lastErr = { error_msg: `способ «${preferred}» не поддерживается в PWA` };
+  }
+  for (const m of list) {
+    if (!m.canFallback || m.timeout) continue;
+    if (tried.includes(m.name)) continue;
+    if (m.name === 'password') {
+      state.otpPending = false;
+      vkDirectSaveState(state);
+      return { challenge: { type: 'password', canSkipPassword: !!state.canSkipPassword, state: vkLoginState } };
+    }
+    if (!VK_DIRECT_SEND[m.name]) continue;
+    const r = await attempt(m.name);
+    if (r.ok) return { challenge: { type: 'otp', method: m.name, methods: list, state: vkLoginState } };
+    if (r.challenge) return { challenge: r.challenge };
+  }
+  for (const m of list) {
+    if (m.timeout || m.name === 'password' || tried.includes(m.name)) continue;
+    if (!VK_DIRECT_SEND[m.name]) continue;
+    const r = await attempt(m.name);
+    if (r.ok) return { challenge: { type: 'otp', method: m.name, methods: list, state: vkLoginState } };
+    if (r.challenge) return { challenge: r.challenge };
+  }
+  if (!list.length) {
+    for (const name of ['sms', 'email', 'callreset', 'push', 'official_messenger']) {
+      if (tried.includes(name) || !VK_DIRECT_SEND[name]) continue;
+      const r = await attempt(name);
+      if (r.ok) return { challenge: { type: 'otp', method: name, methods: list, state: vkLoginState } };
+      if (r.challenge) return { challenge: r.challenge };
+    }
+  }
+  state.otpPending = false;
+  vkDirectSaveState(state);
+  if (primaryRpc) throw new Error(vkDirectSendErrorText(primaryErr, primaryRpc, state, tried));
+  throw new Error(vkDirectSendErrorText(lastErr, lastRpc, state, tried));
+}
+
+async function vkDirectValidate(state, opts) {
+  if (state.otpPending && state.otpMethod) {
+    return await vkDirectDeliverOtp(state, vkDirectStateMethods(state), state.otpMethod, opts);
+  }
+  const params = {
+    login: state.login,
+    client_id: state.appId || VK_DIRECT_APP_ID,
+    device_id: state.deviceId,
+    sid: '',
+    super_app_token: '',
+    service_group: state.serviceGroup || '',
+    supported_ways: VK_DIRECT_WAYS,
+    auth_token: state.authToken,
+    is_edu_flow: 0,
+    anonymous_token: state.anonymousToken,
+  };
+  vkDirectRetryParams(params, opts);
+  const data = await api.vkJsonp('auth.validateAccount', params, state.appId || VK_DIRECT_APP_ID);
+  if (!data || typeof data !== 'object') throw new Error('VK не ответил на проверку логина');
+  if (data.error) {
+    const cap = vkDirectCaptcha(data.error, 'validate');
+    if (cap) return { challenge: cap };
+    const d = vkDirectDiag('auth.validateAccount', data.error);
+    if (d.error_code === 5 || d.error_code === VK_DIRECT_ANON_EXPIRED) {
+      throw new Error('Сессия входа истекла — начни вход заново');
+    }
+    throw new Error('VK: ' + vkDirectErrText('auth.validateAccount', data.error));
+  }
+  const resp = data.response && typeof data.response === 'object' ? data.response : {};
+  if (!resp.sid) throw new Error('Аккаунт VK не найден — проверь логин');
+  state.sid = String(resp.sid);
+  state.canSkipPassword = !!resp.can_skip_password;
+  state.otpPending = false;
+  const nextStep = resp.next_step && typeof resp.next_step === 'object' ? resp.next_step : null;
+  const nextMethod = nextStep ? String(nextStep.verification_method || '').trim().toLowerCase() : '';
+  if (!nextMethod || nextMethod === 'password') {
+    vkDirectSaveState(state);
+    return { challenge: { type: 'password', canSkipPassword: !!state.canSkipPassword, state: vkLoginState } };
+  }
+  const methods = await vkDirectMethods(state);
+  state.otpMethods = methods;
+  vkDirectSaveState(state);
+  return await vkDirectDeliverOtp(state, methods, nextMethod, {});
+}
+
+async function vkDirectOtpSend(method, opts) {
+  const state = vkDirectStateObj();
+  if (!state || !state.sid) throw new Error('Сессия входа потеряна — начни вход заново');
+  if (method === 'password' || !method) {
+    state.otpPending = false;
+    vkDirectSaveState(state);
+    return { challenge: { type: 'password', canSkipPassword: !!state.canSkipPassword, state: vkLoginState } };
+  }
+  if (!VK_DIRECT_SEND[method]) {
+    throw new Error(`Способ «${method}» здесь недоступен — выбери SMS, email, звонок или пароль`);
+  }
+  const methods = vkDirectStateMethods(state);
+  return await vkDirectDeliverOtp(state, methods, method, opts);
+}
+
+async function vkDirectCheckOtp(code, opts) {
+  const state = vkDirectStateObj();
+  if (!state || !state.sid) throw new Error('Сессия входа устарела — начни вход заново');
+  if (!state.otpMethod) throw new Error('Код подтверждения сейчас не запрашивался');
+  const params = {
+    sid: state.sid,
+    device_id: state.deviceId,
+    code,
+    verification_method: state.otpMethod,
+    anonymous_token: state.anonymousToken,
+    service_group: state.serviceGroup || '',
+  };
+  vkDirectRetryParams(params, opts);
+  const data = await api.vkJsonp('ecosystem.checkOtp', params, state.appId || VK_DIRECT_APP_ID);
+  if (!data || typeof data !== 'object') throw new Error('VK не ответил на проверку кода');
+  if (data.error) {
+    const cap = vkDirectCaptcha(data.error, 'otp');
+    if (cap) return { challenge: cap };
+    const d = vkDirectDiag('ecosystem.checkOtp', data.error);
+    if (VK_DIRECT_OTP_WRONG.has(d.error_code) || /code|код/i.test(d.error_msg)) {
+      throw new Error('Неверный код подтверждения — проверь и попробуй снова');
+    }
+    if (d.error_code === 5 || d.error_code === VK_DIRECT_ANON_EXPIRED) {
+      throw new Error('Сессия входа истекла — начни вход заново');
+    }
+    const detail =
+      [d.error_msg, d.error_text && d.error_text !== d.error_msg ? d.error_text : ''].filter(Boolean).join(' — ') ||
+      'ошибка проверки кода';
+    throw new Error('VK: ' + vkDirectErrText('ecosystem.checkOtp', data.error));
+  }
+  const resp = data.response && typeof data.response === 'object' ? data.response : {};
+  if (resp.sid) state.sid = String(resp.sid);
+  if (resp.auth_hash) state.authHash = String(resp.auth_hash);
+  const nextStep = typeof resp.next_step === 'string' ? resp.next_step : '';
+  state.nextStep = nextStep;
+  state.canSkipPassword =
+    !!resp.can_skip_password || nextStep === 'show_without_password' || nextStep === 'auth';
+  state.otpMethod = '';
+  state.otpPending = false;
+  if (nextStep === 'registration') {
+    throw new Error('VK не нашёл профиль у этого логина — войди по cookies в разделе «Для продвинутых»');
+  }
+  vkDirectSaveState(state);
+  return { challenge: { type: 'password', canSkipPassword: !!state.canSkipPassword, state: vkLoginState } };
 }
 
 const VK_OTP_LABELS = {
@@ -3818,7 +4339,7 @@ function vkShowOtp(challenge) {
 
 async function vkSendOtpMethod(method) {
   if (vkLoginBusy) return;
-  if (!vkLoginState) {
+  if (!vkLoginState || !vkDirectStateObj()) {
     vkLoginStatus('Сессия входа потеряна — начни вход заново', 'err');
     return;
   }
@@ -3833,12 +4354,9 @@ async function vkSendOtpMethod(method) {
           ? `Отправляю код ${what}…`
           : 'Отправляю код ещё раз…'
     );
-    const res = await vkRunLoginStep((opts) => api.vkLoginOtpSend(vkLoginState, method, opts));
-    if (res.ok) {
-      await vkCompleteLogin(res.cookies, res.userId);
-      return;
-    }
-    const ch = res.challenge;
+    const res = await vkRunDirectStep((opts) => vkDirectOtpSend(method, opts));
+    const ch = res && res.challenge;
+    if (!ch) throw new Error('VK вернул неожиданный ответ');
     if (ch.type === 'otp') {
       vkShowOtp(ch);
       return;
@@ -3881,9 +4399,7 @@ async function vkCompleteLogin(cookies, userId = '') {
   persist();
   $('vkPasswordInput').value = '';
   $('vkOtpBox').hidden = true;
-  vkLoginState = '';
-  vkOtpMethod = '';
-  vkPasswordOptional = false;
+  vkDirectForgetState();
   toast(`VK подключён: ${name}`);
   renderVkUI();
   await runVkImport();
@@ -3924,14 +4440,15 @@ async function vkLoginClick() {
   vkSetVkLoginBusy(true);
   try {
     vkLog('VK login start: ' + login);
-    if (!vkLoginState) {
-      vkLoginStatus('Связываюсь с VK…');
-      const res = await vkRunLoginStep((opts) => api.vkLoginStart(login, vkLoginState, opts));
-      if (res.ok) {
-        await vkCompleteLogin(res.cookies, res.userId);
-        return;
-      }
-      const ch = res.challenge;
+    if (!vkLoginState || !vkDirectStateObj()) {
+      vkDirectForgetState();
+      const res = await vkRunDirectStep(async (opts) => {
+        let obj = vkDirectStateObj();
+        if (!obj || obj.login !== login) obj = await vkDirectBootstrap(login);
+        return await vkDirectValidate(obj, opts);
+      });
+      const ch = res && res.challenge;
+      if (!ch) throw new Error('VK вернул неожиданный ответ');
       if (ch.type === 'otp') {
         vkShowOtp(ch);
         return;
@@ -3948,7 +4465,7 @@ async function vkLoginClick() {
     vkLoginStatus(password ? 'Проверяю пароль…' : 'Вхожу без пароля…');
     await vkSubmitPassword(password);
   } catch (e) {
-    if (e && e.code === 5) vkLoginState = '';
+    if (e && e.code === 5) vkDirectForgetState();
     vkLoginFail(e);
   } finally {
     vkLoginBusy = false;
@@ -3968,18 +4485,16 @@ async function vkOtpClick() {
   vkSetVkLoginBusy(true);
   try {
     vkLoginStatus('Проверяю код…');
-    const res = await vkRunLoginStep((opts) => api.vkLoginOtp(vkLoginState, code, opts));
-    if (res.ok) {
-      await vkCompleteLogin(res.cookies, res.userId);
-      return;
-    }
-    if (res.challenge.type === 'otp') {
-      vkShowOtp(res.challenge);
+    const res = await vkRunDirectStep((opts) => vkDirectCheckOtp(code, opts));
+    const ch = res && res.challenge;
+    if (!ch) throw new Error('VK вернул неожиданный ответ');
+    if (ch.type === 'otp') {
+      vkShowOtp(ch);
       return;
     }
     $('vkOtpBox').hidden = true;
     vkOtpMethod = '';
-    vkPasswordOptional = !!res.challenge.canSkipPassword;
+    vkPasswordOptional = !!ch.canSkipPassword;
     const password = $('vkPasswordInput').value;
     if (password) {
       vkLoginStatus('Код принят. Проверяю пароль…');
@@ -4159,7 +4674,7 @@ function vkLogout() {
   state.config.vkUid = '';
   state.config.vkName = '';
   state.config.vkExpiresAt = 0;
-  vkLoginState = '';
+  vkDirectForgetState();
   syncVkApiCookies();
   persist();
   $('vkLog').hidden = true;
@@ -4454,10 +4969,8 @@ function wireEvents() {
   $('vkOtpBtn').addEventListener('click', vkOtpClick);
   $('vkOtpResendBtn').addEventListener('click', vkOtpResendClick);
   $('vkLoginInput').addEventListener('input', () => {
-    // Changing the login invalidates the worker's in-flight login state.
-    vkLoginState = '';
-    vkOtpMethod = '';
-    vkPasswordOptional = false;
+    // Changing the login invalidates the in-flight login state.
+    vkDirectForgetState();
     $('vkOtpBox').hidden = true;
   });
   for (const id of ['vkLoginInput', 'vkPasswordInput']) {

@@ -1506,6 +1506,58 @@ export class Api {
     }
   }
 
+  // VK ID web API answers JSONP (cb({...})) even without CORS headers, so the
+  // browser can call api.vk.ru directly from the user's own IP — the same way
+  // id.vk.ru's own page does. The Worker cannot do this for OTP: VK flags
+  // datacenter egress with 8/1153 on ecosystem.sendOtp*.
+  vkJsonp(method, params = {}, appId = '7913379', timeoutMs = 20000) {
+    return new Promise((resolve, reject) => {
+      const cb = '__vkmuJsonp_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      const parts = ['v=5.280', 'client_id=' + encodeURIComponent(String(appId || '7913379'))];
+      const all = { ...(params || {}) };
+      if (!Object.prototype.hasOwnProperty.call(all, 'access_token')) all.access_token = '';
+      for (const key of Object.keys(all)) {
+        const raw = all[key];
+        const value = raw === undefined || raw === null ? '' : String(raw);
+        parts.push(encodeURIComponent(key) + '=' + encodeURIComponent(value));
+      }
+      parts.push('callback=' + encodeURIComponent(cb));
+      const src = 'https://api.vk.ru/method/' + encodeURIComponent(method) + '?' + parts.join('&');
+      const script = document.createElement('script');
+      let settled = false;
+      const timer = setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('VK не ответил напрямую (таймаут) — проверь сеть или попробуй позже'));
+      }, timeoutMs);
+      const cleanup = () => {
+        clearTimeout(timer);
+        try {
+          delete window[cb];
+        } catch {
+          window[cb] = undefined;
+        }
+        if (script.parentNode) script.parentNode.removeChild(script);
+      };
+      window[cb] = (data) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(data);
+      };
+      script.onerror = () => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error('VK недоступен напрямую — проверь сеть или попробуй позже'));
+      };
+      script.src = src;
+      script.async = true;
+      (document.head || document.documentElement).appendChild(script);
+    });
+  }
+
   async vkLoginStart(login, state = '', opts = {}) {
     return this.request('/vklogin/start', {
       method: 'POST',
