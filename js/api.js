@@ -1536,6 +1536,22 @@ export class Api {
     });
   }
 
+  async vkLoginOtpSend(state, method, opts = {}) {
+    return this.request('/vklogin/otp/send', {
+      method: 'POST',
+      bases: this.vkLoginBases(),
+      body: {
+        state,
+        method,
+        successToken: opts.successToken || '',
+        remixstlid: opts.remixstlid || '',
+        captchaSid: opts.captchaSid || '',
+        captchaTs: opts.captchaTs || '',
+        captchaAttempt: opts.captchaAttempt || '',
+      },
+    });
+  }
+
   async vkLoginPassword(state, password, opts = {}) {
     return this.request('/vklogin/password', {
       method: 'POST',

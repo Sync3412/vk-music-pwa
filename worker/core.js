@@ -36,10 +36,32 @@ const VK_LOGIN_APP_ID = '7913379';
 const VK_LOGIN_PAGE = 'https://id.vk.ru/auth';
 const VK_LOGIN_ACTION = 'https://login.vk.ru/?act=';
 const VK_LOGIN_API = 'https://api.vk.ru/method/';
-const VK_LOGIN_VERSION = '5.207';
+const VK_LOGIN_VERSION = '5.280';
 const VK_LOGIN_REDIRECT = 'https://vk.com/feed';
-const VK_LOGIN_WAYS = 'push,email,qr_code,codegen,sms,callreset,password,reserve_code,passkey';
+// Mirrors the supported_ways list the live VK ID web client sends (O_ in the
+// bundle); passkey is appended by that client behind a feature flag, so it is
+// left out here.
+const VK_LOGIN_WAYS =
+  'push,email,qr_code,codegen,sms,callreset,password,reserve_code,max_messenger,max_code,official_messenger';
 const VK_LOGIN_COOKIE_MAX = 16 * 1024;
+// ecosystem.sendOtp* RPC per verification method, same map as the web client.
+const VK_LOGIN_SEND_METHODS = {
+  sms: 'ecosystem.sendOtpSms',
+  push: 'ecosystem.sendOtpPush',
+  email: 'ecosystem.sendOtpEmail',
+  callreset: 'ecosystem.sendOtpCallReset',
+  official_messenger: 'ecosystem.sendOtpOfficialMessenger',
+  telegram: 'ecosystem.sendOtpMessenger',
+  viber: 'ecosystem.sendOtpMessenger',
+  whatsapp: 'ecosystem.sendOtpMessenger',
+};
+const VK_LOGIN_MESSENGERS = new Set(['telegram', 'viber', 'whatsapp']);
+// Error codes from VK ID's error enum: sending failed / flood control, wrong
+// OTP code, expired anonymous token, captcha.
+const VK_LOGIN_SEND_OTP_ERROR = 3615;
+const VK_LOGIN_SEND_OTP_FLOOD = 3616;
+const VK_LOGIN_OTP_WRONG = new Set([9, 11, 1110]);
+const VK_LOGIN_ANON_EXPIRED = 1114;
 // VK ID's not-robot captcha page refuses third-party framing (CSP
 // frame-ancestors lists only VK domains) and api.vk.ru answers CORS only for
 // https://id.vk.ru. The Worker mirrors the page under /vklogin/captcha and
@@ -1035,7 +1057,37 @@ async function vkLoginAuthPage(state) {
   state.uuid = (cfg.data && cfg.data.uuid) || uuid;
   state.authToken = token;
   state.anonymousToken = String(auth.anonymous_token || '');
+  state.serviceGroup = vkLoginServiceGroup(
+    cfg.data && cfg.data.config ? cfg.data.config.service_groups : null
+  );
   state.cookies = Object.fromEntries(jar);
+}
+
+// VK joins config.service_groups as key_value pairs with commas (module 81015
+// in the web bundle); undefined groups mean the parameter is omitted.
+function vkLoginServiceGroup(groups) {
+  if (!groups || typeof groups !== 'object') return '';
+  try {
+    return Object.entries(groups)
+      .map(([k, v]) => `${k}_${v}`)
+      .join(',');
+  } catch {
+    return '';
+  }
+}
+
+function vkLoginStateMethods(state) {
+  const raw = Array.isArray(state && state.otpMethods) ? state.otpMethods : [];
+  const out = [];
+  for (const m of raw.slice(0, 16)) {
+    const name = String((m && m.name) || '')
+      .trim()
+      .toLowerCase()
+      .slice(0, 40);
+    if (!name || out.some((x) => x.name === name)) continue;
+    out.push({ name, canFallback: !!(m && m.canFallback), timeout: Number(m && m.timeout) || 0 });
+  }
+  return out;
 }
 
 async function vkLoginApi(state, jar, method, params) {
@@ -1054,8 +1106,174 @@ async function vkLoginApi(state, jar, method, params) {
   return vkLoginParseJson(out.text);
 }
 
+async function vkLoginMethods(state, jar) {
+  let data = null;
+  try {
+    data = await vkLoginApi(state, jar, 'ecosystem.getVerificationMethods', {
+      v: VK_LOGIN_VERSION,
+      client_id: state.appId,
+      sid: state.sid,
+      device_id: state.deviceId,
+      anonymous_token: state.anonymousToken,
+    });
+  } catch {
+    return [];
+  }
+  if (!data || data.error) return [];
+  const raw = data.response && Array.isArray(data.response.methods) ? data.response.methods : [];
+  const out = [];
+  for (const m of raw.slice(0, 16)) {
+    const name = String((m && m.name) || '')
+      .trim()
+      .toLowerCase()
+      .slice(0, 40);
+    if (!name || out.some((x) => x.name === name)) continue;
+    out.push({
+      name,
+      canFallback: !!(m && m.can_fallback),
+      timeout: Number(m && m.timeout) || 0,
+    });
+  }
+  return out;
+}
+
+function vkLoginOtpChallenge(state, method, methods) {
+  state.otpPending = false;
+  state.otpMethod = method;
+  state.otpMethods = vkLoginStateMethods({ otpMethods: methods });
+  return {
+    challenge: {
+      type: 'otp',
+      method,
+      methods: state.otpMethods,
+      state: encodeVkLoginState(state),
+    },
+  };
+}
+
+function vkLoginPasswordChallenge(state) {
+  state.otpPending = false;
+  state.otpMethod = '';
+  return {
+    challenge: {
+      type: 'password',
+      canSkipPassword: !!state.canSkipPassword,
+      state: encodeVkLoginState(state),
+    },
+  };
+}
+
+function vkLoginSendErrorText(err) {
+  const code = Number(err && err.error_code) || 0;
+  const msg = String((err && (err.error_msg || err.error_text || err.error_description)) || '').trim();
+  if (code === VK_LOGIN_SEND_OTP_FLOOD) {
+    return 'VK временно ограничил отправку кода — подожди минуту или выбери другой способ';
+  }
+  if (code === VK_LOGIN_SEND_OTP_ERROR) {
+    return `VK не смог отправить код этим способом${msg ? `: ${msg}` : ''} — выбери другой способ`;
+  }
+  if (code) return `VK не отправил код подтверждения (код ${code}): ${msg || 'ошибка VK'}`;
+  return `VK не отправил код подтверждения: ${msg || 'ошибка сети'}`;
+}
+
+async function vkLoginSendOtp(state, jar, method, payload) {
+  const rpc = VK_LOGIN_SEND_METHODS[method];
+  if (!rpc) return { unsupported: true };
+  const params = {
+    v: VK_LOGIN_VERSION,
+    client_id: state.appId,
+    sid: state.sid,
+    device_id: state.deviceId,
+    anonymous_token: state.anonymousToken,
+  };
+  if (state.serviceGroup) params.service_group = state.serviceGroup;
+  if (VK_LOGIN_MESSENGERS.has(method)) params.messenger = method;
+  vkCaptchaRetryParams(params, payload);
+  let data = null;
+  try {
+    data = await vkLoginApi(state, jar, rpc, params);
+  } catch (e) {
+    return { error: { error_msg: e && e.message ? e.message : String(e) } };
+  }
+  if (!data) return { error: { error_msg: 'VK не ответил на отправку кода' } };
+  if (data.error) return { error: data.error };
+  return { ok: true };
+}
+
+// Sends the OTP through the method VK picked. On send errors 3615/3616 (or an
+// unsupported primary method) it repeats what the web OTP screen does: pick the
+// first entry with can_fallback && !timeout and either send through it or go to
+// the password screen when that entry is "password".
+async function vkLoginDeliverOtp(state, jar, methods, preferred, payload, stage) {
+  const list = vkLoginStateMethods({ otpMethods: methods });
+  const captchaFor = (err) => {
+    const cap = vkCaptchaChallenge(err, stage, state, jar);
+    if (!cap) return null;
+    state.remixstlid = cap.remixstlid || state.remixstlid || '';
+    cap.state = encodeVkLoginState(state);
+    return { challenge: cap };
+  };
+  let lastErr = null;
+  if (preferred && VK_LOGIN_SEND_METHODS[preferred]) {
+    const sent = await vkLoginSendOtp(state, jar, preferred, payload);
+    if (sent.ok) return vkLoginOtpChallenge(state, preferred, list);
+    lastErr = sent.error || null;
+    const code = Number(lastErr && lastErr.error_code) || 0;
+    if (code === 14) {
+      state.otpMethod = preferred;
+      state.otpPending = true;
+      const cap = captchaFor(lastErr);
+      if (cap) return cap;
+      state.otpMethod = '';
+      state.otpPending = false;
+      throw vkLoginError(vkLoginSendErrorText(lastErr));
+    }
+    if (code !== VK_LOGIN_SEND_OTP_ERROR && code !== VK_LOGIN_SEND_OTP_FLOOD && code !== 0) {
+      throw vkLoginError(vkLoginSendErrorText(lastErr));
+    }
+  } else if (preferred) {
+    lastErr = { error_msg: `способ «${preferred}» не поддерживается в PWA` };
+  }
+  const tried = preferred ? [preferred] : [];
+  for (const m of list) {
+    if (!m.canFallback || m.timeout) continue;
+    if (tried.includes(m.name)) continue;
+    if (m.name === 'password') return vkLoginPasswordChallenge(state);
+    if (!VK_LOGIN_SEND_METHODS[m.name]) continue;
+    tried.push(m.name);
+    const sent = await vkLoginSendOtp(state, jar, m.name, payload);
+    if (sent.ok) return vkLoginOtpChallenge(state, m.name, list);
+    lastErr = sent.error || lastErr;
+    const code = Number(lastErr && lastErr.error_code) || 0;
+    if (code === 14) {
+      state.otpMethod = m.name;
+      state.otpPending = true;
+      const cap = captchaFor(lastErr);
+      if (cap) return cap;
+      state.otpMethod = '';
+      state.otpPending = false;
+    }
+    if (
+      code === 14 ||
+      code === VK_LOGIN_SEND_OTP_ERROR ||
+      code === VK_LOGIN_SEND_OTP_FLOOD ||
+      code === 0
+    ) {
+      continue;
+    }
+    break;
+  }
+  throw vkLoginError(vkLoginSendErrorText(lastErr));
+}
+
 async function vkLoginValidate(state, payload) {
   const jar = vkCookieJar(state);
+  // Captcha retry for a sendOtp call made after validateAccount succeeded:
+  // skip re-validating the login and repeat only the failed send.
+  if (state.otpPending && state.otpMethod) {
+    const method = state.otpMethod;
+    return await vkLoginDeliverOtp(state, jar, vkLoginStateMethods(state), method, payload, 'validate');
+  }
   const params = {
     v: VK_LOGIN_VERSION,
     client_id: state.appId,
@@ -1063,13 +1281,11 @@ async function vkLoginValidate(state, payload) {
     sid: '',
     device_id: state.deviceId,
     auth_token: state.authToken,
-    super_app_token: '',
+    anonymous_token: state.anonymousToken,
     supported_ways: VK_LOGIN_WAYS,
-    is_switcher_flow: '0',
-    is_edu_flow: '',
-    is_registration: '',
-    access_token: '',
+    is_edu_flow: '0',
   };
+  if (state.serviceGroup) params.service_group = state.serviceGroup;
   vkCaptchaRetryParams(params, payload);
   const data = await vkLoginApi(state, jar, 'auth.validateAccount', params);
   if (!data) throw vkLoginError('VK не ответил на проверку логина');
@@ -1081,7 +1297,9 @@ async function vkLoginValidate(state, payload) {
       return { challenge: captcha };
     }
     const code = Number(data.error.error_code) || 0;
-    if (code === 5) throw vkLoginError('VK отклонил вход: сессия входа истекла');
+    if (code === 5 || code === VK_LOGIN_ANON_EXPIRED) {
+      throw vkLoginError('Сессия входа истекла — начни вход заново');
+    }
     throw vkLoginError(`VK: ${String(data.error.error_msg || 'ошибка проверки логина')}`);
   }
   const resp = data.response;
@@ -1089,69 +1307,11 @@ async function vkLoginValidate(state, payload) {
   state.sid = String(resp.sid);
   state.canSkipPassword = !!resp.can_skip_password;
   const nextStep = resp.next_step && typeof resp.next_step === 'object' ? resp.next_step : null;
-  const nextMethod = nextStep ? String(nextStep.verification_method || '') : '';
-  if (!nextMethod || nextMethod === 'password') {
-    return { challenge: { type: 'password', state: encodeVkLoginState(state) } };
-  }
-  // VK may demand an OTP even when password login is allowed; check the methods
-  // list first (mirrors the current VK ID web flow).
-  let methods = [];
-  try {
-    const vm = await vkLoginApi(state, jar, 'ecosystem.getVerificationMethods', {
-      v: VK_LOGIN_VERSION,
-      client_id: state.appId,
-      sid: state.sid,
-      device_id: state.deviceId,
-      anonymous_token: state.anonymousToken,
-      access_token: '',
-    });
-    if (vm && Array.isArray(vm.response && vm.response.methods)) {
-      methods = vm.response.methods.map((m) => String(m && m.name ? m.name : '')).filter(Boolean);
-    }
-    if (vm && vm.error) {
-      const captcha = vkCaptchaChallenge(vm.error, 'validate', state, jar);
-      if (captcha) {
-        state.remixstlid = captcha.remixstlid || state.remixstlid || '';
-        captcha.state = encodeVkLoginState(state);
-        return { challenge: captcha };
-      }
-    }
-  } catch {
-    methods = [];
-  }
-  if (methods.includes('password')) {
-    return { challenge: { type: 'password', state: encodeVkLoginState(state) } };
-  }
-  const sendMap = {
-    email: 'ecosystem.sendOtpEmail',
-    push: 'ecosystem.sendOtpPush',
-    sms: 'ecosystem.sendOtpSms',
-    callreset: 'ecosystem.sendOtpCallReset',
-  };
-  const sendMethod = sendMap[nextMethod];
-  if (!sendMethod) {
-    throw vkLoginError(`VK требует подтверждение входа способом «${nextMethod || 'неизвестный'}» — войди в VK в браузере и повтори`);
-  }
-  const sent = await vkLoginApi(state, jar, sendMethod, {
-    v: VK_LOGIN_VERSION,
-    client_id: state.appId,
-    sid: state.sid,
-    device_id: state.deviceId,
-    anonymous_token: state.anonymousToken,
-    access_token: '',
-  });
-  if (!sent || sent.error) {
-    const err = sent && sent.error;
-    const captcha = vkCaptchaChallenge(err, 'validate', state, jar);
-    if (captcha) {
-      state.remixstlid = captcha.remixstlid || state.remixstlid || '';
-      captcha.state = encodeVkLoginState(state);
-      return { challenge: captcha };
-    }
-    throw vkLoginError(`VK не отправил код подтверждения: ${String((err && err.error_msg) || 'ошибка')}`);
-  }
-  state.otpMethod = nextMethod;
-  return { challenge: { type: 'otp', method: nextMethod, state: encodeVkLoginState(state) } };
+  const nextMethod = nextStep ? String(nextStep.verification_method || '').trim().toLowerCase() : '';
+  if (!nextMethod || nextMethod === 'password') return vkLoginPasswordChallenge(state);
+  const methods = await vkLoginMethods(state, jar);
+  state.otpMethods = methods;
+  return await vkLoginDeliverOtp(state, jar, methods, nextMethod, payload, 'validate');
 }
 
 async function handleVkLoginStart(payload) {
@@ -1169,7 +1329,7 @@ async function handleVkLoginStart(payload) {
     throw vkLoginError('Логин изменился — начни вход заново');
   }
   state.login = login;
-  if (!state.authToken || !state.appId) await vkLoginAuthPage(state);
+  if (!state.authToken || !state.appId || !state.anonymousToken) await vkLoginAuthPage(state);
   return json(await vkLoginValidate(state, payload));
 }
 
@@ -1187,8 +1347,8 @@ async function handleVkLoginOtp(payload) {
     code,
     verification_method: state.otpMethod,
     anonymous_token: state.anonymousToken,
-    access_token: '',
   };
+  if (state.serviceGroup) params.service_group = state.serviceGroup;
   vkCaptchaRetryParams(params, payload);
   const data = await vkLoginApi(state, jar, 'ecosystem.checkOtp', params);
   if (!data) throw vkLoginError('VK не ответил на проверку кода');
@@ -1200,16 +1360,52 @@ async function handleVkLoginOtp(payload) {
       return json({ challenge: captcha });
     }
     const codeNum = Number(data.error.error_code) || 0;
-    if (codeNum === 11 || /code/i.test(String(data.error.error_msg || ''))) {
+    const errMsg = String(data.error.error_msg || '');
+    if (VK_LOGIN_OTP_WRONG.has(codeNum) || /code|код/i.test(errMsg)) {
       throw vkLoginError('Неверный код подтверждения — проверь и попробуй снова');
     }
-    throw vkLoginError(`VK: ${String(data.error.error_msg || 'ошибка проверки кода')}`);
+    if (codeNum === 5 || codeNum === VK_LOGIN_ANON_EXPIRED) {
+      throw vkLoginError('Сессия входа истекла — начни вход заново');
+    }
+    throw vkLoginError(
+      codeNum
+        ? `VK: ${errMsg || 'ошибка проверки кода'} (код ${codeNum})`
+        : `VK: ${errMsg || 'ошибка проверки кода'}`
+    );
   }
-  const resp = data.response || {};
+  const resp = data.response && typeof data.response === 'object' ? data.response : {};
   if (resp.sid) state.sid = String(resp.sid);
-  state.canSkipPassword = !!resp.can_skip_password;
+  if (resp.auth_hash) state.authHash = String(resp.auth_hash);
+  const nextStep = typeof resp.next_step === 'string' ? resp.next_step : '';
+  state.nextStep = nextStep;
+  state.canSkipPassword =
+    !!resp.can_skip_password || nextStep === 'show_without_password' || nextStep === 'auth';
   state.otpMethod = '';
-  return json({ challenge: { type: 'password', state: encodeVkLoginState(state) } });
+  if (nextStep === 'registration') {
+    throw vkLoginError('VK не нашёл профиль у этого логина — войди по cookies в разделе «Для продвинутых»');
+  }
+  return json(vkLoginPasswordChallenge(state));
+}
+
+// Re-sends the code or switches verification method from the OTP screen
+// («Отправить ещё раз» / «Другой способ» in the VK web client).
+async function handleVkLoginOtpSend(payload) {
+  const state = decodeVkLoginState(payload.state);
+  if (!state.login || !state.sid || !state.authToken || !state.uuid) {
+    throw vkLoginError('Сессия входа устарела — начни вход заново');
+  }
+  const jar = vkCookieJar(state);
+  const requested = String(payload.method || state.otpMethod || '')
+    .trim()
+    .toLowerCase()
+    .slice(0, 40);
+  if (!requested) throw vkLoginError('Не выбран способ подтверждения');
+  if (requested === 'password') return json(vkLoginPasswordChallenge(state));
+  if (!VK_LOGIN_SEND_METHODS[requested]) {
+    throw vkLoginError(`Способ «${requested}» здесь недоступен — выбери SMS, email, звонок или пароль`);
+  }
+  const methods = vkLoginStateMethods(state);
+  return json(await vkLoginDeliverOtp(state, jar, methods, requested, payload, 'otp'));
 }
 
 async function handleVkLoginPassword(payload) {
@@ -1230,10 +1426,10 @@ async function handleVkLoginPassword(payload) {
     device_id: state.deviceId,
     app_id: state.appId,
     v: VK_LOGIN_VERSION,
-    service_group: '',
     save_user: '1',
     version: '1',
   };
+  if (state.serviceGroup) params.service_group = state.serviceGroup;
   vkCaptchaRetryParams(params, payload);
   const out = await vkLoginFetch(`${VK_LOGIN_ACTION}connect_authorize`, {
     method: 'POST',
@@ -1382,6 +1578,7 @@ async function handleVkLogin(request, url) {
   try {
     if (url.pathname === '/vklogin/start') return await handleVkLoginStart(payload);
     if (url.pathname === '/vklogin/otp') return await handleVkLoginOtp(payload);
+    if (url.pathname === '/vklogin/otp/send') return await handleVkLoginOtpSend(payload);
     if (url.pathname === '/vklogin/password') return await handleVkLoginPassword(payload);
     return fail('not found', 404);
   } catch (e) {
