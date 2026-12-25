@@ -971,17 +971,74 @@ function vkStoreCookies(res, jar) {
   }
 }
 
+// VK's login endpoints answer with redirects whose Set-Cookie headers carry
+// the session. Workers fetch has no cookie jar, and a followed redirect hides
+// intermediate Set-Cookie headers, so every hop is fetched with manual redirect
+// and its cookies are folded into the jar before following the Location.
+const VK_LOGIN_REDIRECT_LIMIT = 8;
+function vkLoginUrlAllowed(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol !== 'https:') return false;
+    const host = u.hostname.toLowerCase();
+    return host === 'vk.ru' || host.endsWith('.vk.ru') || host === 'vk.com' || host.endsWith('.vk.com');
+  } catch {
+    return false;
+  }
+}
+
 async function vkLoginFetch(url, { method = 'GET', headers = {}, body, jar, timeout = 15000 } = {}) {
-  const h = {
-    'user-agent': VK_WEB_UA,
-    'accept-language': 'ru-RU,ru;q=0.9,en;q=0.7',
-    ...headers,
-  };
-  if (jar && jar.size) h.cookie = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
-  const res = await fetchWithTimeout(url, { method, headers: h, body }, timeout);
-  if (jar) vkStoreCookies(res, jar);
+  let currentUrl = String(url);
+  let currentMethod = method;
+  let currentBody = body;
+  let res = null;
+  for (let hop = 0; hop <= VK_LOGIN_REDIRECT_LIMIT; hop++) {
+    const h = {
+      'user-agent': VK_WEB_UA,
+      'accept-language': 'ru-RU,ru;q=0.9,en;q=0.7',
+      ...headers,
+    };
+    if (currentMethod === 'GET' || currentMethod === 'HEAD') delete h['content-type'];
+    if (jar && jar.size) h.cookie = [...jar.entries()].map(([k, v]) => `${k}=${v}`).join('; ');
+    res = await fetchWithTimeout(
+      currentUrl,
+      { method: currentMethod, headers: h, body: currentBody, redirect: 'manual' },
+      timeout
+    );
+    if (jar) vkStoreCookies(res, jar);
+    const status = res.status;
+    const redirect = status === 301 || status === 302 || status === 303 || status === 307 || status === 308;
+    const loc = redirect ? res.headers.get('location') : '';
+    if (!loc) break;
+    if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+    let nextUrl = '';
+    try {
+      nextUrl = new URL(loc, currentUrl).toString();
+    } catch {
+      break;
+    }
+    if (!vkLoginUrlAllowed(nextUrl)) break;
+    if (status === 303 || ((status === 301 || status === 302) && currentMethod === 'POST')) {
+      currentMethod = 'GET';
+      currentBody = undefined;
+    }
+    try {
+      if (new URL(currentUrl).hostname !== new URL(nextUrl).hostname) {
+        delete headers.origin;
+        delete headers.referer;
+      }
+    } catch {}
+    currentUrl = nextUrl;
+  }
   const text = await res.text();
-  return { status: res.status, text };
+  return { status: res.status, text, url: currentUrl };
+}
+
+function vkLoginBtoa(value) {
+  const bytes = new TextEncoder().encode(String(value));
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return btoa(binary);
 }
 
 function vkLoginParseJson(text) {
@@ -1053,13 +1110,28 @@ async function vkLoginAuthPage(state) {
   const auth = cfg && cfg.auth ? cfg.auth : null;
   const token = auth && typeof auth.access_token === 'string' ? auth.access_token : '';
   if (!token) throw vkLoginError('VK ID не выдал токен входа — попробуй позже');
+  const data = cfg.data && typeof cfg.data === 'object' ? cfg.data : {};
+  const settings = data.settings && typeof data.settings === 'object' ? data.settings : {};
+  const redirect = settings.redirect && typeof settings.redirect === 'object' ? settings.redirect : {};
+  const oauth = data.oauth && typeof data.oauth === 'object' ? data.oauth : {};
+  const oauth2 = data.oauth2 && typeof data.oauth2 === 'object' ? data.oauth2 : {};
+  const app = data.app && typeof data.app === 'object' ? data.app : {};
+  const hashes =
+    oauth.hashes && typeof oauth.hashes === 'object' && !Array.isArray(oauth.hashes) ? oauth.hashes : {};
   state.appId = String(auth.host_app_id || VK_LOGIN_APP_ID);
-  state.uuid = (cfg.data && cfg.data.uuid) || uuid;
+  state.uuid = data.uuid || uuid;
   state.authToken = token;
   state.anonymousToken = String(auth.anonymous_token || '');
-  state.serviceGroup = vkLoginServiceGroup(
-    cfg.data && cfg.data.config ? cfg.data.config.service_groups : null
-  );
+  state.serviceGroup = vkLoginServiceGroup(data.config ? data.config.service_groups : null);
+  // Fields the VK ID web client spreads into connect_authorize (modules
+  // 58964/37014): oauth_response_type, oauth_state, oauth_version, to.
+  state.oauthResponseType = String(oauth.response_type || 'silent_token').slice(0, 40);
+  state.redirectUri = String(redirect.uri || VK_LOGIN_REDIRECT).slice(0, 500);
+  state.redirectState = String(redirect.state || '').slice(0, 200);
+  state.oauth2Enabled = !!oauth2.enabled;
+  state.oauthForceHash = !!oauth.force_hash;
+  state.oauthMigrated = !!app.authorize_using_oauth_process;
+  state.vkidOAuthHash = String(hashes.vkid_oauth_hash || '').slice(0, 200);
   state.cookies = Object.fromEntries(jar);
 }
 
@@ -1408,15 +1480,10 @@ async function handleVkLoginOtpSend(payload) {
   return json(await vkLoginDeliverOtp(state, jar, methods, requested, payload, 'otp'));
 }
 
-async function handleVkLoginPassword(payload) {
-  const state = decodeVkLoginState(payload.state);
-  if (!state.login || !state.sid || !state.authToken || !state.uuid) {
-    throw vkLoginError('Сессия входа устарела — начни вход заново');
-  }
-  const password = String(payload.password || '');
-  if (!password && !state.canSkipPassword) throw vkLoginError('Введи пароль VK');
-  if (password.length > 512) throw vkLoginError('Слишком длинный пароль');
-  const jar = vkCookieJar(state);
+// Mirrors the param set the VK ID web client builds for connect_authorize
+// (module 58964 oP + AuthComponent.authorize): login fields, oauth_* flow
+// flags and mode=redirect's `to` (base64 of settings.redirect.uri).
+function vkLoginAuthorizeParams(state, password) {
   const params = {
     username: state.login,
     password,
@@ -1426,12 +1493,28 @@ async function handleVkLoginPassword(payload) {
     device_id: state.deviceId,
     app_id: state.appId,
     v: VK_LOGIN_VERSION,
+    service_group: state.serviceGroup || '',
+    agreement_hash: state.agreementHash || '',
+    oauth_version: state.oauth2Enabled ? '2' : '',
+    oauth_force_hash: state.oauthForceHash ? '1' : '0',
+    is_registration: '0',
+    oauth_response_type: state.oauthResponseType || 'silent_token',
+    vkid_oauth_hash: state.vkidOAuthHash || '',
+    is_oauth_migrated_flow: state.oauthMigrated ? '1' : '0',
+    oauth_state: state.redirectState || '',
     save_user: '1',
     version: '1',
   };
-  if (state.serviceGroup) params.service_group = state.serviceGroup;
+  if (state.agreementShown) params.additional_sign_up_agreement_showed = 'true';
+  const redirectUri = state.redirectUri || VK_LOGIN_REDIRECT;
+  if (redirectUri) params.to = vkLoginBtoa(redirectUri);
+  return params;
+}
+
+async function vkLoginConnectAuthorize(state, jar, password, payload) {
+  const params = vkLoginAuthorizeParams(state, password);
   vkCaptchaRetryParams(params, payload);
-  const out = await vkLoginFetch(`${VK_LOGIN_ACTION}connect_authorize`, {
+  return await vkLoginFetch(`${VK_LOGIN_ACTION}connect_authorize`, {
     method: 'POST',
     headers: {
       'content-type': 'application/x-www-form-urlencoded',
@@ -1442,48 +1525,165 @@ async function handleVkLoginPassword(payload) {
     body: new URLSearchParams(params).toString(),
     jar,
   });
-  state.cookies = Object.fromEntries(jar);
-  const data = vkLoginParseJson(out.text);
-  if (!data) throw vkLoginError(`VK вернул неожиданный ответ (HTTP ${out.status})`);
-  if (data.type === 'captcha') {
-    const rawRemix = data.remixstlid;
+}
+
+// connect_authorize can answer {type:'okay'} with response_type other than
+// auth_token: need_validate / need_2fa / need_verify continue the login with
+// an OTP step (the app already speaks that challenge), while registration /
+// inactive / linked-provider replies cannot be completed here.
+async function vkLoginPasswordFollowUp(state, jar, responseType, result, payload) {
+  if (responseType === 'need_fields') {
+    throw vkLoginError('VK просит заполнить данные профиля — заверши вход в браузере VK и войди по cookies ниже');
+  }
+  if (
+    responseType === 'need_validate' ||
+    responseType === 'need_2fa' ||
+    responseType === 'need_verify' ||
+    responseType === 'login_with_user_need_phone_validate' ||
+    responseType === 'need_phone_validate'
+  ) {
+    const form = result.form_info && typeof result.form_info === 'object' ? result.form_info : {};
+    if (form.form === 'compromised_form') {
+      if (form.sid) state.sid = String(form.sid);
+      throw vkLoginError('VK считает пароль скомпрометированным — смени пароль в VK или войди по cookies ниже');
+    }
+    const vi = result.validate_info && typeof result.validate_info === 'object' ? result.validate_info : {};
+    if (vi.sid) state.sid = String(vi.sid);
+    else if (result.sid) state.sid = String(result.sid);
+    if (!state.sid) throw vkLoginError('VK просит подтвердить вход, но не выдал sid — начни вход заново');
+    const nextStep = vi.next_step && typeof vi.next_step === 'object' ? vi.next_step : {};
+    let preferred = String(nextStep.verification_method || vi.validation_type || '')
+      .trim()
+      .toLowerCase();
+    if (preferred === 'call_reset' || preferred === 'callreset_preview') preferred = 'callreset';
+    if (preferred === 'password') return vkLoginPasswordChallenge(state);
+    const methods = await vkLoginMethods(state, jar);
+    if (preferred && !methods.some((m) => m.name === preferred)) {
+      methods.unshift({ name: preferred, canFallback: false, timeout: 0 });
+    }
+    state.otpMethods = vkLoginStateMethods({ otpMethods: methods });
+    const sendable = (name) => !!(name && VK_LOGIN_SEND_METHODS[name]);
+    let chosen = sendable(preferred) ? preferred : '';
+    if (!chosen) {
+      const candidate =
+        methods.find((m) => m.canFallback && sendable(m.name)) || methods.find((m) => sendable(m.name));
+      if (candidate) chosen = candidate.name;
+    }
+    if (chosen) return await vkLoginDeliverOtp(state, jar, methods, chosen, payload, 'password');
+    if (state.otpMethods.length) {
+      return vkLoginOtpChallenge(state, preferred || state.otpMethods[0].name, methods);
+    }
+    throw vkLoginError('VK просит подтвердить вход, но не предложил способ — попробуй ещё раз или войди по cookies ниже');
+  }
+  if (responseType === 'inactive') throw vkLoginError('Аккаунт VK неактивен — восстанови доступ через VK');
+  if (responseType === 'email_already_used') {
+    throw vkLoginError('Email уже привязан к другому аккаунту VK — войди по cookies ниже');
+  }
+  if (responseType === 'restore_redirect') {
+    throw vkLoginError('VK просит восстановить доступ — восстанови вход в браузере VK или войди по cookies ниже');
+  }
+  if (/has_link$|_connect_error$/.test(responseType)) {
+    throw vkLoginError('VK просит связать аккаунты — заверши вход в браузере VK или войди по cookies ниже');
+  }
+  throw vkLoginError(
+    `VK вернул неожиданный шаг входа (${responseType || 'без типа'}) — попробуй ещё раз или войди по cookies ниже`
+  );
+}
+
+async function handleVkLoginPassword(payload) {
+  const state = decodeVkLoginState(payload.state);
+  if (!state.login || !state.sid || !state.authToken || !state.uuid) {
+    throw vkLoginError('Сессия входа устарела — начни вход заново');
+  }
+  const password = String(payload.password || '');
+  if (!password && !state.canSkipPassword) throw vkLoginError('Введи пароль VK');
+  if (password.length > 512) throw vkLoginError('Слишком длинный пароль');
+  const jar = vkCookieJar(state);
+  // A captcha retry for the OTP send triggered by need_validate/need_2fa must
+  // repeat the send, not the password POST that led to it.
+  if (state.otpPending && state.otpMethod) {
+    const out = await vkLoginDeliverOtp(state, jar, vkLoginStateMethods(state), state.otpMethod, payload, 'password');
+    state.cookies = Object.fromEntries(jar);
+    return json(out);
+  }
+  const cookiesFromJar = () => ({
+    p: jar.get('p') || '',
+    remixsid: jar.get('remixsid') || jar.get('remixsid6') || '',
+    remixnsid: jar.get('remixnsid') || '',
+  });
+  const captchaFrom = (raw) => {
+    const rawRemix = raw.remixstlid;
     const captcha = {
       type: 'captcha',
       stage: 'password',
-      redirectUri: String(data.redirect_uri || ''),
+      redirectUri: String(raw.redirect_uri || ''),
       remixstlid: String(
         (typeof rawRemix === 'string' && rawRemix) ||
           jar.get('remixstlid') ||
           (rawRemix != null && rawRemix !== '' ? rawRemix : '') ||
           ''
       ),
-      captchaSid: String(data.captcha_sid || ''),
-      captchaTs: data.captcha_ts !== undefined && data.captcha_ts !== null ? String(data.captcha_ts) : '',
-      captchaAttempt: data.captcha_attempt !== undefined && data.captcha_attempt !== null ? String(data.captcha_attempt) : '',
-      state: encodeVkLoginState(state),
+      captchaSid: String(raw.captcha_sid || ''),
+      captchaTs: raw.captcha_ts !== undefined && raw.captcha_ts !== null ? String(raw.captcha_ts) : '',
+      captchaAttempt:
+        raw.captcha_attempt !== undefined && raw.captcha_attempt !== null ? String(raw.captcha_attempt) : '',
     };
     if (!captcha.redirectUri) captcha.unsupported = true;
-    return json({ challenge: captcha });
-  }
-  if (data.type !== 'okay') {
-    const code = String(data.error_code || '');
-    const info = String(data.error_info || data.error_msg || '').trim();
+    captcha.state = encodeVkLoginState(state);
+    return captcha;
+  };
+  const rejectFrom = (raw) => {
+    const err = raw.error && typeof raw.error === 'object' ? raw.error : raw;
+    const code = String(err.error_code || '');
+    const info = String(err.error_info || err.error_msg || err.error_description || '').trim();
     if (code === 'incorrect_password' || /password|парол/i.test(info)) {
       throw vkLoginError('Неверный логин или пароль VK');
     }
     throw vkLoginError(info || `VK отклонил вход (${code || 'без кода'})`);
+  };
+  let result = {};
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const out = await vkLoginConnectAuthorize(state, jar, password, payload);
+    state.cookies = Object.fromEntries(jar);
+    const data = vkLoginParseJson(out.text);
+    if (!data) {
+      const cookies = cookiesFromJar();
+      // A redirect chain that ends on HTML after setting the session cookies
+      // (p + remixsid) is a completed login, not a broken reply.
+      if (cookies.p && cookies.remixsid) {
+        return json({ ok: true, cookies, userId: String(result.user_id || '') });
+      }
+      throw vkLoginError(`VK вернул неожиданный ответ (HTTP ${out.status})`);
+    }
+    if (data.type === 'captcha') return json({ challenge: captchaFrom(data) });
+    if (data.type !== 'okay') rejectFrom(data);
+    result = data.data && typeof data.data === 'object' ? data.data : {};
+    if (result.is_user_banned) throw vkLoginError('Аккаунт VK заблокирован');
+    const responseType = String(result.response_type || 'auth_token');
+    if (responseType === 'auth_token') break;
+    if (responseType === 'sign_in_agreement_required' && attempt === 0) {
+      // The web client confirms the service-user agreement screen once, then
+      // repeats connect_authorize with agreement_hash and the shown flag.
+      state.sid = String(result.sid || state.sid);
+      state.agreementHash = String(result.agreement_hash || '');
+      state.agreementShown = true;
+      continue;
+    }
+    const followUp = await vkLoginPasswordFollowUp(state, jar, responseType, result, payload);
+    state.cookies = Object.fromEntries(jar);
+    return json(followUp);
   }
-  const result = data.data && typeof data.data === 'object' ? data.data : {};
-  if (result.is_user_banned) throw vkLoginError('Аккаунт VK заблокирован');
-  const p = jar.get('p') || '';
-  const remixsid = jar.get('remixsid') || jar.get('remixsid6') || '';
-  const remixnsid = jar.get('remixnsid') || '';
-  if (!p || !remixsid) {
-    throw vkLoginError('VK принял пароль, но не выдал cookies сессии — попробуй ещё раз или войди по cookies ниже');
+  const responseType = String(result.response_type || 'auth_token');
+  const cookies = cookiesFromJar();
+  if (!cookies.p || !cookies.remixsid) {
+    const names = [...new Set([...jar.keys()])].sort().join(', ') || 'нет';
+    throw vkLoginError(
+      `VK принял пароль, но не выдал cookies сессии (ответ: ${responseType}; cookies: ${names}) — попробуй ещё раз или войди по cookies ниже`
+    );
   }
   return json({
     ok: true,
-    cookies: { p, remixsid, remixnsid },
+    cookies,
     userId: result.user_id ? String(result.user_id) : '',
   });
 }

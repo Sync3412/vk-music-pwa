@@ -1,4 +1,4 @@
-// Build-time defaults. PROXY_URL is the deployed Cloudflare Pages proxy; the
+﻿// Build-time defaults. PROXY_URL is the deployed Cloudflare Pages proxy; the
 // Worker and alternate Pages/Worker projects form a fleet the app health-checks
 // in the background and ranks by measured latency and stream readiness. The
 // first two entries are kept stable for automatic fallback; the rest widen the
@@ -61,4 +61,4 @@ export const PAGES_NEUTRAL = [
 export const PROXY_URLS = [...LEGACY, ...WK_WORKERS, ...PAGES_NEUTRAL];
 export const PROXY_FLEET = PROXY_URLS.slice();
 export const PROXY_STATS_KEY = 'vkmu_proxy_stats_v1';
-export const APP_VERSION = '0.7.3';
+export const APP_VERSION = '0.7.4';

@@ -90,7 +90,253 @@ async function post(path, body) {
       assert.equal(pp.get('auth_token'), 'AT1');
       assert.equal(pp.get('app_id'), '7913379');
       assert.equal(pp.get('uuid'), 'uuid1234567');
+      assert.equal(pp.get('version'), '1');
+      assert.equal(pp.get('save_user'), '1');
+      assert.equal(pp.get('service_group'), '');
+      assert.equal(pp.get('agreement_hash'), '');
+      assert.equal(pp.get('oauth_version'), '');
+      assert.equal(pp.get('oauth_force_hash'), '0');
+      assert.equal(pp.get('is_registration'), '0');
+      assert.equal(pp.get('oauth_response_type'), 'silent_token');
+      assert.equal(pp.get('vkid_oauth_hash'), '');
+      assert.equal(pp.get('is_oauth_migrated_flow'), '0');
+      assert.equal(pp.get('oauth_state'), '');
+      assert.equal(pp.get('to'), 'aHR0cHM6Ly92ay5jb20vZmVlZA==');
       assert.match(pwCall.opts.headers.cookie, /remixstid=stid1/);
+    }
+  );
+}
+
+// connect_authorize answers with a redirect whose hop sets the session
+// cookies: manual redirect keeps Set-Cookie, the followed GET carries the jar,
+// and an HTML final hop still completes with the captured cookies.
+{
+  const calls = [];
+  await withFetchMock(
+    async (url, opts) => {
+      const u = String(url);
+      calls.push({ url: u, opts });
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validateAccount')) {
+        return jsonResponse({ response: { sid: 'SIDR', next_step: { verification_method: 'password' } } });
+      }
+      if (u === 'https://login.vk.ru/?act=connect_authorize') {
+        const headers = new Headers({ location: 'https://vk.com/feed' });
+        headers.append('set-cookie', 'p=PR; Path=/; Domain=.vk.ru; HttpOnly');
+        headers.append('set-cookie', 'remixsid=RR; Path=/; Domain=.vk.ru; HttpOnly');
+        return new Response(null, { status: 302, headers });
+      }
+      if (u === 'https://vk.com/feed') {
+        return new Response('<html>feed</html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html', 'set-cookie': 'remixnsid=NR; Path=/' },
+        });
+      }
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const pw = await post('/vklogin/password', {
+        state: start.body.challenge.state,
+        password: 'hunter2',
+      });
+      assert.equal(pw.status, 200);
+      assert.equal(pw.body.ok, true);
+      assert.deepEqual(pw.body.cookies, { p: 'PR', remixsid: 'RR', remixnsid: 'NR' });
+      const authCall = calls.find((c) => c.url === 'https://login.vk.ru/?act=connect_authorize');
+      assert.equal(authCall.opts.redirect, 'manual');
+      const feedCall = calls.find((c) => c.url === 'https://vk.com/feed');
+      assert.equal(feedCall.opts.method, 'GET');
+      assert.equal(feedCall.opts.body, undefined);
+      assert.match(feedCall.opts.headers.cookie, /p=PR/);
+      assert.match(feedCall.opts.headers.cookie, /remixsid=RR/);
+    }
+  );
+}
+
+// response_type auth_token without p/remixsid names the step and cookie names
+{
+  await withFetchMock(
+    async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validateAccount')) {
+        return jsonResponse({ response: { sid: 'SIDE', next_step: { verification_method: 'password' } } });
+      }
+      if (u === 'https://login.vk.ru/?act=connect_authorize') {
+        return jsonResponse({ type: 'okay', data: { response_type: 'auth_token', user_id: 5 } });
+      }
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const pw = await post('/vklogin/password', { state: start.body.challenge.state, password: 'pw' });
+      assert.equal(pw.status, 400);
+      assert.match(pw.body.error, /не выдал cookies сессии/);
+      assert.match(pw.body.error, /auth_token/);
+      assert.match(pw.body.error, /remixstid/);
+    }
+  );
+}
+
+// sign_in_agreement_required: retry connect_authorize once with agreement_hash
+// and additional_sign_up_agreement_showed, then finish with cookies
+{
+  const bodies = [];
+  await withFetchMock(
+    async (url, opts) => {
+      const u = String(url);
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validateAccount')) {
+        return jsonResponse({ response: { sid: 'SIDA0', next_step: { verification_method: 'password' } } });
+      }
+      if (u === 'https://login.vk.ru/?act=connect_authorize') {
+        bodies.push(new URLSearchParams(String(opts.body)));
+        if (bodies.length === 1) {
+          return jsonResponse({
+            type: 'okay',
+            data: { response_type: 'sign_in_agreement_required', sid: 'SIDA', agreement_hash: 'AGHASH' },
+          });
+        }
+        return jsonResponse(
+          { type: 'okay', data: { response_type: 'auth_token', user_id: 99 } },
+          200,
+          ['p=PA; Path=/', 'remixsid=RA; Path=/']
+        );
+      }
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const pw = await post('/vklogin/password', { state: start.body.challenge.state, password: 'pw' });
+      assert.equal(pw.status, 200);
+      assert.equal(pw.body.ok, true);
+      assert.deepEqual(pw.body.cookies, { p: 'PA', remixsid: 'RA', remixnsid: '' });
+      assert.equal(bodies.length, 2);
+      assert.equal(bodies[0].get('agreement_hash'), '');
+      assert.equal(bodies[0].get('additional_sign_up_agreement_showed'), null);
+      assert.equal(bodies[1].get('sid'), 'SIDA');
+      assert.equal(bodies[1].get('agreement_hash'), 'AGHASH');
+      assert.equal(bodies[1].get('additional_sign_up_agreement_showed'), 'true');
+    }
+  );
+}
+
+// need_validate after password: update sid, send OTP via validate_info method,
+// return otp challenge; the following /vklogin/otp uses the new sid
+{
+  const calls = [];
+  await withFetchMock(
+    async (url, opts) => {
+      const u = String(url);
+      const body = opts.body ? String(opts.body) : '';
+      calls.push({ url: u, body });
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validateAccount')) {
+        return jsonResponse({ response: { sid: 'SIDP', next_step: { verification_method: 'password' } } });
+      }
+      if (u === 'https://login.vk.ru/?act=connect_authorize') {
+        return jsonResponse({
+          type: 'okay',
+          data: {
+            response_type: 'need_validate',
+            validate_info: { sid: 'SIDNEXT', next_step: { verification_method: 'push' } },
+            send_otp_info: { timeout: 30 },
+          },
+        });
+      }
+      if (u.includes('/method/ecosystem.getVerificationMethods')) {
+        return jsonResponse({ response: { methods: [{ name: 'push', can_fallback: true }] } });
+      }
+      if (u.includes('/method/ecosystem.sendOtpPush')) return jsonResponse({ response: {} });
+      if (u.includes('/method/ecosystem.checkOtp')) {
+        return jsonResponse({ response: { sid: 'SIDAFTER', next_step: 'show_without_password' } });
+      }
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const pw = await post('/vklogin/password', { state: start.body.challenge.state, password: 'secret' });
+      assert.equal(pw.status, 200);
+      assert.equal(pw.body.challenge.type, 'otp');
+      assert.equal(pw.body.challenge.method, 'push');
+      const sendPush = calls.find((c) => c.url.includes('ecosystem.sendOtpPush'));
+      assert.equal(new URLSearchParams(sendPush.body).get('sid'), 'SIDNEXT');
+      assert.equal(new URLSearchParams(sendPush.body).get('anonymous_token'), 'AN1');
+      const otp = await post('/vklogin/otp', { state: pw.body.challenge.state, code: '123456' });
+      assert.equal(otp.status, 200);
+      assert.equal(otp.body.challenge.type, 'password');
+      assert.equal(otp.body.challenge.canSkipPassword, true);
+      const check = calls.find((c) => c.url.includes('ecosystem.checkOtp'));
+      assert.equal(new URLSearchParams(check.body).get('sid'), 'SIDNEXT');
+    }
+  );
+}
+
+// captcha on the OTP send triggered by need_validate repeats only sendOtp
+{
+  const calls = [];
+  let sendCount = 0;
+  await withFetchMock(
+    async (url, opts) => {
+      const u = String(url);
+      calls.push({ url: u, body: opts.body ? String(opts.body) : '' });
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validateAccount')) {
+        return jsonResponse({ response: { sid: 'SIDQ', next_step: { verification_method: 'password' } } });
+      }
+      if (u === 'https://login.vk.ru/?act=connect_authorize') {
+        return jsonResponse({
+          type: 'okay',
+          data: { response_type: 'need_validate', validate_info: { sid: 'SIDQ2', next_step: { verification_method: 'push' } } },
+        });
+      }
+      if (u.includes('/method/ecosystem.getVerificationMethods')) {
+        return jsonResponse({ response: { methods: [{ name: 'push', can_fallback: true }] } });
+      }
+      if (u.includes('/method/ecosystem.sendOtpPush')) {
+        sendCount++;
+        if (sendCount === 1) {
+          return jsonResponse({
+            error: {
+              error_code: 14,
+              error_msg: 'Captcha needed',
+              redirect_uri: 'https://id.vk.ru/not_robot_captcha?domain=vk.com&session_token=PCAP',
+              remixstlid: 'RLP',
+              captcha_sid: 'CSP',
+              captcha_ts: 1798200005,
+              captcha_attempt: 1,
+            },
+          });
+        }
+        return jsonResponse({ response: {} });
+      }
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const first = await post('/vklogin/password', { state: start.body.challenge.state, password: 'secret' });
+      assert.equal(first.status, 200);
+      assert.equal(first.body.challenge.type, 'captcha');
+      assert.equal(first.body.challenge.stage, 'password');
+      assert.equal(first.body.challenge.remixstlid, 'RLP');
+      const second = await post('/vklogin/password', {
+        state: first.body.challenge.state,
+        password: 'secret',
+        successToken: 'OKTOKEN',
+        remixstlid: 'RLP',
+        captchaSid: 'CSP',
+        captchaTs: '1798200005',
+        captchaAttempt: '1',
+      });
+      assert.equal(second.status, 200);
+      assert.equal(second.body.challenge.type, 'otp');
+      assert.equal(sendCount, 2);
+      assert.equal(calls.filter((c) => c.url === 'https://login.vk.ru/?act=connect_authorize').length, 1);
+      const sends = calls.filter((c) => c.url.includes('ecosystem.sendOtpPush'));
+      const rp = new URLSearchParams(sends[1].body);
+      assert.equal(rp.get('success_token'), 'OKTOKEN');
+      assert.equal(rp.get('sid'), 'SIDQ2');
     }
   );
 }
