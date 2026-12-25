@@ -1513,9 +1513,11 @@ export class Api {
   vkJsonp(method, params = {}, appId = '7913379', timeoutMs = 20000) {
     return new Promise((resolve, reject) => {
       const cb = '__vkmuJsonp_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
-      const parts = ['v=5.280', 'client_id=' + encodeURIComponent(String(appId || '7913379'))];
       const all = { ...(params || {}) };
+      const clientId = String(all.client_id || appId || '7913379');
+      delete all.client_id;
       if (!Object.prototype.hasOwnProperty.call(all, 'access_token')) all.access_token = '';
+      const parts = ['v=5.280', 'client_id=' + encodeURIComponent(clientId)];
       for (const key of Object.keys(all)) {
         const raw = all[key];
         const value = raw === undefined || raw === null ? '' : String(raw);
