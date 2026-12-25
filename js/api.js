@@ -1468,6 +1468,27 @@ export class Api {
     return data;
   }
 
+  async vkLoginStart(login, state = '', opts = {}) {
+    return this.request('/vklogin/start', {
+      method: 'POST',
+      body: { login, state, successToken: opts.successToken || '', remixstlid: opts.remixstlid || '' },
+    });
+  }
+
+  async vkLoginOtp(state, code, opts = {}) {
+    return this.request('/vklogin/otp', {
+      method: 'POST',
+      body: { state, code, successToken: opts.successToken || '', remixstlid: opts.remixstlid || '' },
+    });
+  }
+
+  async vkLoginPassword(state, password, opts = {}) {
+    return this.request('/vklogin/password', {
+      method: 'POST',
+      body: { state, password, successToken: opts.successToken || '', remixstlid: opts.remixstlid || '' },
+    });
+  }
+
   async vkWebCall(cookies, method, params = {}, version = '5.282') {
     const data = await this.request(`/vkweb/${encodeURIComponent(method)}`, {
       method: 'POST',

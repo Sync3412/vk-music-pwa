@@ -3628,13 +3628,238 @@ function renderVkUI() {
   const alive = vkTokenAlive();
   const expired = logged && !alive;
   $('vkStatus').textContent = logged
-    ? `Подключён${state.config.vkName ? ': ' + state.config.vkName : ''}${vkHasCookies() ? ' · cookies → web_token через прокси' : ''}${expired ? ' · токен истёк, войди заново' : ''}`
+    ? `Подключён${state.config.vkName ? ': ' + state.config.vkName : ''}${vkHasCookies() ? ' · сессия VK через прокси' : ''}${expired ? ' · токен истёк, войди заново' : ''}`
     : 'Не подключён';
   $('vkStatus').className = 'status' + (logged && alive ? ' ok' : expired ? ' err' : '');
   $('vkLoginLink').textContent = logged ? 'Войти заново (старый способ)' : 'Войти через VK (старый способ)';
   $('vkImportBtn').hidden = !logged;
   $('vkLogoutBtn').hidden = !logged;
-  $('vkCodeBox').hidden = logged && alive;
+  $('vkLoginForm').hidden = logged && alive;
+  if (logged && alive) $('vkOtpBox').hidden = true;
+}
+
+/* --- VK ID login by password (worker /vklogin/*) --- */
+let vkLoginBusy = false;
+let vkLoginState = '';
+let vkCaptchaSdkPromise = null;
+
+function vkLoginStatus(text, cls = '') {
+  $('vkStatus').textContent = text;
+  $('vkStatus').className = 'status' + (cls ? ' ' + cls : '');
+}
+
+function vkLoginFail(e) {
+  let msg = e && e.message ? String(e.message) : String(e);
+  if (/^not found$/i.test(msg)) {
+    msg = 'прокси ещё не обновлён (нет /vklogin) — нужен деплой воркера или вход по cookies в разделе «Для продвинутых»';
+  } else if (/Failed to fetch|сеть\/прокси недоступны/i.test(msg)) {
+    msg = 'прокси недоступен — проверь соединение и попробуй снова';
+  }
+  if (/Сессия входа/i.test(msg)) vkLoginState = '';
+  vkLoginStatus('Вход не удался: ' + msg, 'err');
+  vkLog('VK login error: ' + (e && e.message ? e.message : String(e)));
+}
+
+function vkLoadCaptchaSdk() {
+  if (window.VKIDCaptchaSDK) return Promise.resolve(window.VKIDCaptchaSDK);
+  if (vkCaptchaSdkPromise) return vkCaptchaSdkPromise;
+  vkCaptchaSdkPromise = new Promise((resolve, reject) => {
+    const script = document.createElement('script');
+    script.src = './vendor/vkid-captcha.js';
+    script.onload = () => {
+      if (window.VKIDCaptchaSDK) resolve(window.VKIDCaptchaSDK);
+      else {
+        vkCaptchaSdkPromise = null;
+        reject(new Error('VK Captcha SDK не загрузилась'));
+      }
+    };
+    script.onerror = () => {
+      vkCaptchaSdkPromise = null;
+      reject(new Error('VK Captcha SDK не загрузилась'));
+    };
+    document.head.appendChild(script);
+  });
+  return vkCaptchaSdkPromise;
+}
+
+async function vkSolveCaptcha(challenge) {
+  const sdk = await vkLoadCaptchaSdk();
+  const checked = sdk.checkCaptchaError({
+    responseHeaders: new Headers(),
+    url: location.origin + '/vklogin',
+    responseError: { error_code: 14, redirect_uri: challenge.redirectUri },
+    withWidget: true,
+  });
+  if (!checked || !checked.captchaWidget) throw new Error('капча VK не поддерживается этим браузером');
+  const token = await checked.captchaWidget.show({ container: document.body, view: 'popup' });
+  if (!token) throw new Error('капча не пройдена');
+  return token;
+}
+
+// Runs one worker login action, transparently solving VK ID Captcha when the
+// worker asks for it and feeding success_token + remixstlid back into the retry.
+async function vkRunLoginStep(call, initialOpts = {}) {
+  let opts = initialOpts;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    const res = await call(opts);
+    if (res && res.ok && res.cookies) return res;
+    const ch = res && res.challenge;
+    if (!ch) throw new Error('VK вернул неожиданный ответ');
+    if (ch.state) vkLoginState = ch.state;
+    if (ch.type === 'captcha') {
+      if (ch.unsupported || !ch.redirectUri) {
+        throw new Error('VK требует капчу, которую здесь не показать — войди по cookies в разделе «Для продвинутых»');
+      }
+      vkLoginStatus('VK просит подтвердить, что ты не робот…');
+      const token = await vkSolveCaptcha(ch);
+      opts = { successToken: token, remixstlid: ch.remixstlid || '' };
+      vkLoginStatus('Проверяю подтверждение…');
+      continue;
+    }
+    return { challenge: ch };
+  }
+  throw new Error('слишком много проверок подряд — попробуй позже');
+}
+
+function vkShowOtp(challenge) {
+  const labels = {
+    push: 'в приложении VK',
+    email: 'на почту',
+    sms: 'по SMS',
+    callreset: 'звонком',
+  };
+  $('vkOtpHint').textContent =
+    `VK отправил код подтверждения ${labels[challenge.method] || 'из VK'}. Введи его ниже и нажми «Подтвердить код».`;
+  $('vkOtpBox').hidden = false;
+  $('vkOtpInput').value = '';
+  vkLoginStatus('Нужен код подтверждения VK');
+  $('vkOtpInput').focus();
+}
+
+async function vkCompleteLogin(cookies, userId = '') {
+  vkLoginStatus('Проверяю вход через прокси…');
+  const users = await api.vkWebCall(cookies, 'users.get', { fields: 'photo_100' });
+  const user = Array.isArray(users) ? users[0] : users;
+  if (!user || !user.id) throw new Error('VK не вернул профиль');
+  const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || `id${user.id}`;
+  state.config.vkP = cookies.p;
+  state.config.vkRemixsid = cookies.remixsid;
+  state.config.vkRemixnsid = cookies.remixnsid || '';
+  state.config.vkToken = '';
+  state.config.vkExpiresAt = 0;
+  state.config.vkUid = String(user.id || userId || '');
+  state.config.vkName = name;
+  syncVkApiCookies();
+  persist();
+  $('vkPasswordInput').value = '';
+  $('vkOtpBox').hidden = true;
+  vkLoginState = '';
+  toast(`VK подключён: ${name}`);
+  renderVkUI();
+  await runVkImport();
+}
+
+async function vkSubmitPassword(password) {
+  const res = await vkRunLoginStep((opts) => api.vkLoginPassword(vkLoginState, password, opts));
+  if (res.ok) {
+    await vkCompleteLogin(res.cookies, res.userId);
+    return;
+  }
+  if (res.challenge.type === 'otp') {
+    vkShowOtp(res.challenge);
+    return;
+  }
+  vkLoginStatus('Введи пароль VK и нажми «Войти в VK»');
+}
+
+async function vkLoginClick() {
+  if (vkLoginBusy) return;
+  if (!$('vkOtpBox').hidden) {
+    vkLoginStatus('Сначала введи код подтверждения из VK');
+    $('vkOtpInput').focus();
+    return;
+  }
+  const login = $('vkLoginInput').value.trim();
+  if (!login) {
+    vkLoginStatus('Введи логин VK: телефон, email или числовой ID', 'err');
+    $('vkLoginInput').focus();
+    return;
+  }
+  vkLoginBusy = true;
+  $('vkLoginBtn').disabled = true;
+  $('vkOtpBtn').disabled = true;
+  try {
+    vkLog('VK login start: ' + login);
+    if (!vkLoginState) {
+      vkLoginStatus('Связываюсь с VK…');
+      const res = await vkRunLoginStep((opts) => api.vkLoginStart(login, vkLoginState, opts));
+      if (res.ok) {
+        await vkCompleteLogin(res.cookies, res.userId);
+        return;
+      }
+      const ch = res.challenge;
+      if (ch.type === 'otp') {
+        vkShowOtp(ch);
+        return;
+      }
+      // Password challenge: fall through to the password field below.
+    }
+    const password = $('vkPasswordInput').value;
+    if (!password) {
+      vkLoginStatus('Теперь введи пароль VK и нажми «Войти в VK»');
+      $('vkPasswordInput').focus();
+      return;
+    }
+    vkLoginStatus('Проверяю пароль…');
+    await vkSubmitPassword(password);
+  } catch (e) {
+    if (e && e.code === 5) vkLoginState = '';
+    vkLoginFail(e);
+  } finally {
+    vkLoginBusy = false;
+    $('vkLoginBtn').disabled = false;
+    $('vkOtpBtn').disabled = false;
+  }
+}
+
+async function vkOtpClick() {
+  if (vkLoginBusy) return;
+  const code = $('vkOtpInput').value.trim();
+  if (!code) {
+    vkLoginStatus('Введи код подтверждения из VK', 'err');
+    $('vkOtpInput').focus();
+    return;
+  }
+  vkLoginBusy = true;
+  $('vkOtpBtn').disabled = true;
+  $('vkLoginBtn').disabled = true;
+  try {
+    vkLoginStatus('Проверяю код…');
+    const res = await vkRunLoginStep((opts) => api.vkLoginOtp(vkLoginState, code, opts));
+    if (res.ok) {
+      await vkCompleteLogin(res.cookies, res.userId);
+      return;
+    }
+    if (res.challenge.type === 'otp') {
+      vkShowOtp(res.challenge);
+      return;
+    }
+    $('vkOtpBox').hidden = true;
+    const password = $('vkPasswordInput').value;
+    if (password) {
+      vkLoginStatus('Код принят. Проверяю пароль…');
+      await vkSubmitPassword(password);
+    } else {
+      vkLoginStatus('Код принят. Введи пароль VK и нажми «Войти в VK»');
+      $('vkPasswordInput').focus();
+    }
+  } catch (e) {
+    vkLoginFail(e);
+  } finally {
+    vkLoginBusy = false;
+    $('vkOtpBtn').disabled = false;
+    $('vkLoginBtn').disabled = false;
+  }
 }
 
 async function applyVkCookies() {
@@ -3793,11 +4018,14 @@ function vkLogout() {
   state.config.vkUid = '';
   state.config.vkName = '';
   state.config.vkExpiresAt = 0;
+  vkLoginState = '';
   syncVkApiCookies();
   persist();
   $('vkLog').hidden = true;
   $('vkLog').textContent = '';
   $('vkTokenInput').value = '';
+  $('vkPasswordInput').value = '';
+  $('vkOtpBox').hidden = true;
   renderVkUI();
 }
 
@@ -4081,6 +4309,27 @@ function wireEvents() {
   $('ymCancelBtn').addEventListener('click', cancelYmLogin);
   $('ymImportBtn').addEventListener('click', runYmImport);
   $('ymLogoutBtn').addEventListener('click', ymLogout);
+  $('vkLoginBtn').addEventListener('click', vkLoginClick);
+  $('vkOtpBtn').addEventListener('click', vkOtpClick);
+  $('vkLoginInput').addEventListener('input', () => {
+    // Changing the login invalidates the worker's in-flight login state.
+    vkLoginState = '';
+    $('vkOtpBox').hidden = true;
+  });
+  for (const id of ['vkLoginInput', 'vkPasswordInput']) {
+    $(id).addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        vkLoginClick();
+      }
+    });
+  }
+  $('vkOtpInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      vkOtpClick();
+    }
+  });
   $('vkCookieApplyBtn').addEventListener('click', applyVkCookies);
   $('vkTokenApplyBtn').addEventListener('click', applyVkToken);
   $('vkImportBtn').addEventListener('click', runVkImport);

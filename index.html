@@ -152,44 +152,55 @@
 
         <div class="card">
           <h2>VK</h2>
-          <p class="hint">Импорт плейлистов, «Моей музыки» и недавних треков. Вход — по двум cookies из браузера: прокси сам меняет их на web_token и сразу подтягивает аудио.</p>
+          <p class="hint">Войди в VK прямо здесь — плейлисты, «Моя музыка» и недавние треки импортируются сами. Пароль уходит только в VK через прокси и нигде не сохраняется.</p>
           <div id="vkStatus" class="status">Не подключён</div>
-          <div class="row wrap">
-            <a id="vkLoginLink" class="btn" href="#" target="_blank" rel="noopener">Войти через VK (старый способ)</a>
-            <button id="vkImportBtn" class="btn" type="button" hidden>Импортировать заново</button>
-            <button id="vkLogoutBtn" class="btn ghost" type="button" hidden>Выйти</button>
+          <div id="vkLoginForm" class="code-box">
+            <label class="field-label" for="vkLoginInput">Логин VK (телефон, email или ID)</label>
+            <input id="vkLoginInput" type="text" placeholder="например +79991234567 или 123456789" autocapitalize="off" autocomplete="username" spellcheck="false" />
+            <label class="field-label" for="vkPasswordInput">Пароль</label>
+            <input id="vkPasswordInput" type="password" placeholder="пароль VK" autocomplete="current-password" />
+            <div class="row wrap">
+              <button id="vkLoginBtn" class="btn primary" type="button">Войти в VK</button>
+              <button id="vkImportBtn" class="btn" type="button" hidden>Импортировать заново</button>
+              <button id="vkLogoutBtn" class="btn ghost" type="button" hidden>Выйти</button>
+            </div>
           </div>
-          <details class="guide" open>
-            <summary>Где взять cookie p и remixsid (Chrome на ПК)</summary>
-            <ol>
-              <li>Открой в Chrome на компьютере <code>https://vk.com</code> и войди в свой аккаунт VK.</li>
-              <li>Нажми <b>F12</b> (DevTools) → вкладка <b>Application</b> (в русском Chrome — «Приложение») → слева <b>Storage → Cookies → https://vk.com</b>. Если для vk.com пусто, проверь домен <code>https://vk.ru</code>.</li>
-              <li>Найди строки <code>p</code> и <code>remixsid</code> и скопируй их значения из колонки <b>Value</b> целиком. Из консоли браузера они не читаются: cookies HttpOnly.</li>
-              <li>Вставь значения в два поля ниже и нажми <b>«Подключить и импортировать»</b>. Прокси сам получит <code>data.access_token</code> на своём IP, проверит вход и запустит импорт — вручную ничего запускать не нужно.</li>
-            </ol>
-            <p class="hint">Можно вставить и целую строку <code>p=…; remixsid=…</code> в любое из полей — значения разберутся. Токены больше не привязаны к IP твоего телефона: все запросы к VK идут через прокси.</p>
-          </details>
-          <div id="vkCodeBox" class="code-box">
-            <label class="field-label" for="vkPInput">Cookie <code>p</code></label>
-            <input id="vkPInput" type="text" placeholder="значение cookie p" autocapitalize="off" autocomplete="off" spellcheck="false" />
-            <label class="field-label" for="vkRemixsidInput">Cookie <code>remixsid</code></label>
-            <input id="vkRemixsidInput" type="text" placeholder="значение cookie remixsid" autocapitalize="off" autocomplete="off" spellcheck="false" />
-            <details class="guide">
-              <summary>Необязательно: remixnsid</summary>
-              <label class="field-label" for="vkRemixnsidInput">Cookie <code>remixnsid</code>, если есть</label>
-              <input id="vkRemixnsidInput" type="text" placeholder="можно оставить пустым" autocapitalize="off" autocomplete="off" spellcheck="false" />
+          <div id="vkOtpBox" class="code-box" hidden>
+            <div id="vkOtpHint" class="hint"></div>
+            <label class="field-label" for="vkOtpInput">Код подтверждения из VK</label>
+            <input id="vkOtpInput" type="text" inputmode="numeric" placeholder="код из SMS / письма / приложения" autocomplete="one-time-code" spellcheck="false" />
+            <div class="row wrap">
+              <button id="vkOtpBtn" class="btn primary" type="button">Подтвердить код</button>
+            </div>
+          </div>
+          <details id="vkAdvancedBox" class="guide">
+            <summary>Для продвинутых: cookies p и remixsid / старый OAuth</summary>
+            <div class="row wrap">
+              <a id="vkLoginLink" class="btn" href="#" target="_blank" rel="noopener">Войти через VK (старый способ)</a>
+            </div>
+            <p class="hint">Запасной вариант, если вход по паролю не сработал. В Chrome на ПК открой <code>https://vk.com</code>, войди, нажми <b>F12</b> → <b>Application</b> → <b>Storage → Cookies → https://vk.com</b> (или <code>https://vk.ru</code>), скопируй значения <code>p</code> и <code>remixsid</code> и вставь сюда. Можно вставить целую строку <code>p=…; remixsid=…</code> в любое поле.</p>
+            <div id="vkCodeBox" class="code-box">
+              <label class="field-label" for="vkPInput">Cookie <code>p</code></label>
+              <input id="vkPInput" type="text" placeholder="значение cookie p" autocapitalize="off" autocomplete="off" spellcheck="false" />
+              <label class="field-label" for="vkRemixsidInput">Cookie <code>remixsid</code></label>
+              <input id="vkRemixsidInput" type="text" placeholder="значение cookie remixsid" autocapitalize="off" autocomplete="off" spellcheck="false" />
+              <details class="guide">
+                <summary>Необязательно: remixnsid</summary>
+                <label class="field-label" for="vkRemixnsidInput">Cookie <code>remixnsid</code>, если есть</label>
+                <input id="vkRemixnsidInput" type="text" placeholder="можно оставить пустым" autocapitalize="off" autocomplete="off" spellcheck="false" />
+              </details>
+              <div class="row wrap">
+                <button id="vkCookieApplyBtn" class="btn" type="button">Подключить и импортировать</button>
+              </div>
+            </div>
+            <details id="vkLegacyBox" class="guide">
+              <summary>Старый способ: вставить access_token вручную</summary>
+              <p class="hint">Оставлен как запасной. Токен из <code>web_token</code>, полученный на другом IP, VK обычно отклоняет — сначала пробуй вход по паролю или cookies выше.</p>
+              <textarea id="vkTokenInput" rows="2" placeholder="vk1.a.… или https://oauth.vk.com/blank.html#access_token=…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
+              <div class="row wrap">
+                <button id="vkTokenApplyBtn" class="btn" type="button">Подключить токен</button>
+              </div>
             </details>
-            <div class="row wrap">
-              <button id="vkCookieApplyBtn" class="btn primary" type="button">Подключить и импортировать</button>
-            </div>
-          </div>
-          <details id="vkLegacyBox" class="guide">
-            <summary>Старый способ: вставить access_token вручную</summary>
-            <p class="hint">Оставлен как запасной. Токен из <code>web_token</code>, полученный на другом IP, VK обычно отклоняет — сначала пробуй cookies выше.</p>
-            <textarea id="vkTokenInput" rows="2" placeholder="vk1.a.… или https://oauth.vk.com/blank.html#access_token=…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
-            <div class="row wrap">
-              <button id="vkTokenApplyBtn" class="btn" type="button">Подключить токен</button>
-            </div>
           </details>
           <pre id="vkLog" class="log" hidden></pre>
         </div>
