@@ -2516,7 +2516,17 @@ export async function handle(request, env = {}, ctx = null) {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
   try {
-    if (url.pathname === '/health') return json({ ok: true, ts: Date.now() });
+    if (url.pathname === '/health')
+      return json(
+        {
+          ok: true,
+          ts: Date.now(),
+          colo: (request.cf && request.cf.colo) || '',
+          v: 3,
+        },
+        200,
+        { 'cache-control': 'no-store' }
+      );
     const origin = (
       ctx && typeof ctx.baseUrl === 'string' && ctx.baseUrl ? ctx.baseUrl : url.origin
     ).replace(/\/+$/, '');

@@ -246,6 +246,43 @@ async function streamFor(api, provider, providerId) {
   throw new Error(`неизвестный источник ${provider}`);
 }
 
+/**
+ * Worker YouTube stream candidates ranked by the background proxy tester.
+ * Real Api exposes several ranked origins; lightweight test doubles only have
+ * ytStream() and keep the single-call behaviour. Each candidate is probed and
+ * raced with Promise.any so one blocked hostname cannot stall the track.
+ */
+function ytWorkerAttempts(api, providerId, meta = {}, skipped = new Set(), probe = null, fromSourceMap = false) {
+  if (!api || skipYtKind(skipped, 'worker')) return [];
+  let candidates = [];
+  try {
+    if (typeof api.ytStreamCandidates === 'function') {
+      candidates = api.ytStreamCandidates(String(providerId));
+    } else if (typeof api.ytStream === 'function') {
+      candidates = [api.ytStream(String(providerId))];
+    }
+  } catch (e) {
+    return [Promise.reject(e)];
+  }
+  const id = String(providerId);
+  const list = (Array.isArray(candidates) ? candidates : []).filter((s) => s && s.url).slice(0, 3);
+  return list.map((raw) =>
+    (async () => {
+      const baseStream = { ...raw, provider: 'youtube', providerId: id };
+      const stream = typeof probe === 'function' ? await probe(baseStream) : baseStream;
+      return {
+        provider: 'youtube',
+        providerId: id,
+        score: meta.score !== undefined ? meta.score : 1,
+        matchTitle: meta.matchTitle || '',
+        matchArtist: meta.matchArtist || '',
+        stream: { ...stream, provider: 'youtube', providerId: id, ytKind: 'worker' },
+        fromSourceMap: !!fromSourceMap,
+      };
+    })()
+  );
+}
+
 // Native YouTube candidates, in the order the resolver prefers them on the
 // listener's own network (no VPN, no iframe): the instant latest_version
 // redirect URL, then the Invidious API format pick, then the bot-checked proxy
@@ -685,21 +722,7 @@ export async function resolveTrackStream(
           }
           const altApi = ytAltApiAttempt(api, providerId, meta, skipped);
           if (altApi) youtubeAttempts.push(altApi);
-          if (!skipYtKind(skipped, 'worker')) {
-            youtubeAttempts.push(
-              (async () => {
-                const rawStream = await streamFor(api, 'youtube', providerId);
-                const stream = typeof probe === 'function' ? await probe(rawStream) : rawStream;
-                return {
-                  provider: 'youtube',
-                  providerId,
-                  ...meta,
-                  stream: { ...stream, provider: 'youtube', providerId, ytKind: 'worker' },
-                  fromSourceMap: false,
-                };
-              })()
-            );
-          }
+          youtubeAttempts.push(...ytWorkerAttempts(api, providerId, meta, skipped, probe, false));
         }
         if (youtubeAttempts.length) {
           try {
@@ -738,16 +761,16 @@ export async function resolveTrackStream(
         // SoundCloud audio (keeps playing in the background on iPhone)
         // without paying for both waits in sequence.
         const ytAttempt = (async () => {
-          const stream = await probe(await streamFor(api, 'youtube', providerId));
-          return {
-            provider: 'youtube',
+          const attempts = ytWorkerAttempts(
+            api,
             providerId,
-            score: 1,
-            matchTitle: track.title || '',
-            matchArtist: track.artist || '',
-            stream,
-            fromSourceMap: false,
-          };
+            { score: 1, matchTitle: track.title || '', matchArtist: track.artist || '' },
+            skipped,
+            probe,
+            false
+          );
+          if (!attempts.length) throw new Error('все варианты потока пропущены');
+          return await Promise.any(attempts);
         })();
         const scAttempt = resolveCatalogTrack(api, track, {
           sourceMap,
@@ -899,21 +922,7 @@ export async function resolveCatalogTrack(
             ytAttempts.push(altApi);
             altTriedYtId = cachedId;
           }
-          if (!skipYtKind(skipped, 'worker')) {
-            ytAttempts.push(
-              (async () => {
-                const rawStream = await streamFor(api, 'youtube', cachedId);
-                const stream = await verify(rawStream);
-                return {
-                  provider: 'youtube',
-                  providerId: cachedId,
-                  ...cachedMeta,
-                  stream: { ...stream, provider: 'youtube', providerId: cachedId, ytKind: 'worker' },
-                  fromSourceMap: true,
-                };
-              })()
-            );
-          }
+          ytAttempts.push(...ytWorkerAttempts(api, cachedId, cachedMeta, skipped, probe, true));
           if (ytAttempts.length) {
             try {
               return await Promise.any(ytAttempts);
@@ -1016,26 +1025,13 @@ export async function resolveCatalogTrack(
             const direct = ytDirectResult(api, providerId, meta, skipped);
             if (direct) return direct;
           }
-          let rawAttempt = null;
-          if (!skipYtKind(skipped, 'worker')) {
-            rawAttempt = (async () => {
-              const rawStream = await streamFor(api, 'youtube', providerId);
-              const stream = await verify(rawStream);
-              return {
-                provider: 'youtube',
-                providerId,
-                ...meta,
-                stream: { ...stream, provider: 'youtube', providerId, ytKind: 'worker' },
-                fromSourceMap: false,
-              };
-            })();
-          }
+          const workerAttempts = ytWorkerAttempts(api, providerId, meta, skipped, probe, false);
           const altAttempt = ytAltApiAttempt(api, providerId, meta, skipped);
           const directAttempts = mobile
             ? ytDirectProbedAttempts(api, providerId, meta, skipped, probe)
             : [];
-          if (altAttempt || rawAttempt || directAttempts.length) altTriedYtId = providerId;
-          const ytAttempts = [...directAttempts, altAttempt, rawAttempt].filter(Boolean);
+          if (altAttempt || workerAttempts.length || directAttempts.length) altTriedYtId = providerId;
+          const ytAttempts = [...directAttempts, altAttempt, ...workerAttempts].filter(Boolean);
           try {
             if (!ytAttempts.length) throw new Error('все варианты потока пропущены');
             if (ytAttempts.length > 1) return await Promise.any(ytAttempts);

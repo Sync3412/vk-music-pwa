@@ -1,4 +1,63 @@
-import { PROXY_URL, PROXY_URLS } from './config.js';
+import { PROXY_URL, PROXY_URLS, PROXY_FLEET, PROXY_STATS_KEY } from './config.js';
+
+const PROXY_PROBE_TIMEOUT_MS = 2500;
+const PROXY_DEEP_TIMEOUT_MS = 6500;
+const PROXY_PROBE_INTERVAL_MS = 180000;
+const PROXY_STATS_TTL_MS = 12 * 60 * 60 * 1000;
+const PROXY_HEDGE_DELAY_MS = 650;
+const PROXY_MAX_HEDGE = 3;
+const PROXY_DEEP_TOP = 3;
+const PROXY_DEEP_YT_ID = 'kJQP7kiw5Fk';
+const PROXY_DEEP_SC_ID = '337832878';
+
+function clampNumber(value, min, max) {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return min;
+  return Math.min(max, Math.max(min, n));
+}
+
+function isHttpBase(value) {
+  return /^https?:\/\//i.test(String(value || ''));
+}
+
+function loadProxyStats() {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage) return {};
+    const raw = JSON.parse(localStorage.getItem(PROXY_STATS_KEY) || '{}');
+    if (!raw || typeof raw !== 'object') return {};
+    const now = Date.now();
+    const out = {};
+    for (const [base, stat] of Object.entries(raw)) {
+      if (!isHttpBase(base) || !stat || typeof stat !== 'object') continue;
+      const at = Number(stat.at) || 0;
+      if (!at || now - at > PROXY_STATS_TTL_MS) continue;
+      out[base] = {
+        healthOk: stat.healthOk === true ? true : stat.healthOk === false ? false : null,
+        healthMs: stat.healthMs != null ? clampNumber(stat.healthMs, 0, 15000) : null,
+        reqMs: clampNumber(stat.reqMs, 0, 15000),
+        fails: Math.max(0, Math.round(Number(stat.fails) || 0)),
+        at,
+        ytOk: stat.ytOk === false ? false : stat.ytOk === true ? true : null,
+        scOk: stat.scOk === false ? false : stat.scOk === true ? true : null,
+        deepMs: stat.deepMs != null ? clampNumber(stat.deepMs, 0, 15000) : null,
+      };
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function proxyScore(base, stat, configured, index) {
+  if (!stat) return 900 + index * 7;
+  const healthMs = stat.healthMs != null ? stat.healthMs : stat.reqMs || 800;
+  const healthPenalty = stat.healthOk === false ? 5000 + (stat.fails || 0) * 700 : Math.min(healthMs, 5000);
+  let score = healthPenalty + Math.min(stat.fails || 0, 10) * 900;
+  if (stat.ytOk === false) score += 1600;
+  if (stat.scOk === false) score += 700;
+  if (configured && base === configured) score -= 70;
+  return score;
+}
 
 // Direct client-side fallback for YouTube tracks the Cloudflare proxy cannot
 // extract (YouTube bot-checks datacenter egress). The public Invidious API
@@ -159,6 +218,17 @@ export class Api {
     this.vkCookies = null;
     this.activeBase = '';
     this._pendingHealth = null;
+    this.proxyStats = loadProxyStats();
+    this.proxySummary = null;
+    this.hedgeDelayMs = PROXY_HEDGE_DELAY_MS;
+    this.probeTimeoutMs = PROXY_PROBE_TIMEOUT_MS;
+    this.deepTimeoutMs = PROXY_DEEP_TIMEOUT_MS;
+    this._probePromise = null;
+    this._watchTimer = null;
+    this._watchIntervalMs = PROXY_PROBE_INTERVAL_MS;
+    this._watchOnUpdate = null;
+    this._lastProbeAt = 0;
+    this._statsSaveTimer = null;
   }
 
   _log(event, data) {
@@ -199,9 +269,350 @@ export class Api {
     return list;
   }
 
+  configuredBase() {
+    return String(this.getConfiguredProxy() || '').trim().replace(/\/+$/, '');
+  }
+
+  /**
+   * HTTP proxy origins (fleet + user override + same-origin) sorted by measured
+   * health/latency and stream readiness. Unknown origins keep fleet order so the
+   * first request works before the background sweep has any data.
+   */
+  rankedBases() {
+    const configured = this.configuredBase();
+    const seen = new Set();
+    const list = [];
+    const add = (value) => {
+      const base = String(value || '').trim().replace(/\/+$/, '');
+      if (!isHttpBase(base) || seen.has(base)) return;
+      seen.add(base);
+      list.push(base);
+    };
+    add(configured);
+    for (const url of PROXY_FLEET) add(url);
+    for (const url of PROXY_URLS) add(url);
+    add(PROXY_URL);
+    for (const url of this.httpCandidates()) add(url);
+    return list
+      .map((base, index) => ({ base, index, score: proxyScore(base, this.proxyStats[base], configured, index) }))
+      .sort((a, b) => a.score - b.score || a.index - b.index)
+      .map((entry) => entry.base);
+  }
+
+  httpCandidates() {
+    return this.candidates().filter(isHttpBase);
+  }
+
+  /** Origins the autonomous tester sweeps (override + deployed fleet, no asset host). */
+  probeBases() {
+    const seen = new Set();
+    const list = [];
+    const add = (value) => {
+      const base = String(value || '').trim().replace(/\/+$/, '');
+      if (!isHttpBase(base) || seen.has(base)) return;
+      seen.add(base);
+      list.push(base);
+    };
+    add(this.getConfiguredProxy());
+    for (const url of PROXY_FLEET) add(url);
+    add(PROXY_URL);
+    if (
+      typeof location !== 'undefined' &&
+      location &&
+      /^(localhost|127\.|\[::1\]$)/.test(location.hostname || '') &&
+      /^https?:$/.test(location.protocol || '')
+    ) {
+      add(location.origin);
+    }
+    return list;
+  }
+
+  _saveStats() {
+    try {
+      if (typeof localStorage === 'undefined' || !localStorage) return;
+      const now = Date.now();
+      const out = {};
+      for (const [base, stat] of Object.entries(this.proxyStats)) {
+        if (!stat || !stat.at || now - stat.at > PROXY_STATS_TTL_MS) continue;
+        out[base] = stat;
+      }
+      localStorage.setItem(PROXY_STATS_KEY, JSON.stringify(out));
+    } catch {
+      // storage may be unavailable (private mode / tests)
+    }
+  }
+
+  _emptyStat(prev = {}) {
+    return {
+      healthOk: prev.healthOk === true ? true : prev.healthOk === false ? false : null,
+      healthMs: prev.healthMs != null ? clampNumber(prev.healthMs, 0, 15000) : null,
+      reqMs: clampNumber(prev.reqMs || 0, 0, 15000),
+      fails: Math.max(0, Math.round(Number(prev.fails) || 0)),
+      at: Number(prev.at) || 0,
+      ytOk: prev.ytOk === true ? true : prev.ytOk === false ? false : null,
+      scOk: prev.scOk === true ? true : prev.scOk === false ? false : null,
+      deepMs: prev.deepMs != null ? clampNumber(prev.deepMs, 0, 15000) : null,
+    };
+  }
+
+  _recordSuccess(base, ms, kind = 'request') {
+    if (!isHttpBase(base)) return;
+    const prev = this._emptyStat(this.proxyStats[base] || {});
+    const value = clampNumber(ms, 0, 15000);
+    const next = {
+      ...prev,
+      reqMs: prev.reqMs ? Math.round(prev.reqMs * 0.6 + value * 0.4) : Math.round(value),
+      fails: 0,
+      at: Date.now(),
+    };
+    if (kind === 'health') {
+      next.healthOk = true;
+      next.healthMs = prev.healthMs != null ? Math.round(prev.healthMs * 0.45 + value * 0.55) : Math.round(value);
+    }
+    this.proxyStats[base] = next;
+    this._saveStats();
+  }
+
+  _recordFailure(base) {
+    if (!isHttpBase(base)) return;
+    const prev = this._emptyStat(this.proxyStats[base] || {});
+    this.proxyStats[base] = {
+      ...prev,
+      fails: Math.min(20, prev.fails + 1),
+      at: Date.now(),
+    };
+    this._saveStats();
+  }
+
+  _recordHealth(base, ok, ms) {
+    if (!isHttpBase(base)) return;
+    const prev = this._emptyStat(this.proxyStats[base] || {});
+    const value = clampNumber(ms, 0, 15000);
+    const next = {
+      ...prev,
+      healthOk: !!ok,
+      healthMs: ok ? (prev.healthMs != null ? Math.round(prev.healthMs * 0.45 + value * 0.55) : Math.round(value)) : prev.healthMs,
+      fails: ok ? 0 : Math.min(20, prev.fails + 1),
+      at: Date.now(),
+    };
+    this.proxyStats[base] = next;
+    this._saveStats();
+  }
+
+  _recordDeep(base, scOk, ytOk, deepMs) {
+    if (!isHttpBase(base)) return;
+    const prev = this._emptyStat(this.proxyStats[base] || {});
+    this.proxyStats[base] = {
+      ...prev,
+      scOk: !!scOk,
+      ytOk: !!ytOk,
+      deepMs: clampNumber(deepMs, 0, 15000),
+      at: Date.now(),
+    };
+    this._saveStats();
+  }
+
+  /** Sorted fleet snapshot for Settings and diagnostics. */
+  fleetStatus() {
+    const configured = this.configuredBase();
+    return this.probeBases().map((base) => {
+      const stat = this.proxyStats[base];
+      return {
+        base,
+        configured: base === configured,
+        healthOk: stat ? stat.healthOk : null,
+        healthMs: stat ? stat.healthMs : null,
+        ytOk: stat ? stat.ytOk : null,
+        scOk: stat ? stat.scOk : null,
+        deepMs: stat ? stat.deepMs : null,
+        fails: stat ? stat.fails : 0,
+        score: proxyScore(base, stat, configured, 0),
+        at: stat ? stat.at : 0,
+      };
+    }).sort((a, b) => a.score - b.score || a.base.localeCompare(b.base));
+  }
+
+  /**
+   * Autonomous fleet test: health-probe every origin, then run real SoundCloud
+   * stream + YouTube HLS readiness checks on the top candidates. Never throws;
+   * persists scores and updates activeBase so playback starts from the winner.
+   */
+  async probeFleet() {
+    if (this._probePromise) return this._probePromise;
+    this._probePromise = this._probeFleetInner().finally(() => {
+      this._probePromise = null;
+    });
+    return this._probePromise;
+  }
+
+  async _probeFleetInner() {
+    const bases = this.probeBases();
+    if (!bases.length) return { tested: 0, alive: 0, best: '', deepTested: 0, deepOk: 0, at: Date.now() };
+    const startedAt = Date.now();
+    const results = [];
+    let cursor = 0;
+    const worker = async () => {
+      for (;;) {
+        const index = cursor++;
+        if (index >= bases.length) return;
+        const base = bases[index];
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? setTimeout(() => controller.abort(), this.probeTimeoutMs) : null;
+        const t0 = Date.now();
+        try {
+          const res = await fetch(`${base}/health`, {
+            method: 'GET',
+            cache: 'no-store',
+            signal: controller ? controller.signal : undefined,
+          });
+          const data = await res.json().catch(() => null);
+          const ms = Date.now() - t0;
+          const ok = !!(res.ok && data && data.ok === true);
+          this._recordHealth(base, ok, ms);
+          results.push({ base, ok, ms: ok ? ms : null, scOk: null, ytOk: null, deepMs: null });
+        } catch {
+          const ms = Date.now() - t0;
+          this._recordHealth(base, false, ms);
+          results.push({ base, ok: false, ms: null, scOk: null, ytOk: null, deepMs: null });
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(6, bases.length) }, () => worker()));
+    const alive = results.filter((r) => r.ok).length;
+
+    const top = this.rankedBases().filter((base) => bases.includes(base)).slice(0, PROXY_DEEP_TOP);
+    let deepTested = 0;
+    let deepOk = 0;
+    const deepResults = await Promise.all(
+      top.map(async (base) => {
+        const deepStarted = Date.now();
+        const fetchProbe = async (url, validate) => {
+          const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+          const timer = controller ? setTimeout(() => controller.abort(), this.deepTimeoutMs) : null;
+          try {
+            const res = await fetch(url, {
+              method: 'GET',
+              cache: 'no-store',
+              headers: { range: 'bytes=0-1' },
+              signal: controller ? controller.signal : undefined,
+            });
+            const ok = await validate(res);
+            if (res && res.body && typeof res.body.cancel === 'function' && !ok) res.body.cancel().catch(() => {});
+            return !!ok;
+          } catch {
+            return false;
+          } finally {
+            if (timer) clearTimeout(timer);
+          }
+        };
+        const [scOk, ytOk] = await Promise.all([
+          fetchProbe(`${base}/sc/stream?id=${PROXY_DEEP_SC_ID}`, async (res) => {
+            if (!res.ok) return false;
+            const data = await res.json().catch(() => null);
+            return !!(data && typeof data.url === 'string' && data.url);
+          }),
+          fetchProbe(`${base}/yt/hls?id=${PROXY_DEEP_YT_ID}`, async (res) => {
+            if (!res.ok) return false;
+            const text = await res.text();
+            return text.startsWith('#EXTM3U');
+          }),
+        ]);
+        const deepMs = Date.now() - deepStarted;
+        this._recordDeep(base, scOk, ytOk, deepMs);
+        return { base, scOk, ytOk, deepMs };
+      })
+    );
+    for (const item of deepResults) {
+      const target = results.find((r) => r.base === item.base);
+      if (target) {
+        target.scOk = item.scOk;
+        target.ytOk = item.ytOk;
+        target.deepMs = item.deepMs;
+      }
+      deepTested++;
+      if (item.scOk && item.ytOk) deepOk++;
+    }
+
+    const ranked = this.rankedBases();
+    const winner = ranked.find((base) => {
+      const r = results.find((x) => x.base === base);
+      return r && r.ok;
+    });
+    if (winner) {
+      this.activeBase = winner;
+    } else if (this.activeBase) {
+      const current = results.find((r) => r.base === this.activeBase);
+      if (current && !current.ok) this.activeBase = '';
+    }
+    const summary = {
+      tested: results.length,
+      alive,
+      best: winner || '',
+      deepTested,
+      deepOk,
+      bestSc: results.find((r) => r.base === winner)?.scOk ?? null,
+      bestYt: results.find((r) => r.base === winner)?.ytOk ?? null,
+      ms: Date.now() - startedAt,
+      at: Date.now(),
+      results,
+    };
+    this.proxySummary = summary;
+    this._lastProbeAt = summary.at;
+    this._log('proxy:probe', {
+      tested: summary.tested,
+      alive: summary.alive,
+      best: summary.best,
+      deepOk: summary.deepOk,
+      ms: summary.ms,
+    });
+    return summary;
+  }
+
+  /** True when the last sweep is older than maxAgeMs. */
+  probeStale(maxAgeMs = 60000) {
+    return !this._lastProbeAt || Date.now() - this._lastProbeAt > maxAgeMs;
+  }
+
+  /** Auto-running background tester. Returns a stop function. */
+  startProxyWatch({ intervalMs = PROXY_PROBE_INTERVAL_MS, onUpdate = null } = {}) {
+    this.stopProxyWatch();
+    const generation = (this._watchGen = (this._watchGen || 0) + 1);
+    this._watchIntervalMs = Math.max(30000, Number(intervalMs) || PROXY_PROBE_INTERVAL_MS);
+    this._watchOnUpdate = typeof onUpdate === 'function' ? onUpdate : null;
+    const schedule = (delay) => {
+      if (this._watchGen !== generation) return;
+      if (this._watchTimer) clearTimeout(this._watchTimer);
+      this._watchTimer = setTimeout(async () => {
+        this._watchTimer = null;
+        if (this._watchGen !== generation) return;
+        let summary = null;
+        try {
+          summary = await this.probeFleet();
+          if (this._watchGen === generation && this._watchOnUpdate) this._watchOnUpdate(summary);
+        } catch {
+          // a failed sweep must never kill the autopilot
+        }
+        if (this._watchGen === generation) schedule(this._watchIntervalMs);
+      }, Math.max(0, delay));
+    };
+    schedule(900);
+    return () => this.stopProxyWatch();
+  }
+
+  stopProxyWatch() {
+    this._watchGen = (this._watchGen || 0) + 1;
+    if (this._watchTimer) clearTimeout(this._watchTimer);
+    this._watchTimer = null;
+    this._watchOnUpdate = null;
+  }
+
   base() {
     if (this.activeBase) return this.activeBase;
-    const configured = String(this.getConfiguredProxy() || '').trim().replace(/\/+$/, '');
+    const ranked = this.rankedBases();
+    if (ranked.length) return ranked[0];
+    const configured = this.configuredBase();
     const base = configured || PROXY_URL || './api';
     return base.replace(/\/+$/, '');
   }
@@ -212,17 +623,27 @@ export class Api {
   }
 
   async _raceHealth(timeoutMs = 4000) {
-    const bases = this.candidates();
+    const bases = this.rankedBases();
     if (!bases.length) throw new Error('список прокси пуст');
     const startedAt = Date.now();
     const controllers = [];
     const startTimers = [];
+    let done = false;
     const probe = (base, index) =>
       new Promise((resolve, reject) => {
         const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
         if (controller) controllers.push(controller);
         let timer = null;
+        let settled = false;
+        const finish = (fn, value) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          fn(value);
+        };
         const start = () => {
+          if (done || settled) return;
+          const t0 = Date.now();
           timer = setTimeout(() => {
             if (controller) {
               try {
@@ -231,7 +652,7 @@ export class Api {
                 // already aborted
               }
             }
-            reject(new Error(`health timeout ${timeoutMs}ms`));
+            finish(reject, new Error(`health timeout ${timeoutMs}ms`));
           }, timeoutMs);
           fetch(`${base}/health`, {
             method: 'GET',
@@ -242,30 +663,32 @@ export class Api {
               if (!res.ok) throw new Error(`HTTP ${res.status}`);
               const data = await res.json();
               if (!data || data.ok !== true) throw new Error('bad health response');
-              clearTimeout(timer);
-              resolve({ base, data });
+              if (done || settled) return;
+              const ms = Date.now() - t0;
+              this._recordSuccess(base, ms, 'health');
+              finish(resolve, { base, data, ms });
             })
-            .catch((e) => {
-              clearTimeout(timer);
-              reject(e);
-            });
+            .catch((e) => finish(reject, e));
         };
-        // Small stagger keeps the preferred candidate ahead when several
+        // Small stagger keeps the best-ranked candidate ahead when several
         // proxies are healthy while still reaching a backup fast when it is dark.
-        const delay = index === 0 ? 0 : Math.min(600, index * 120);
+        const delay = index === 0 ? 0 : Math.min(650, index * 65);
         if (delay === 0) start();
         else startTimers.push(setTimeout(start, delay));
       });
     try {
       const winner = await Promise.any(bases.map((base, i) => probe(base, i)));
+      done = true;
       this.activeBase = winner.base;
       this._log('health:ok', { base: winner.base, ms: Date.now() - startedAt });
       return winner;
     } catch {
+      done = true;
       this.activeBase = '';
       this._log('health:fail', { bases: bases.length, ms: Date.now() - startedAt });
       throw new Error(`прокси не ответил (проверено адресов: ${bases.length})`);
     } finally {
+      done = true;
       for (const t of startTimers) clearTimeout(t);
       for (const c of controllers) {
         try {
@@ -288,7 +711,15 @@ export class Api {
     }
   }
 
-  async request(path, { method = 'GET', body, headers = {}, allowError = false, timeoutMs = 20000 } = {}) {
+  /**
+   * Request with fast failover: the best-ranked proxy runs first; if it is slow
+   * or fails, another ranked origin is started immediately (hedged GET) so a
+   * blocked hostname adds ~650 ms instead of waiting out a full timeout.
+   */
+  async request(
+    path,
+    { method = 'GET', body, headers = {}, allowError = false, timeoutMs = 20000, hedge = true } = {}
+  ) {
     if (!this.activeBase && this._pendingHealth) {
       try {
         await this._pendingHealth;
@@ -298,42 +729,140 @@ export class Api {
     }
     const bases = [];
     if (this.activeBase) bases.push(this.activeBase);
+    for (const b of this.rankedBases()) if (!bases.includes(b)) bases.push(b);
     for (const b of this.candidates()) if (!bases.includes(b)) bases.push(b);
     const route = String(path).split('?')[0];
-    let lastError = null;
-    for (let i = 0; i < bases.length; i++) {
-      const base = bases[i];
-      // Keep every candidate attempt bounded: a blackholed active proxy must
-      // not hold a request for 20 s before the backup gets a chance.
-      const attemptTimeout = bases.length > 1 ? Math.min(timeoutMs, 6000) : timeoutMs;
-      try {
-        const data = await this._requestBase(base, path, {
+    const canHedge = hedge && (method === 'GET' || method === 'HEAD') && bases.length > 1;
+    const maxActive = canHedge ? Math.min(PROXY_MAX_HEDGE, bases.length) : 1;
+    const attemptTimeout = bases.length > 1 ? Math.min(timeoutMs, 6000) : timeoutMs;
+    const globalTimeout = timeoutMs > 0 ? timeoutMs : 0;
+    return new Promise((resolve, reject) => {
+      let nextIndex = 0;
+      let active = 0;
+      let failed = 0;
+      let settled = false;
+      let lastError = null;
+      let hedgeTimer = null;
+      let deadlineTimer = null;
+      const controllers = new Set();
+      const clearHedge = () => {
+        if (hedgeTimer) {
+          clearTimeout(hedgeTimer);
+          hedgeTimer = null;
+        }
+      };
+      const cleanup = () => {
+        clearHedge();
+        if (deadlineTimer) {
+          clearTimeout(deadlineTimer);
+          deadlineTimer = null;
+        }
+        for (const c of controllers) {
+          try {
+            c.abort();
+          } catch {
+            // already aborted
+          }
+        }
+        controllers.clear();
+      };
+      const finishResolve = (data) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(data);
+      };
+      const finishReject = (err) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(err);
+      };
+      const scheduleHedge = () => {
+        clearHedge();
+        if (!canHedge || settled || nextIndex >= bases.length || active >= maxActive) return;
+        hedgeTimer = setTimeout(() => {
+          hedgeTimer = null;
+          launch();
+        }, this.hedgeDelayMs);
+      };
+      const startOne = (base) => {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        if (controller) controllers.add(controller);
+        active++;
+        const startedAt = Date.now();
+        this._requestBase(base, path, {
           method,
           body,
           headers,
           allowError,
           timeoutMs: attemptTimeout,
-        });
-        this.activeBase = base;
-        return data;
-      } catch (e) {
-        lastError = e;
-        const next = i < bases.length - 1 && e && e.retryable;
-        this._log('request:fail', {
-          base,
-          route,
-          error: e && e.message ? String(e.message).slice(0, 220) : String(e),
-          status: e && e.status,
-          next: !!next,
-        });
-        if (this.activeBase === base && e && e.retryable) this.activeBase = '';
-        if (!e || !e.retryable || i === bases.length - 1) throw e;
+          controller,
+        }).then(
+          (data) => {
+            active--;
+            if (controller) controllers.delete(controller);
+            if (settled) return;
+            this._recordSuccess(base, Date.now() - startedAt, 'request');
+            this.activeBase = base;
+            finishResolve(data);
+          },
+          (e) => {
+            active--;
+            if (controller) controllers.delete(controller);
+            if (settled) return;
+            failed++;
+            lastError = e;
+            const next = nextIndex < bases.length && e && e.retryable;
+            this._log('request:fail', {
+              base,
+              route,
+              error: e && e.message ? String(e.message).slice(0, 220) : String(e),
+              status: e && e.status,
+              next: !!next,
+            });
+            if (this.activeBase === base && e && e.retryable) this.activeBase = '';
+            if (e && e.retryable) this._recordFailure(base);
+            if (!e || !e.retryable) {
+              finishReject(e || new Error('прокси недоступен'));
+              return;
+            }
+            if (nextIndex < bases.length && active < maxActive) {
+              launch();
+              return;
+            }
+            if (nextIndex >= bases.length && active === 0) {
+              finishReject(lastError || new Error('прокси недоступен'));
+            }
+          }
+        );
+      };
+      const launch = () => {
+        if (settled) return;
+        if (trackedNeeded()) {
+          const base = bases[nextIndex++];
+          startOne(base);
+        }
+        if (settled) return;
+        if (nextIndex >= bases.length && active === 0) {
+          finishReject(lastError || new Error('прокси недоступен'));
+          return;
+        }
+        scheduleHedge();
+      };
+      const trackedNeeded = () => active < maxActive && nextIndex < bases.length;
+      if (globalTimeout > 0) {
+        deadlineTimer = setTimeout(() => {
+          const err = new Error(`прокси не ответил за ${Math.round(globalTimeout / 1000)} с`);
+          err.retryable = true;
+          finishReject(lastError || err);
+        }, globalTimeout);
       }
-    }
-    throw lastError || new Error('прокси недоступен');
+      launch();
+    });
   }
 
-  async _requestBase(base, path, { method, body, headers, allowError, timeoutMs }) {
+  async _requestBase(base, path, { method, body, headers, allowError, timeoutMs, controller: providedController = null }) {
     const opts = { method, headers: { ...headers } };
     if (body !== undefined && body !== null) {
       if (typeof body === 'string' || body instanceof URLSearchParams || body instanceof FormData) {
@@ -343,7 +872,8 @@ export class Api {
         opts.body = JSON.stringify(body);
       }
     }
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const controller =
+      providedController || (typeof AbortController !== 'undefined' ? new AbortController() : null);
     let timer = null;
     if (controller && timeoutMs > 0) {
       opts.signal = controller.signal;
@@ -486,6 +1016,30 @@ export class Api {
   }
 
   /**
+   * Ranked Worker audio-stream URLs for parallel probing. The resolver races
+   * the first few so a single blocked hostname or bot-checked colo adds no
+   * wait before the next proxy answers.
+   */
+  ytStreamCandidates(videoId, limit = 3) {
+    const id = String(videoId || '').trim();
+    if (!/^[A-Za-z0-9_-]{11}$/.test(id)) throw new Error('некорректный YouTube id');
+    const bases = [];
+    const add = (value) => {
+      const base = String(value || '').trim().replace(/\/+$/, '');
+      if (!isHttpBase(base) || bases.includes(base)) return;
+      bases.push(base);
+    };
+    add(this.activeBase);
+    for (const base of this.rankedBases()) add(base);
+    return bases.slice(0, Math.max(1, limit)).map((base) => ({
+      url: `${base}/yt/stream?id=${encodeURIComponent(id)}`,
+      protocol: 'http',
+      alt: 'proxy-stream',
+      ytKind: 'worker',
+    }));
+  }
+
+  /**
    * HLS audio generated by the proxy Worker from YouTube's fMP4 DASH stream.
    * The Worker parses the stream's sidx index and serves each moof/mdat
    * fragment as an HLS byte-range segment, so iOS AVPlayer can play YouTube
@@ -517,13 +1071,11 @@ export class Api {
     const bases = [];
     const add = (value) => {
       const base = String(value || '').trim().replace(/\/+$/, '');
-      if (!/^https?:\/\//i.test(base)) return;
-      if (!bases.includes(base)) bases.push(base);
+      if (!isHttpBase(base) || bases.includes(base)) return;
+      bases.push(base);
     };
     add(this.activeBase);
-    add(this.getConfiguredProxy());
-    for (const url of PROXY_URLS) add(url);
-    add(PROXY_URL);
+    for (const base of this.rankedBases()) add(base);
     return bases.map((base) => ({
       url: `${base}/yt/hls?id=${encodeURIComponent(id)}`,
       protocol: 'hls',

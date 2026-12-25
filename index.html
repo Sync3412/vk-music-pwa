@@ -90,12 +90,16 @@
 
         <div class="card">
           <h2>Прокси</h2>
-          <p class="hint">Адрес Cloudflare Worker. Пусто — локальный сервер <code>/api</code>.</p>
+          <p class="hint">Пул Cloudflare Worker/Pages: приложение в фоне проверяет все адреса и само выбирает самый быстрый для поиска, SoundCloud и YouTube. Поле ниже — ручной приоритет; пусто — только пул.</p>
           <div class="row">
             <input id="proxyInput" type="url" placeholder="https://vkmu-proxy.xxx.workers.dev" autocapitalize="off" autocomplete="off" spellcheck="false" />
             <button id="proxySave" class="btn primary" type="button">Сохранить</button>
           </div>
+          <div class="row wrap" style="margin-top:8px">
+            <button id="proxyTest" class="btn" type="button">Проверить прокси сейчас</button>
+          </div>
           <div id="proxyState" class="status"></div>
+          <pre id="proxyFleet" class="log" hidden></pre>
         </div>
 
         <div class="card">

@@ -52,6 +52,15 @@ function diagMeta() {
       typeof matchMedia === 'function' && matchMedia('(display-mode: standalone)').matches ? 'pwa' : 'browser',
     proxy: state.config.proxy || 'default',
     proxyActive: api.activeBase || 'unknown',
+    proxyFleet: api.proxySummary
+      ? {
+          tested: api.proxySummary.tested,
+          alive: api.proxySummary.alive,
+          best: api.proxySummary.best,
+          deepOk: api.proxySummary.deepOk,
+          deepTested: api.proxySummary.deepTested,
+        }
+      : api.probeBases().length,
     mode: player.mode || '',
     playing: currentTrack ? currentTrack.id : '',
     userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
@@ -2262,21 +2271,97 @@ async function checkHealth() {
   try {
     await api.health();
     setNet(true);
-    st.textContent = `Прокси отвечает: ${api.base()}`;
+    const summary = api.proxySummary;
+    st.textContent = `Прокси отвечает: ${api.base()}${summary ? ` · сеть ${summary.alive}/${summary.tested}` : ''}`;
     st.className = 'status ok';
+    renderProxyFleet();
     return true;
   } catch (e) {
     setNet(false);
     st.textContent = `Прокси недоступен: ${e.message}`;
     st.className = 'status err';
+    renderProxyFleet();
     return false;
+  }
+}
+
+function onProxyProbe(summary) {
+  if (!summary) return;
+  renderProxyFleet();
+  const st = $('proxyState');
+  if (st && summary.best) {
+    st.textContent = `Прокси отвечает: ${summary.best} · сеть ${summary.alive}/${summary.tested}`;
+    st.className = 'status ok';
+    setNet(true);
+  }
+}
+
+function renderProxyFleet() {
+  const box = $('proxyFleet');
+  if (!box) return;
+  const list = api.fleetStatus();
+  if (!list.length) {
+    box.hidden = true;
+    return;
+  }
+  box.hidden = false;
+  const lines = [];
+  const summary = api.proxySummary;
+  if (summary) {
+    lines.push(
+      `Тест: ${new Date(summary.at).toLocaleTimeString('ru-RU')} · отвечают ${summary.alive}/${summary.tested} · поток OK ${summary.deepOk}/${summary.deepTested}`
+    );
+  }
+  for (const item of list.slice(0, 8)) {
+    let host = item.base;
+    try {
+      host = new URL(item.base).host;
+    } catch {
+      // keep raw base
+    }
+    const latency = item.healthMs != null ? `${Math.round(item.healthMs)} мс` : '—';
+    const health = item.healthOk === true ? 'ok' : item.healthOk === false ? 'down' : '?';
+    const flags = [];
+    if (item.scOk === true) flags.push('SC ok');
+    else if (item.scOk === false) flags.push('SC fail');
+    if (item.ytOk === true) flags.push('YT ok');
+    else if (item.ytOk === false) flags.push('YT fail');
+    lines.push(`${host}  ${health}  ${latency}${flags.length ? '  ' + flags.join(' · ') : ''}`);
+  }
+  const aliveTotal = list.filter((item) => item.healthOk === true).length;
+  if (aliveTotal > 8) lines.push(`… ещё ${aliveTotal - 8} живых из ${list.length}`);
+  box.textContent = lines.join('\n');
+}
+
+async function runProxyTest() {
+  const st = $('proxyState');
+  const total = api.probeBases().length;
+  st.textContent = `Проверяю прокси (${total})…`;
+  st.className = 'status';
+  try {
+    const summary = await api.probeFleet();
+    if (summary.best) {
+      st.textContent = `Лучший прокси: ${summary.best} · отвечают ${summary.alive}/${summary.tested}`;
+      st.className = 'status ok';
+      setNet(true);
+    } else {
+      st.textContent = `Нет живых прокси (проверено ${summary.tested})`;
+      st.className = 'status err';
+    }
+    renderProxyFleet();
+    toast(summary.best ? `Прокси: отвечают ${summary.alive}/${summary.tested}` : 'Прокси не отвечают', 1800);
+  } catch (e) {
+    st.textContent = `Тест прокси не удался: ${e && e.message ? e.message : e}`;
+    st.className = 'status err';
   }
 }
 
 function saveProxy() {
   state.config.proxy = $('proxyInput').value.trim().replace(/\/+$/, '');
   persist();
+  api.clearActive();
   checkHealth();
+  api.probeFleet().then(onProxyProbe).catch(() => {});
 }
 
 /* --- Yandex --- */
@@ -2824,6 +2909,8 @@ function wireEvents() {
 
   // settings
   $('proxySave').addEventListener('click', saveProxy);
+  const proxyTestBtn = $('proxyTest');
+  if (proxyTestBtn) proxyTestBtn.addEventListener('click', runProxyTest);
   $('quickLogsBtn').addEventListener('click', copyLogs);
   $('copyLogsBtn').addEventListener('click', copyLogs);
   $('refreshLogsBtn').addEventListener('click', () => {
@@ -2856,7 +2943,13 @@ function wireEvents() {
     location.reload();
   });
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible') syncPlayBtn();
+    if (document.visibilityState === 'visible') {
+      syncPlayBtn();
+      if (api.probeStale(60000)) api.probeFleet().then(onProxyProbe).catch(() => {});
+    }
+  });
+  window.addEventListener('online', () => {
+    if (api.probeStale(30000)) api.probeFleet().then(onProxyProbe).catch(() => {});
   });
 }
 
@@ -2874,7 +2967,9 @@ function init() {
   syncPlayBtn();
   setTab('search');
   renderFavorites();
+  renderProxyFleet();
   checkHealth();
+  api.startProxyWatch({ onUpdate: onProxyProbe });
   buildWavePreview();
   if (vkHasCookies() && !state.playlists.some((p) => p && p.source === 'vk')) {
     setTimeout(() => runVkImport(), 800);
