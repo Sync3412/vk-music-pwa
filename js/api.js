@@ -863,7 +863,7 @@ export class Api {
    */
   async request(
     path,
-    { method = 'GET', body, headers = {}, allowError = false, timeoutMs = 20000, hedge = true } = {}
+    { method = 'GET', body, headers = {}, allowError = false, timeoutMs = 20000, hedge = true, bases: forcedBases = null } = {}
   ) {
     if (!this.activeBase && this._pendingHealth) {
       try {
@@ -873,9 +873,18 @@ export class Api {
       }
     }
     const bases = [];
-    if (this.activeBase) bases.push(this.activeBase);
-    for (const b of this.rankedBases()) if (!bases.includes(b)) bases.push(b);
-    for (const b of this.candidates()) if (!bases.includes(b)) bases.push(b);
+    if (Array.isArray(forcedBases) && forcedBases.length) {
+      // Endpoints that only exist on the primary deployment (e.g. /vklogin/*)
+      // must not be sent to an older fleet worker that answers 404 with JSON.
+      for (const value of forcedBases) {
+        const base = String(value || '').trim().replace(/\/+$/, '');
+        if (base && !bases.includes(base)) bases.push(base);
+      }
+    } else {
+      if (this.activeBase) bases.push(this.activeBase);
+      for (const b of this.rankedBases()) if (!bases.includes(b)) bases.push(b);
+      for (const b of this.candidates()) if (!bases.includes(b)) bases.push(b);
+    }
     const route = String(path).split('?')[0];
     const canHedge = hedge && (method === 'GET' || method === 'HEAD') && bases.length > 1;
     const maxActive = canHedge ? Math.min(PROXY_MAX_HEDGE, bases.length) : 1;
@@ -1468,9 +1477,23 @@ export class Api {
     return data;
   }
 
+  vkLoginBases() {
+    const list = [];
+    const add = (value) => {
+      const base = String(value || '').trim().replace(/\/+$/, '');
+      if (base && !list.includes(base)) list.push(base);
+    };
+    add(PROXY_URL);
+    add('https://vkmu-proxy-ru1.vkmu-proxy-ru1.workers.dev');
+    add(this.configuredBase());
+    add(this.activeBase);
+    return list;
+  }
+
   async vkLoginStart(login, state = '', opts = {}) {
     return this.request('/vklogin/start', {
       method: 'POST',
+      bases: this.vkLoginBases(),
       body: { login, state, successToken: opts.successToken || '', remixstlid: opts.remixstlid || '' },
     });
   }
@@ -1478,6 +1501,7 @@ export class Api {
   async vkLoginOtp(state, code, opts = {}) {
     return this.request('/vklogin/otp', {
       method: 'POST',
+      bases: this.vkLoginBases(),
       body: { state, code, successToken: opts.successToken || '', remixstlid: opts.remixstlid || '' },
     });
   }
@@ -1485,6 +1509,7 @@ export class Api {
   async vkLoginPassword(state, password, opts = {}) {
     return this.request('/vklogin/password', {
       method: 'POST',
+      bases: this.vkLoginBases(),
       body: { state, password, successToken: opts.successToken || '', remixstlid: opts.remixstlid || '' },
     });
   }
