@@ -545,7 +545,7 @@ export class Api {
         results.push(await probeHealth(bases[index]));
       }
     };
-    await Promise.all(Array.from({ length: Math.min(6, bases.length) }, () => worker()));
+    await Promise.all(Array.from({ length: Math.min(8, bases.length) }, () => worker()));
     results.sort((a, b) => bases.indexOf(a.base) - bases.indexOf(b.base));
 
     let aliveHealth = results.filter((r) => r.ok).length;

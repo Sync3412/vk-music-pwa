@@ -48,7 +48,13 @@ function installMemoryStorage() {
   assert.notEqual(PROXY_URLS[1], PROXY_URL);
   assert.ok(PROXY_URLS.includes('https://vkmu-proxy-ru1.vkmu-proxy-ru1.workers.dev'));
   assert.ok(PROXY_FLEET.includes('https://vkmu-proxy-alt12.vkmu-proxy-ru1.workers.dev'));
-  assert.equal(PROXY_FLEET.length, 21);
+  assert.ok(PROXY_FLEET.includes('https://wk01.vkmu-proxy-ru1.workers.dev'));
+  assert.ok(PROXY_FLEET.includes('https://wk20.vkmu-proxy-ru1.workers.dev'));
+  assert.ok(PROXY_FLEET.includes('https://m1x7q.pages.dev'));
+  assert.ok(PROXY_FLEET.includes('https://n6x4k.pages.dev'));
+  assert.equal(PROXY_FLEET.length, 53);
+  const neutral = PROXY_FLEET.filter((b) => !/proxy/i.test(b));
+  assert.ok(neutral.length >= 12, 'at least 12 fleet hosts avoid the word proxy');
 }
 
 // Background probeFleet: health sweep all origins, deep-test top candidates,
