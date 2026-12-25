@@ -20,6 +20,17 @@ import {
   progressLabel,
 } from './download.js';
 import * as Offline from './offline.js';
+import {
+  normalizeRepeat,
+  nextRepeatMode,
+  repeatModeLabel,
+  repeatModeTitle,
+  enableShuffle,
+  disableShuffle,
+  queueRemoveAt,
+  queuePlayNext,
+  stepQueueIndex,
+} from './queue.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) =>
@@ -321,6 +332,7 @@ function syncPlayBtn() {
     npPlay.innerHTML = html;
     npPlay.setAttribute('aria-label', loading ? 'Загрузка' : player.paused ? 'Играть' : 'Пауза');
   }
+  refreshHomeIfVisible();
 }
 
 function setRangePct(el, pct) {
@@ -425,6 +437,7 @@ function updatePlayerBarBadge(track, isLoading = false) {
 }
 
 function updateNowPlayingUI() {
+  updatePlaybackModeButtons();
   if (!currentTrack) {
     const npBadges = $('npBadges');
     if (npBadges) npBadges.innerHTML = '';
@@ -435,6 +448,8 @@ function updateNowPlayingUI() {
       barBadge.className = 'src-pill';
     }
     if (!$('npSheet').hidden) closeNowPlaying();
+    refreshQueueSheet();
+    refreshHomeIfVisible();
     return;
   }
   const npCover = currentTrack.cover ? `url("${cssUrl(currentTrack.cover)}")` : '';
@@ -470,6 +485,352 @@ function updateNowPlayingUI() {
   }
   renderDownloadButton();
   refreshRowBadges();
+  refreshQueueSheet();
+  refreshHomeIfVisible();
+}
+
+function tracksCountLabel(n) {
+  const count = Math.max(0, Number(n) || 0);
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${count} трек`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${count} трека`;
+  return `${count} треков`;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Playback modes: repeat / shuffle + queue sheet                     */
+/* ------------------------------------------------------------------ */
+function repeatMode() {
+  return normalizeRepeat(state.config.repeat);
+}
+
+function shuffleEnabled() {
+  return !!state.config.shuffle;
+}
+
+/** Build a playback queue; shuffle state is applied to the whole selection. */
+function makeQueue(tracks, index, extra = {}) {
+  const list = Array.isArray(tracks) ? tracks.slice() : [];
+  const at = list.length ? Math.max(0, Math.min(list.length - 1, Number(index) || 0)) : -1;
+  let q = { tracks: list, index: at, ...extra };
+  if (shuffleEnabled() && list.length > 1) q = enableShuffle(q);
+  return q;
+}
+
+function updatePlaybackModeButtons() {
+  const shuffle = shuffleEnabled();
+  const repeat = repeatMode();
+  document.querySelectorAll('[data-playmode="shuffle"]').forEach((btn) => {
+    btn.classList.toggle('active', shuffle);
+    btn.setAttribute('aria-pressed', shuffle ? 'true' : 'false');
+    btn.setAttribute('aria-label', shuffle ? 'Перемешивание включено' : 'Перемешивание выключено');
+    btn.title = shuffle ? 'Перемешивание включено' : 'Перемешивание выключено';
+    const label = btn.querySelector('[data-shuffle-label]');
+    if (label) label.textContent = shuffle ? 'Перемешивание: вкл' : 'Перемешать';
+  });
+  document.querySelectorAll('[data-playmode="repeat"]').forEach((btn) => {
+    btn.classList.toggle('active', repeat !== 'off');
+    btn.classList.toggle('one', repeat === 'one');
+    btn.setAttribute('aria-pressed', repeat !== 'off' ? 'true' : 'false');
+    btn.setAttribute('aria-label', repeatModeTitle(repeat));
+    btn.title = repeatModeTitle(repeat);
+    const label = btn.querySelector('[data-repeat-label]');
+    if (label) label.textContent = repeatModeLabel(repeat);
+  });
+}
+
+function toggleShuffle() {
+  const next = !shuffleEnabled();
+  state.config.shuffle = next;
+  persist();
+  if (queue.tracks.length) {
+    queue = next ? enableShuffle(queue) : disableShuffle(queue);
+    if (queue.kind === 'wave') {
+      waveQueue = queue.tracks;
+      renderWave();
+    }
+    prefetchNext();
+    highlightCurrent();
+  }
+  updatePlaybackModeButtons();
+  refreshQueueSheet();
+  toast(`Перемешивание: ${next ? 'вкл' : 'выкл'}`, 1500);
+  trace('queue', 'shuffle', { on: next, kind: queue.kind, count: queue.tracks.length });
+}
+
+function cycleRepeat() {
+  state.config.repeat = nextRepeatMode(state.config.repeat);
+  persist();
+  updatePlaybackModeButtons();
+  refreshQueueSheet();
+  toast(repeatModeLabel(state.config.repeat), 1500);
+  trace('queue', 'repeat', { mode: state.config.repeat });
+}
+
+const QUEUE_KIND_LABELS = {
+  wave: 'Волна',
+  playlist: 'Плейлист',
+  search: 'Поиск',
+  offline: 'Скачанные',
+  recent: 'Недавнее',
+  home: 'Главная',
+};
+
+function queueKindTitle(kind) {
+  return QUEUE_KIND_LABELS[kind] || 'Очередь';
+}
+
+let queueSheetScrollPending = false;
+
+function queueRowHtml(track, idx) {
+  // After removing the currently playing track from the queue, playback keeps
+  // going until the track ends while queue.index already points one slot back.
+  // Highlight by the live track id so the sheet does not mark the wrong row.
+  const cur = currentTrack ? track.id === currentTrack.id : idx === queue.index;
+  const played = queue.index >= 0 && idx < queue.index;
+  const nextAlready = idx === queue.index + 1;
+  const dur = (track.durationMs || 0) / 1000;
+  const nextBtn = cur
+    ? '<span class="queue-now-tag">играет</span>'
+    : `<button class="queue-act" type="button" data-qact="next" data-qidx="${idx}" aria-label="Играть следующим" title="${nextAlready ? 'Уже следующий' : 'Играть следующим'}"${nextAlready ? ' disabled' : ''}><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h11v2H3zm0 5h11v2H3zm0 5h7v2H3zm11-2 6 4-6 4v-8z"/></svg></button>`;
+  return `<div class="queue-row${cur ? ' current' : ''}${played ? ' played' : ''}" data-qidx="${idx}" data-track-id="${esc(track.id)}">
+    <span class="queue-index">${cur ? '\u266A' : idx + 1}</span>
+    ${coverHtml(track.cover)}
+    <div class="queue-meta">
+      <div class="t-title">${esc(track.title || 'Без названия')}</div>
+      <div class="t-sub">${esc(track.artist || '')}${dur > 0 ? ` · ${fmtTime(dur)}` : ''}</div>
+    </div>
+    ${nextBtn}
+    <button class="queue-act del" type="button" data-qact="remove" data-qidx="${idx}" aria-label="Убрать из очереди" title="Убрать из очереди"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2zM6 9h12l-1 12H7L6 9zm4 2h1.5v8H10zm3 0h1.5v8H13z"/></svg></button>
+  </div>`;
+}
+
+function renderQueueSheet() {
+  const sheet = $('queueSheet');
+  const listEl = $('queueList');
+  if (!sheet || !listEl) return;
+  updatePlaybackModeButtons();
+  const count = $('queueCount');
+  if (count) count.textContent = queue.tracks.length ? tracksCountLabel(queue.tracks.length) : '';
+  const prevScroll = listEl.scrollTop;
+  if (!queue.tracks.length) {
+    listEl.innerHTML =
+      '<div class="empty">Очередь пуста.<br>Включи трек или волну — следующие треки появятся здесь.</div>';
+    queueSheetScrollPending = false;
+    return;
+  }
+  listEl.innerHTML = queue.tracks.map((t, i) => (t && t.id ? queueRowHtml(t, i) : '')).join('');
+  if (queueSheetScrollPending) {
+    queueSheetScrollPending = false;
+    const cur = listEl.querySelector('.queue-row.current');
+    if (cur && typeof cur.scrollIntoView === 'function') cur.scrollIntoView({ block: 'center' });
+  } else {
+    listEl.scrollTop = prevScroll;
+  }
+}
+
+function refreshQueueSheet() {
+  const sheet = $('queueSheet');
+  if (sheet && !sheet.hidden) renderQueueSheet();
+}
+
+function openQueueSheet() {
+  const sheet = $('queueSheet');
+  if (!sheet) return;
+  sheet.hidden = false;
+  document.body.classList.add('queue-open');
+  queueSheetScrollPending = true;
+  renderQueueSheet();
+  trace('queue', 'open', { kind: queue.kind, count: queue.tracks.length });
+}
+
+function closeQueueSheet() {
+  const sheet = $('queueSheet');
+  if (!sheet) return;
+  sheet.hidden = true;
+  document.body.classList.remove('queue-open');
+  queueSheetScrollPending = false;
+}
+
+function removeQueueItem(idx) {
+  const track = queue.tracks[idx];
+  if (!track) return;
+  const wasCurrent = idx === queue.index;
+  queue = queueRemoveAt(queue, idx);
+  if (queue.kind === 'wave') waveQueue = queue.tracks;
+  prefetchDrop(track.id);
+  prefetchNext();
+  highlightCurrent();
+  if (queue.kind === 'wave') renderWave();
+  refreshQueueSheet();
+  refreshHomeIfVisible();
+  toast(track.title ? `Убрано из очереди: ${track.title}` : 'Убрано из очереди', 1500);
+  trace('queue', 'remove', { track: track.id, wasCurrent, left: queue.tracks.length });
+}
+
+function playQueueItemNext(idx) {
+  const track = queue.tracks[idx];
+  if (!track) return;
+  if (currentTrack && track.id === currentTrack.id) {
+    toast('Этот трек уже играет', 1400);
+    return;
+  }
+  if (idx === queue.index + 1) {
+    toast('Уже следующий', 1400);
+    return;
+  }
+  queue = queuePlayNext(queue, track);
+  if (queue.kind === 'wave') waveQueue = queue.tracks;
+  prefetchNext();
+  if (queue.kind === 'wave') renderWave();
+  refreshQueueSheet();
+  const label = track.artist ? `${track.artist} — ${track.title || 'трек'}` : track.title || 'трек';
+  toast(`Следующим: ${label}`, 1700);
+  trace('queue', 'play-next', { track: track.id, index: queue.index + 1 });
+}
+
+/* ------------------------------------------------------------------ */
+/*  Home: continue listening + quick mixes                             */
+/* ------------------------------------------------------------------ */
+function playRecentAt(idx) {
+  const tracks = Store.historyTracks(state, 30);
+  if (!tracks[idx]) return;
+  queue = makeQueue(tracks, idx, { kind: 'recent' });
+  playQueue(queue.index, { userGesture: true });
+}
+
+function playHomePlaylist(id) {
+  if (!id) return;
+  if (id === '_fav') {
+    playFavoritesAt(0);
+    return;
+  }
+  const pl = getPlaylist(id);
+  if (!pl) return;
+  const tracks = playlistTracks(pl);
+  if (!tracks.length) {
+    toast('В плейлисте нет треков', 1600);
+    return;
+  }
+  queue = makeQueue(tracks, 0, { kind: 'playlist', playlistId: id });
+  playQueue(queue.index, { userGesture: true });
+  trace('home', 'play-playlist', { playlist: id, count: tracks.length });
+}
+
+function handleHomeContinue() {
+  if (currentTrack) {
+    togglePlayback();
+    return;
+  }
+  const recent = Store.historyTracks(state, 30);
+  if (recent.length) playRecentAt(0);
+  else toast('Пока нечего продолжать — включи волну или найди трек', 2000);
+}
+
+function renderHome() {
+  const root = $('homeRoot');
+  if (!root) return;
+  const recent = Store.historyTracks(state, 30);
+  const favs = Store.favoriteTracks(state);
+  const playlists = (state.playlists || []).filter((p) => p && p.id && p.id !== '_fav');
+  const now = currentTrack || recent[0] || null;
+  const isCurrent = !!(currentTrack && now && currentTrack.id === now.id);
+  const playing = isCurrent && !player.paused;
+
+  let continueSection;
+  if (now) {
+    const action = !isCurrent ? 'Включить' : loading ? 'Загрузка…' : playing ? 'Пауза' : 'Продолжить';
+    const actionIcon = isCurrent && playing ? '\u23F8' : '\u25B6';
+    continueSection = `<button type="button" class="home-continue" data-act="homeContinue" aria-label="${esc(action)}: ${esc(now.title || 'трек')}">
+      ${coverHtml(now.cover, 'home-continue-cover')}
+      <span class="home-continue-meta">
+        <span class="home-eyebrow">Продолжить слушать</span>
+        <span class="home-continue-title">${esc(now.title || 'Без названия')}</span>
+        <span class="home-continue-artist">${esc(now.artist || '')}</span>
+      </span>
+      <span class="home-continue-btn">${actionIcon} ${esc(action)}</span>
+    </button>`;
+  } else {
+    continueSection = `<div class="home-continue is-empty">
+      <span class="home-continue-meta">
+        <span class="home-eyebrow">Продолжить слушать</span>
+        <span class="home-continue-title">Пока тишина</span>
+        <span class="home-continue-artist">Найди трек во вкладке «Поиск» или включи волну — последнее появится здесь.</span>
+      </span>
+    </div>`;
+  }
+
+  const queueLink = queue.tracks.length
+    ? `<button type="button" class="home-queue-link" data-act="homeQueue"><span>Очередь · ${esc(queueKindTitle(queue.kind))}</span><span>${esc(tracksCountLabel(queue.tracks.length))} \u2192</span></button>`
+    : '';
+
+  const waveCount = queue.kind === 'wave' && queue.tracks.length ? queue.tracks.length : waveQueue.length;
+  const mixes = `<div class="section-title">Быстрые миксы</div>
+    <div class="home-mixes">
+      <button type="button" class="mix-tile mix-wave" data-act="homeWave">
+        <span class="mix-kicker">Персональная подборка</span>
+        <span class="mix-title">Моя волна</span>
+        <span class="mix-sub">${waveCount ? `Бесконечный поток · ${esc(tracksCountLabel(waveCount))}` : 'Избранное, история и новые находки'}</span>
+      </button>
+      <button type="button" class="mix-tile mix-fav" data-act="homeFavorites"${favs.length ? '' : ' disabled'}>
+        <span class="mix-title">\u2665 Избранное</span>
+        <span class="mix-sub">${favs.length ? esc(tracksCountLabel(favs.length)) : 'Пока пусто'}</span>
+      </button>
+      <button type="button" class="mix-tile mix-recent" data-act="homeRecent"${recent.length ? '' : ' disabled'}>
+        <span class="mix-title">Недавнее</span>
+        <span class="mix-sub">${recent.length ? esc(tracksCountLabel(recent.length)) : 'Ещё ничего не играло'}</span>
+      </button>
+    </div>`;
+
+  const recentList = recent.length
+    ? `<div class="section-head">
+        <div>
+          <div class="section-title">Недавнее</div>
+          <div class="section-sub">Тап — слушать заново</div>
+        </div>
+      </div>
+      <div class="list" id="homeRecentList">${recent
+        .slice(0, 6)
+        .map((t, i) => rowHtml(t, i))
+        .join('')}</div>`
+    : '';
+
+  const playlistSection = playlists.length
+    ? `<div class="section-head">
+        <div>
+          <div class="section-title">Плейлисты</div>
+          <div class="section-sub">Тап — играть</div>
+        </div>
+        ${playlists.length > 6 ? '<button class="btn ghost" type="button" data-act="homeAllPlaylists">Все</button>' : ''}
+      </div>
+      <div class="playlist-grid">
+        ${playlists
+          .slice(0, 6)
+          .map((p) => {
+            const tracks = playlistTracks(p);
+            const cover = p.cover || tracks[0]?.cover || '';
+            const src = p.source === 'yandex' ? ' · Яндекс' : p.source === 'vk' ? ' · VK' : '';
+            return `<button type="button" class="playlist-card" data-act="homePlaylist" data-playlist="${esc(p.id)}">
+              <div class="playlist-cover-wrap">
+                ${coverHtml(cover, 'playlist-cover')}
+                <span class="playlist-play" aria-hidden="true">\u25B6</span>
+              </div>
+              <div class="t-title">${esc(p.title)}</div>
+              <div class="t-sub">${esc(tracksCountLabel(tracks.length))}${src}</div>
+            </button>`;
+          })
+          .join('')}
+      </div>`
+    : `<div class="section-title">Плейлисты</div>
+      <div class="empty">Импортированные плейлисты появятся здесь.<br>Подключи VK или Яндекс в «Настройках».</div>`;
+
+  root.innerHTML = `<div class="home-continue-wrap">${continueSection}${queueLink}</div>${mixes}${recentList}${playlistSection}`;
+}
+
+function refreshHomeIfVisible() {
+  const view = $('view-home');
+  if (view && !view.hidden) renderHome();
 }
 
 function isDownloaded(id) {
@@ -580,8 +941,8 @@ function renderDownloads() {
 function playDownloadsAt(idx) {
   const tracks = offlineTrackList();
   if (!tracks[idx]) return;
-  queue = { tracks: tracks.slice(), index: idx, kind: 'offline', playlistId: '_offline' };
-  playQueue(idx, { userGesture: true });
+  queue = makeQueue(tracks, idx, { kind: 'offline', playlistId: '_offline' });
+  playQueue(queue.index, { userGesture: true });
 }
 
 async function removeDownloadedTrack(track) {
@@ -622,6 +983,9 @@ async function removeDownloadedTrack(track) {
     const qi = queue.tracks.findIndex((t) => t && String(t.id) === id);
     if (qi >= 0) {
       queue.tracks.splice(qi, 1);
+      if (Array.isArray(queue.unshuffled)) {
+        queue.unshuffled = queue.unshuffled.filter((t) => !t || String(t.id) !== id);
+      }
       if (qi < queue.index) queue.index--;
       if (queue.index >= queue.tracks.length) queue.index = queue.tracks.length - 1;
       if (!queue.tracks.length) queue = { tracks: [], index: -1, kind: 'search' };
@@ -630,6 +994,7 @@ async function removeDownloadedTrack(track) {
   renderDownloads();
   refreshRowBadges();
   highlightCurrent();
+  refreshQueueSheet();
   if (currentTrack) updateNowPlayingUI();
   toast('Удалено с устройства', 1800);
   trace('offline', 'deleted', { track: id });
@@ -1902,6 +2267,7 @@ async function playQueue(index, { userGesture = false } = {}) {
   st.plays = (st.plays || 0) + 1;
   st.lastPlayedAt = Date.now();
   state.waveStats[track.id] = st;
+  Store.pushHistory(state, track, st.lastPlayedAt);
   persist();
 
   const ready = prefetchTake(track.id);
@@ -1987,37 +2353,45 @@ async function onTrackEnded() {
     Store.bumpStats(state, currentTrack.id, 'completions');
     persist();
   }
-  await advance(1, true);
+  if (repeatMode() === 'one' && currentTrack) {
+    trace('playback', 'repeat-one', { track: currentTrack.id });
+    player.seek(0);
+    player.play();
+    return;
+  }
+  await advance(1);
 }
 
-async function advance(delta, fromEnded) {
+async function advance(delta) {
   if (!queue.tracks.length) return;
-  let next = queue.index + delta;
-  if (next >= queue.tracks.length) {
-    if (queue.kind === 'wave') {
-      // ensureWaveQueue appends the local batch synchronously before its
-      // network top-up; when that batch already covers `next`, start playback
-      // without awaiting the network so a hidden tab does not stall here.
-      const extend = ensureWaveQueue(true);
-      if (next < queue.tracks.length) {
-        extend.catch(() => {});
-      } else {
-        await extend;
-        next = queue.index + delta;
-      }
-    }
-    if (next >= queue.tracks.length) {
-      player.stop();
-      currentTrack = null;
-      $('pTitle').textContent = 'Очередь закончилась';
-      $('pArtist').textContent = 'Выбери трек';
-      syncPlayBtn();
-      updateNowPlayingUI();
-      return;
+  if (delta > 0 && queue.kind === 'wave' && queue.index + delta >= queue.tracks.length) {
+    // ensureWaveQueue appends the local batch synchronously before its
+    // network top-up; when that batch already covers `next`, start playback
+    // without awaiting the network so a hidden tab does not stall here.
+    const extend = ensureWaveQueue(true);
+    if (queue.index + delta < queue.tracks.length) {
+      extend.catch(() => {});
+    } else {
+      await extend;
     }
   }
+  const next = stepQueueIndex({
+    index: queue.index,
+    length: queue.tracks.length,
+    delta,
+    repeat: repeatMode(),
+  });
   if (next < 0) {
-    player.seek(0);
+    if (delta < 0) {
+      player.seek(0);
+      return;
+    }
+    player.stop();
+    currentTrack = null;
+    $('pTitle').textContent = 'Очередь закончилась';
+    $('pArtist').textContent = 'Выбери трек';
+    syncPlayBtn();
+    updateNowPlayingUI();
     return;
   }
   // Start the next track first, without an await in front of it: on a
@@ -2031,7 +2405,7 @@ async function advance(delta, fromEnded) {
 
 function manualNext() {
   markSkipIfEarly();
-  advance(1, false);
+  advance(1);
 }
 
 function manualPrev() {
@@ -2039,7 +2413,7 @@ function manualPrev() {
     player.seek(0);
     return;
   }
-  advance(-1, false);
+  advance(-1);
 }
 
 /* ------------------------------------------------------------------ */
@@ -2643,7 +3017,7 @@ function renderWave() {
   }
   $('waveList').innerHTML = list
     .map((t, i) => {
-      const cur = queue.kind === 'wave' && !!currentTrack && i === queue.index;
+      const cur = queue.kind === 'wave' && !!currentTrack && t.id === currentTrack.id;
       return rowHtml(t, i, { current: cur, durationSec: (t.durationMs || 0) / 1000, dislike: true });
     })
     .join('');
@@ -2818,7 +3192,7 @@ async function dislikeTrack(track, { silent = false } = {}) {
   if (wasCurrentWave) {
     // Skip first so the wave keeps playing; advance() recalibrates the future
     // using the dislike that was just recorded.
-    await advance(1, false);
+    await advance(1);
     const qi = queue.tracks.findIndex((t) => t && t.id === id);
     if (qi >= 0) {
       queue.tracks.splice(qi, 1);
@@ -3030,9 +3404,8 @@ function onSearchInput() {
 
 function playFromSearch(idx) {
   if (!searchResults[idx]) return;
-  const start = idx;
-  queue = { tracks: searchResults.slice(0, 60), index: start, kind: 'search' };
-  playQueue(start, { userGesture: true });
+  queue = makeQueue(searchResults.slice(0, 60), idx, { kind: 'search' });
+  playQueue(queue.index, { userGesture: true });
 }
 
 /* ------------------------------------------------------------------ */
@@ -3103,8 +3476,8 @@ function renderFavorites() {
 function playFavoritesAt(idx) {
   const tracks = Store.favoriteTracks(state);
   if (!tracks[idx]) return;
-  queue = { tracks: tracks.slice(), index: idx, kind: 'playlist', playlistId: '_fav' };
-  playQueue(idx, { userGesture: true });
+  queue = makeQueue(tracks, idx, { kind: 'playlist', playlistId: '_fav' });
+  playQueue(queue.index, { userGesture: true });
 }
 
 function renderCatalog() {
@@ -3190,8 +3563,8 @@ function openPlaylist(id) {
 
 function playCatalogAt(idx) {
   if (!catalogTracks[idx]) return;
-  queue = { tracks: catalogTracks.slice(), index: idx, kind: 'playlist', playlistId: catalogView.playlistId };
-  playQueue(idx, { userGesture: true });
+  queue = makeQueue(catalogTracks, idx, { kind: 'playlist', playlistId: catalogView.playlistId });
+  playQueue(queue.index, { userGesture: true });
 }
 
 /* ------------------------------------------------------------------ */
@@ -3209,6 +3582,7 @@ function toggleFavTrack(track, { silent = false } = {}) {
   renderWave();
   if (queue.kind !== 'wave') buildWavePreview();
   else if (currentTrack) rebalanceWaveFuture();
+  refreshHomeIfVisible();
   if (currentTrack) {
     updateNowPlayingUI();
     if (currentTrack.id === track.id) setMediaMeta(currentTrack);
@@ -3265,6 +3639,8 @@ function refreshLibraryViews() {
   if (queue.kind !== 'wave') buildWavePreview();
   renderWave();
   highlightCurrent();
+  refreshHomeIfVisible();
+  refreshQueueSheet();
 }
 
 function deleteCatalogTrack(track) {
@@ -3811,6 +4187,7 @@ function setTab(name) {
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tab === name);
   });
+  if (name === 'home') renderHome();
   if (name === 'catalog') renderCatalog();
   if (name === 'wave') renderWave();
   if (name === 'favorites') renderFavorites();
@@ -3822,6 +4199,75 @@ function setTab(name) {
 }
 
 function wireEvents() {
+  // home
+  const homeRoot = $('homeRoot');
+  if (homeRoot) {
+    homeRoot.addEventListener('click', (e) => {
+      const actEl = e.target.closest('[data-act]');
+      const row = e.target.closest('.row-item');
+      if (row) {
+        const idx = Number(row.dataset.idx);
+        const tracks = Store.historyTracks(state, 30);
+        if (actEl && actEl.dataset.act === 'fav') {
+          toggleFavTrack(tracks[idx]);
+          return;
+        }
+        playRecentAt(idx);
+        return;
+      }
+      if (!actEl) return;
+      const act = actEl.dataset.act;
+      if (act === 'homeContinue') handleHomeContinue();
+      else if (act === 'homeQueue') openQueueSheet();
+      else if (act === 'homeWave') {
+        if (queue.kind === 'wave' && currentTrack) togglePlayback();
+        else playWaveFrom(0, { userGesture: true });
+      } else if (act === 'homeFavorites') {
+        if (Store.favoriteTracks(state).length) playFavoritesAt(0);
+      } else if (act === 'homeRecent') {
+        if (Store.historyTracks(state, 30).length) playRecentAt(0);
+      } else if (act === 'homePlaylist') playHomePlaylist(actEl.dataset.playlist);
+      else if (act === 'homeAllPlaylists') setTab('catalog');
+    });
+  }
+
+  // playback mode buttons (now-playing sheet + queue sheet)
+  document.querySelectorAll('[data-playmode]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      if (btn.dataset.playmode === 'shuffle') toggleShuffle();
+      else if (btn.dataset.playmode === 'repeat') cycleRepeat();
+    });
+  });
+
+  // queue sheet
+  const queueSheet = $('queueSheet');
+  if (queueSheet) {
+    $('queueClose').addEventListener('click', closeQueueSheet);
+    $('queueBackdrop').addEventListener('click', closeQueueSheet);
+    $('queueList').addEventListener('click', (e) => {
+      const actBtn = e.target.closest('[data-qact]');
+      if (actBtn) {
+        e.stopPropagation();
+        const idx = Number(actBtn.dataset.qidx);
+        if (actBtn.dataset.qact === 'next') playQueueItemNext(idx);
+        else if (actBtn.dataset.qact === 'remove') removeQueueItem(idx);
+        return;
+      }
+      const row = e.target.closest('.queue-row');
+      if (!row) return;
+      const idx = Number(row.dataset.qidx);
+      const picked = queue.tracks[idx];
+      if (!picked) return;
+      if (currentTrack && picked.id === currentTrack.id) {
+        togglePlayback();
+        return;
+      }
+      playQueue(idx, { userGesture: true });
+    });
+  }
+  const npQueue = $('npQueue');
+  if (npQueue) npQueue.addEventListener('click', openQueueSheet);
+
   // tabs
   $('tabbar').addEventListener('click', (e) => {
     const btn = e.target.closest('.tab-btn');
@@ -4056,7 +4502,13 @@ function wireEvents() {
     toast('Источник: ' + label, 1600);
   });
   document.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !$('npSheet').hidden) closeNowPlaying();
+    if (e.key !== 'Escape') return;
+    const qs = $('queueSheet');
+    if (qs && !qs.hidden) {
+      closeQueueSheet();
+      return;
+    }
+    if (!$('npSheet').hidden) closeNowPlaying();
   });
 
   // settings
@@ -4118,8 +4570,10 @@ function init() {
   if (state.config.volume) player.setVolume(state.config.volume);
   wireEvents();
   player.setupMediaSession();
+  updatePlaybackModeButtons();
   syncPlayBtn();
-  setTab('search');
+  setTab('home');
+  renderHome();
   renderFavorites();
   loadOfflineLibrary();
   if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {

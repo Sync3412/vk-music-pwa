@@ -1,4 +1,7 @@
+import { normalizeRepeat } from './queue.js';
+
 const KEY = 'vkmu_pwa_v1';
+const HISTORY_MAX = 80;
 
 const DEFAULTS = {
   v: 1,
@@ -11,9 +14,12 @@ const DEFAULTS = {
   waveStats: {}, // trackId -> { plays, completions, skips, dislikes, lastPlayedAt }
   wavePool: {}, // trackId -> { source, addedAt } — VK/Yandex recommendations fed into the wave
   waveDisliked: [], // track ids explicitly banned from the wave ("не нравится")
+  history: [], // { id, playedAt, track } newest first; drives Home "continue / recent"
   config: {
     proxy: '',
     volume: 1,
+    repeat: 'off', // off | all | one
+    shuffle: false,
     waveMode: 'balanced', // familiar | balanced | fresh
     waveLang: 'any', // any | ru | en | other
     waveHideExplicit: false,
@@ -95,9 +101,14 @@ export function loadState() {
       waveStats: parsed.waveStats && typeof parsed.waveStats === 'object' ? parsed.waveStats : {},
       wavePool: parsed.wavePool && typeof parsed.wavePool === 'object' ? parsed.wavePool : {},
       waveDisliked: Array.isArray(parsed.waveDisliked) ? parsed.waveDisliked.filter(Boolean).map(String) : [],
+      history: Array.isArray(parsed.history)
+        ? parsed.history.filter((e) => e && e.id && e.track && typeof e.track === 'object').slice(0, HISTORY_MAX)
+        : [],
       config: {
         ...base.config,
         ...(parsed.config || {}),
+        repeat: normalizeRepeat(parsed.config && parsed.config.repeat),
+        shuffle: !!(parsed.config && parsed.config.shuffle),
         waveSources: Array.isArray(parsed.config && parsed.config.waveSources)
           ? parsed.config.waveSources.filter((s) => typeof s === 'string')
           : [],
@@ -215,6 +226,68 @@ export function setSourcePref(state, id, provider) {
   delete state.sourceMap[id];
 }
 
+const HISTORY_TRACK_FIELDS = [
+  'source',
+  'sourceKey',
+  'providerId',
+  'title',
+  'artist',
+  'album',
+  'durationMs',
+  'cover',
+  'permalink',
+];
+
+function compactHistoryTrack(track) {
+  if (!track || !track.id) return null;
+  const out = { id: String(track.id) };
+  for (const key of HISTORY_TRACK_FIELDS) {
+    if (track[key] !== undefined && track[key] !== null && track[key] !== '') out[key] = track[key];
+  }
+  return out;
+}
+
+/** Record a started track at the top of listening history (deduped by id). */
+export function pushHistory(state, track, now = Date.now()) {
+  if (!state || !track || !track.id) return;
+  const snapshot = compactHistoryTrack(track);
+  if (!snapshot) return;
+  if (!Array.isArray(state.history)) state.history = [];
+  const id = snapshot.id;
+  state.history = state.history.filter((e) => e && e.id !== id);
+  state.history.unshift({ id, playedAt: Number(now) || Date.now(), track: snapshot });
+  if (state.history.length > HISTORY_MAX) state.history.length = HISTORY_MAX;
+}
+
+/**
+ * Newest-first listening history resolved against the live catalog so edits
+ * (title/cover/source preference) show up; online history entries fall back to
+ * their stored snapshot and remain playable.
+ */
+export function historyTracks(state, limit = 50) {
+  const max = Math.max(0, Math.min(HISTORY_MAX, Number(limit) || HISTORY_MAX));
+  const out = [];
+  const seen = new Set();
+  const list = state && Array.isArray(state.history) ? state.history : [];
+  for (const entry of list) {
+    if (!entry || !entry.id || seen.has(entry.id)) continue;
+    const id = String(entry.id);
+    const live = getTrackById(state, id);
+    const snap = entry.track && entry.track.id ? entry.track : null;
+    const track = live || snap;
+    if (!track) continue;
+    seen.add(id);
+    out.push(track);
+    if (out.length >= max) break;
+  }
+  return out;
+}
+
+function dropHistory(state, id) {
+  if (!state || !Array.isArray(state.history)) return;
+  state.history = state.history.filter((e) => !e || e.id !== id);
+}
+
 export function bumpStats(state, id, field, delta = 1) {
   if (!id) return;
   const st = state.waveStats[id] || { plays: 0, completions: 0, skips: 0, dislikes: 0, lastPlayedAt: 0 };
@@ -290,6 +363,7 @@ export function deleteTrack(state, trackId) {
     if (state.waveStats) delete state.waveStats[id];
     if (state.wavePool) delete state.wavePool[id];
     if (Array.isArray(state.waveDisliked)) state.waveDisliked = state.waveDisliked.filter((x) => x !== id);
+    dropHistory(state, id);
     return true;
   }
   const existed = !!(state.catalog && state.catalog[id]);
@@ -307,6 +381,7 @@ export function deleteTrack(state, trackId) {
   if (state.waveStats) delete state.waveStats[id];
   if (state.wavePool) delete state.wavePool[id];
   if (Array.isArray(state.waveDisliked)) state.waveDisliked = state.waveDisliked.filter((x) => x !== id);
+  dropHistory(state, id);
   return existed;
 }
 
