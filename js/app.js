@@ -6,18 +6,9 @@ import { detectDevice, applyDeviceProfile, watchDeviceProfile } from './device.j
 import * as Account from './account.js';
 import { buildArtistPlaylists, artistKey } from './artists.js';
 import { Player } from './player.js';
-import { APP_VERSION, SPOTIFY_CLIENT_ID } from './config.js';
+import { APP_VERSION } from './config.js';
 import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js';
-import {
-  fetchSpotifyMeta,
-  spotifyTrackId,
-  trackFromSpotify,
-  spotifyRedirectUri,
-  startSpotifyAuth,
-  completeSpotifyAuth,
-  clearSpotifyPending,
-  importSpotifyAccount,
-} from './spotify.js';
+import { importSpotifyLinks } from './spotify.js';
 import { logEvent, getLogLines, clearLogs, buildDiagnostics } from './log.js';
 import { trackBadges, badgeText, providerLabel } from './source.js';
 import * as Yandex from './yandex.js';
@@ -3862,23 +3853,10 @@ function searchByArtist(artist) {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Spotify account import (OAuth PKCE + liked tracks + playlists)     */
+/*  Spotify tokenless link import (playlists, albums, artists, tracks) */
 /* ------------------------------------------------------------------ */
 let spRunning = false;
 let spFlash = null;
-let spAuthBusy = false;
-
-function spotifyStorage() {
-  try {
-    return window.localStorage;
-  } catch {
-    return null;
-  }
-}
-
-function spotifyClientId() {
-  return String((state.config && state.config.spotifyClientId) || SPOTIFY_CLIENT_ID || '').trim();
-}
 
 function spLog(text) {
   const pre = $('spLog');
@@ -3891,151 +3869,31 @@ function spLog(text) {
 function renderSpUI() {
   const status = $('spStatus');
   if (!status) return;
-  const connected = !!(state.config && state.config.spotifyToken);
-  const loginBtn = $('spLoginBtn');
-  const importBtn = $('spImportBtn');
-  const logoutBtn = $('spLogoutBtn');
-  if (loginBtn) {
-    loginBtn.hidden = connected;
-    loginBtn.disabled = spAuthBusy || spRunning;
+  const btn = $('spImportBtn');
+  const input = $('spLinksInput');
+  if (btn) {
+    btn.disabled = spRunning;
+    btn.textContent = spRunning ? 'Импортирую…' : 'Импортировать из Spotify';
   }
-  if (importBtn) {
-    importBtn.hidden = !connected;
-    importBtn.disabled = spRunning;
-  }
-  if (logoutBtn) {
-    logoutBtn.hidden = !connected;
-    logoutBtn.disabled = spRunning;
-  }
-  const input = $('spClientIdInput');
-  if (input && document.activeElement !== input) input.value = spotifyClientId();
-  const redirectEl = $('spRedirectUri');
-  if (redirectEl) redirectEl.textContent = spotifyRedirectUri() || '—';
-  let text = '';
+  if (input) input.disabled = spRunning;
+  let text = 'Вставь ссылки и нажми «Импортировать»';
   let cls = 'status';
   if (spRunning) {
-    text = 'Импортирую библиотеку Spotify…';
+    text = 'Импортирую ссылки Spotify…';
   } else if (spFlash) {
     text = spFlash.text;
     cls += spFlash.error ? ' err' : ' ok';
-  } else if (connected) {
-    text = `Подключён: ${state.config.spotifyName || state.config.spotifyUid || 'аккаунт'}`;
-    cls += ' ok';
-  } else {
-    text = 'Не подключён';
   }
   status.textContent = text;
   status.className = cls;
 }
 
-function cleanSpotifyUrl() {
-  try {
-    const url = new URL(window.location.href);
-    for (const key of ['code', 'state', 'error', 'error_description', 'error_reason']) {
-      url.searchParams.delete(key);
-    }
-    const qs = url.searchParams.toString();
-    const next = url.pathname + (qs ? '?' + qs : '') + url.hash;
-    window.history.replaceState(null, '', next);
-  } catch {
-    // history may be unavailable in file:// or sandboxed contexts
-  }
-}
-
-function spotifyCallbackInUrl() {
-  try {
-    const params = new URLSearchParams(window.location.search || '');
-    return params.has('code') || params.has('error') || params.has('state');
-  } catch {
-    return false;
-  }
-}
-
-async function finishSpotifyAuth(input, { manual = false } = {}) {
-  spAuthBusy = true;
-  spFlash = null;
-  renderSpUI();
-  try {
-    const tokens = await completeSpotifyAuth({ input, storage: spotifyStorage() });
-    state.config.spotifyToken = tokens.accessToken;
-    state.config.spotifyRefresh = tokens.refreshToken || state.config.spotifyRefresh || '';
-    state.config.spotifyExpiresAt = Number(tokens.expiresAt) || 0;
-    persist();
-    spFlash = { text: 'Вход выполнен — импортирую библиотеку…', error: false };
-    spLog('Spotify: вход выполнен');
-    trace('spotify', 'account-login', { manual: !!manual });
-    return true;
-  } catch (e) {
-    const msg = e && e.message ? e.message : String(e);
-    spFlash = { text: msg, error: true };
-    trace('spotify', 'account-login-failed', { error: msg.slice(0, 240) });
-    return false;
-  } finally {
-    spAuthBusy = false;
-    renderSpUI();
-  }
-}
-
-async function spLogin() {
-  if (spAuthBusy || spRunning) return;
-  const input = $('spClientIdInput');
-  const typed = input ? input.value.trim() : '';
-  if (typed) state.config.spotifyClientId = typed;
-  const clientId = spotifyClientId();
-  if (typed) persist();
-  if (!clientId) {
-    const setup = $('spSetup');
-    if (setup) setup.open = true;
-    spFlash = { text: 'Укажи Spotify Client ID в настройке выше', error: true };
-    renderSpUI();
-    return;
-  }
-  try {
-    const redirectUri = spotifyRedirectUri();
-    if (!redirectUri) throw new Error('Не удалось определить redirect URI страницы');
-    const url = await startSpotifyAuth({
-      clientId,
-      redirectUri,
-      storage: spotifyStorage(),
-    });
-    spFlash = null;
-    renderSpUI();
-    const status = $('spStatus');
-    if (status) {
-      status.textContent = 'Перехожу на Spotify…';
-      status.className = 'status';
-    }
-    window.location.assign(url);
-  } catch (e) {
-    const msg = e && e.message ? e.message : String(e);
-    spFlash = { text: 'Ошибка входа: ' + msg, error: true };
-    renderSpUI();
-  }
-}
-
-async function spCompleteManual() {
-  if (spAuthBusy || spRunning) return;
-  const input = $('spCallbackInput');
-  const raw = input ? input.value.trim() : '';
-  if (!raw) {
-    spFlash = { text: 'Вставь адрес страницы из Safari после входа', error: true };
-    renderSpUI();
-    return;
-  }
-  const ok = await finishSpotifyAuth(raw, { manual: true });
-  if (!ok) return;
-  if (input) input.value = '';
-  const manual = $('spManual');
-  if (manual) manual.open = false;
-  await runSpImport();
-}
-
 async function runSpImport() {
   if (spRunning) return false;
-  if (!state.config.spotifyToken) return false;
-  const clientId = spotifyClientId();
-  if (!clientId) {
-    spFlash = { text: 'Укажи Spotify Client ID и войди заново', error: true };
+  const input = $('spLinksInput');
+  const raw = input ? input.value.trim() : '';
+  if (!raw) {
+    spFlash = { text: 'Вставь хотя бы одну ссылку Spotify (плейлист, альбом, артист или трек)', error: true };
     renderSpUI();
     return false;
   }
@@ -4048,49 +3906,36 @@ async function runSpImport() {
   }
   renderSpUI();
   try {
-    const result = await importSpotifyAccount({
-      clientId,
-      accessToken: state.config.spotifyToken,
-      refreshToken: state.config.spotifyRefresh || '',
-      expiresAt: Number(state.config.spotifyExpiresAt) || 0,
-      log: spLog,
-      onToken: (t) => {
-        state.config.spotifyToken = t.accessToken;
-        state.config.spotifyRefresh = t.refreshToken || state.config.spotifyRefresh || '';
-        state.config.spotifyExpiresAt = Number(t.expiresAt) || 0;
-        persist();
-      },
-    });
+    const result = await importSpotifyLinks(raw, { api, log: spLog });
     Store.mergeImport(state, result);
-    if (result.profile) {
-      state.config.spotifyUid = String(result.profile.id || '');
-      state.config.spotifyName = result.profile.name || '';
-    }
     persist();
     spFlash = {
       text: `Импортировано: ${result.tracks.length} треков, ${result.playlists.length} плейлистов`,
       error: false,
     };
-    trace('spotify', 'account-import', {
+    trace('spotify', 'link-import', {
       tracks: result.tracks.length,
       playlists: result.playlists.length,
+      links: result.entries.length,
     });
+    if (input) input.value = '';
     toast('Импорт Spotify завершён');
     refreshLibraryViews();
+    // Одиночная ссылка на трек сразу запускается, как раньше.
+    if (result.entries.length === 1 && result.entries[0].kind === 'track') {
+      const pl = result.playlists[0];
+      const tracks = (pl.trackIds || []).map((id) => state.catalog[id]).filter(Boolean);
+      if (tracks.length) {
+        queue = makeQueue(tracks, 0, { kind: 'playlist', playlistId: pl.id });
+        playQueue(0, { userGesture: true });
+      }
+    }
     return true;
   } catch (e) {
     const msg = e && e.message ? e.message : String(e);
     spLog('ОШИБКА: ' + msg);
-    if (Number(e && e.status) === 401) {
-      state.config.spotifyToken = '';
-      state.config.spotifyRefresh = '';
-      state.config.spotifyExpiresAt = 0;
-      persist();
-      spFlash = { text: 'Сессия Spotify истекла — войди заново', error: true };
-    } else {
-      spFlash = { text: 'Ошибка импорта: ' + msg, error: true };
-    }
-    trace('spotify', 'account-import-failed', { error: msg.slice(0, 240) });
+    spFlash = { text: 'Ошибка импорта: ' + msg, error: true };
+    trace('spotify', 'link-import-failed', { error: msg.slice(0, 240) });
     return false;
   } finally {
     spRunning = false;
@@ -4098,113 +3943,8 @@ async function runSpImport() {
   }
 }
 
-function saveSpotifyClientId() {
-  const input = $('spClientIdInput');
-  const val = input ? input.value.trim() : '';
-  state.config.spotifyClientId = val;
-  persist();
-  spFlash = val
-    ? { text: 'Client ID сохранён — нажми «Войти через Spotify»', error: false }
-    : null;
+function initSpotifySettings() {
   renderSpUI();
-  toast(val ? 'Spotify Client ID сохранён' : 'Spotify Client ID очищен', 1600);
-}
-
-function spLogout() {
-  if (spRunning) return;
-  clearSpotifyPending(spotifyStorage());
-  state.config.spotifyToken = '';
-  state.config.spotifyRefresh = '';
-  state.config.spotifyExpiresAt = 0;
-  state.config.spotifyUid = '';
-  state.config.spotifyName = '';
-  persist();
-  spFlash = null;
-  const box = $('spLog');
-  if (box) {
-    box.hidden = true;
-    box.textContent = '';
-  }
-  renderSpUI();
-  toast('Spotify отключён', 1600);
-}
-
-async function initSpotifyAuth() {
-  renderSpUI();
-  const setup = $('spSetup');
-  if (setup && !spotifyClientId()) setup.open = true;
-  if (!spotifyCallbackInUrl()) return;
-  const input = window.location.href;
-  cleanSpotifyUrl();
-  const ok = await finishSpotifyAuth(input);
-  if (ok) await runSpImport();
-}
-
-/* ------------------------------------------------------------------ */
-/*  Spotify track import                                               */
-/* ------------------------------------------------------------------ */
-let spotifyBusy = false;
-
-function setSpotifyStatus(text, isError = false) {
-  const el = $('spotifyStatus');
-  if (!el) return;
-  el.textContent = text;
-  el.className = 'status' + (isError ? ' err' : text ? ' ok' : '');
-}
-
-async function importSpotifyTrack() {
-  const input = $('spotifyInput');
-  const raw = input ? input.value.trim() : '';
-  if (!raw) {
-    setSpotifyStatus('Вставь ссылку на трек Spotify', true);
-    return;
-  }
-  if (!spotifyTrackId(raw)) {
-    setSpotifyStatus('Не похоже на ссылку трека Spotify (нужен open.spotify.com/track/…)', true);
-    return;
-  }
-  if (spotifyBusy) return;
-  spotifyBusy = true;
-  const btn = $('spotifyImportBtn');
-  if (btn) btn.disabled = true;
-  setSpotifyStatus('Получаю данные трека из Spotify…');
-  try {
-    const meta = await fetchSpotifyMeta(raw, { api });
-    const track = trackFromSpotify(meta);
-    if (!meta.title) throw new Error('пустое название');
-    Store.addCatalogTrack(state, track);
-    let pl = state.playlists.find((p) => p && p.id === 'spotify');
-    if (!pl) {
-      pl = { id: 'spotify', title: 'Spotify', source: 'spotify', cover: track.cover || '', trackIds: [] };
-      state.playlists.unshift(pl);
-    }
-    pl.cover = pl.cover || track.cover || '';
-    pl.trackIds = [track.id, ...(Array.isArray(pl.trackIds) ? pl.trackIds : []).filter((id) => id !== track.id)];
-    persist();
-    setSpotifyStatus(`Добавлено: ${track.artist} — ${track.title}`);
-    if (input) input.value = '';
-    renderCatalog();
-    refreshHomeIfVisible();
-    if (queue.kind !== 'wave') buildWavePreview();
-    toast(`Spotify: ${track.artist} — ${track.title}`, 2600);
-    trace('spotify', 'import', {
-      id: track.id,
-      title: track.title,
-      artist: track.artist,
-      durationMs: track.durationMs,
-    });
-    const tracks = pl.trackIds.map((id) => state.catalog[id]).filter(Boolean);
-    queue = makeQueue(tracks, 0, { kind: 'playlist', playlistId: 'spotify' });
-    playQueue(0, { userGesture: true });
-  } catch (e) {
-    const msg = e && e.message ? e.message : String(e);
-    setSpotifyStatus('Ошибка: ' + msg, true);
-    toast('Spotify: ' + msg, 3200);
-    trace('spotify', 'failed', { error: msg.slice(0, 240) });
-  } finally {
-    spotifyBusy = false;
-    if (btn) btn.disabled = false;
-  }
 }
 
 /* ------------------------------------------------------------------ */
@@ -5984,40 +5724,14 @@ function wireEvents() {
   });
 
   // settings
-  const spotifyImportBtn = $('spotifyImportBtn');
-  if (spotifyImportBtn) spotifyImportBtn.addEventListener('click', importSpotifyTrack);
-  const spotifyInputEl = $('spotifyInput');
-  if (spotifyInputEl) {
-    spotifyInputEl.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter') return;
-      e.preventDefault();
-      importSpotifyTrack();
-    });
-  }
-  const spLoginBtn = $('spLoginBtn');
-  if (spLoginBtn) spLoginBtn.addEventListener('click', spLogin);
   const spImportBtn = $('spImportBtn');
   if (spImportBtn) spImportBtn.addEventListener('click', runSpImport);
-  const spLogoutBtn = $('spLogoutBtn');
-  if (spLogoutBtn) spLogoutBtn.addEventListener('click', spLogout);
-  const spClientIdSaveBtn = $('spClientIdSaveBtn');
-  if (spClientIdSaveBtn) spClientIdSaveBtn.addEventListener('click', saveSpotifyClientId);
-  const spClientIdInput = $('spClientIdInput');
-  if (spClientIdInput) {
-    spClientIdInput.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter') return;
+  const spLinksInput = $('spLinksInput');
+  if (spLinksInput) {
+    spLinksInput.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter' || !(e.ctrlKey || e.metaKey)) return;
       e.preventDefault();
-      saveSpotifyClientId();
-    });
-  }
-  const spCallbackBtn = $('spCallbackBtn');
-  if (spCallbackBtn) spCallbackBtn.addEventListener('click', spCompleteManual);
-  const spCallbackInput = $('spCallbackInput');
-  if (spCallbackInput) {
-    spCallbackInput.addEventListener('keydown', (e) => {
-      if (e.key !== 'Enter') return;
-      e.preventDefault();
-      spCompleteManual();
+      runSpImport();
     });
   }
   $('proxySave').addEventListener('click', saveProxy);
@@ -6114,7 +5828,6 @@ function init() {
   $('versionLabel').textContent = `VK Music Uncensored PWA v${APP_VERSION} · поиск SoundCloud + YouTube, воспроизведение как в Windows-приложении`;
   $('proxyInput').value = state.config.proxy || '';
   $('searchHint').textContent = searchHintText();
-  setSpotifyStatus('Вставь ссылку на трек — он добавится в каталог и заиграет.');
   $('vkLoginLink').href = Vk.vkAuthUrl();
   syncVkApiCookies();
   renderVkUI();
@@ -6136,7 +5849,7 @@ function init() {
   api.startProxyWatch({ onUpdate: onProxyProbe });
   renderAccountUI();
   initAccountSync();
-  initSpotifyAuth().catch(() => {});
+  initSpotifySettings();
   buildWavePreview();
   setWaveFiltersOpen(waveActiveFilterCount() > 0);
   if (vkHasCookies() && !state.playlists.some((p) => p && p.source === 'vk')) {

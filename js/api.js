@@ -881,7 +881,7 @@ export class Api {
    */
   async request(
     path,
-    { method = 'GET', body, headers = {}, allowError = false, timeoutMs = 20000, hedge = true } = {}
+    { method = 'GET', body, headers = {}, allowError = false, timeoutMs = 20000, hedge = true, attemptTimeoutMs = 0 } = {}
   ) {
     if (!this.activeBase && this._pendingHealth) {
       try {
@@ -897,7 +897,8 @@ export class Api {
     const route = String(path).split('?')[0];
     const canHedge = hedge && (method === 'GET' || method === 'HEAD') && bases.length > 1;
     const maxActive = canHedge ? Math.min(PROXY_MAX_HEDGE, bases.length) : 1;
-    const attemptTimeout = bases.length > 1 ? Math.min(timeoutMs, 6000) : timeoutMs;
+    let attemptTimeout = bases.length > 1 ? Math.min(timeoutMs, 6000) : timeoutMs;
+    if (attemptTimeoutMs > 0) attemptTimeout = Math.min(timeoutMs, attemptTimeoutMs);
     const globalTimeout = timeoutMs > 0 ? timeoutMs : 0;
     return new Promise((resolve, reject) => {
       let nextIndex = 0;
@@ -1078,6 +1079,31 @@ export class Api {
   /** Track metadata from a Spotify link via the worker's /sp/track route. */
   async spotifyTrack(trackId) {
     return this.request(`/sp/track?id=${encodeURIComponent(trackId)}`);
+  }
+
+  /**
+   * Tokenless Spotify link resolver: track, playlist, album or artist link
+   * (or spotify: URI) -> { kind, id, name, cover, total, items }.
+   */
+  async spotifyLink(url) {
+    return this.request(`/sp/link?url=${encodeURIComponent(String(url || '').trim())}`, {
+      hedge: false,
+      timeoutMs: 30000,
+      attemptTimeoutMs: 20000,
+    });
+  }
+
+  /** Page of a public Spotify playlist (full-length import past 100 tracks). */
+  async spotifyPlaylistPage(id, offset = 0, limit = 100) {
+    const off = Math.max(0, Math.floor(Number(offset) || 0));
+    const rawLimit = Number(limit);
+    const lim = Math.max(1, Math.min(343, Math.floor(Number.isFinite(rawLimit) ? rawLimit : 100)));
+    const pid = String(id || '').trim().replace(/^spotify:playlist:/, '');
+    return this.request(`/sp/playlist?id=${encodeURIComponent(pid)}&offset=${off}&limit=${lim}`, {
+      hedge: false,
+      timeoutMs: 25000,
+      attemptTimeoutMs: 15000,
+    });
   }
 
   async ytSearch(query, limit = 20) {

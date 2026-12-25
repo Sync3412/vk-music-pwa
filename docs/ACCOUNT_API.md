@@ -87,7 +87,7 @@
 ```
 
 **Никогда не синхронизируются** (сервер отбрасывает эти поля даже если старый клиент их прислал):
-`config.proxy`, `config.vkToken`, `config.vkP`, `config.vkRemixsid`, `config.vkRemixnsid`, `config.vkUid`, `config.vkName`, `config.yandexToken`, `config.yandexRefresh`, `config.yandexUid`, `config.yandexName`, `config.spotifyClientId`, `config.spotifyToken`, `config.spotifyRefresh`, `config.spotifyExpiresAt`, `config.spotifyUid`, `config.spotifyName`, а также любые неизвестные поля верхнего уровня. Токены и cookies VK/Яндекса и Spotify остаются только в локальном хранилище устройства.
+`config.proxy`, `config.vkToken`, `config.vkP`, `config.vkRemixsid`, `config.vkRemixnsid`, `config.vkUid`, `config.vkName`, `config.yandexToken`, `config.yandexRefresh`, `config.yandexUid`, `config.yandexName`, а также любые неизвестные поля верхнего уровня (в том числе legacy-поля старых версий `config.spotifyCookie`, `config.spotifyUid`, `config.spotifyName`, `config.spotifyToken`). Токены VK/Яндекса остаются только в локальном хранилище устройства. Импорт Spotify не использует токены и cookie, поэтому синхронизировать нечего.
 
 ## Как подключать Windows-порт
 

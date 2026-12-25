@@ -96,10 +96,7 @@ assert.equal(validatePassword('secret123'), '');
       vkToken: 'vk-secret',
       vkP: 'p-secret',
       yandexToken: 'ya-secret',
-      spotifyClientId: 'sp-client-id',
-      spotifyToken: 'sp-access-secret',
-      spotifyRefresh: 'sp-refresh-secret',
-      spotifyExpiresAt: 1234567890,
+      spotifyCookie: 'sp_dc=sp-cookie-secret-0123456789',
       spotifyUid: 'sp-uid',
       spotifyName: 'sp-name',
     },
@@ -115,7 +112,7 @@ assert.equal(validatePassword('secret123'), '');
   assert.equal(cleaned.config.vkToken, undefined);
   assert.equal(cleaned.config.vkP, undefined);
   assert.equal(cleaned.config.yandexToken, undefined);
-  for (const key of ['spotifyClientId', 'spotifyToken', 'spotifyRefresh', 'spotifyExpiresAt', 'spotifyUid', 'spotifyName']) {
+  for (const key of ['spotifyCookie', 'spotifyUid', 'spotifyName']) {
     assert.equal(cleaned.config[key], undefined, `sanitizer must drop config.${key}`);
   }
   const json = JSON.stringify(cleaned);
@@ -124,9 +121,7 @@ assert.equal(validatePassword('secret123'), '');
     'vk-secret',
     'p-secret',
     'ya-secret',
-    'sp-client-id',
-    'sp-access-secret',
-    'sp-refresh-secret',
+    'sp-cookie-secret',
     'sp-uid',
     'sp-name',
   ]) {
@@ -604,10 +599,7 @@ let rev = 0;
   st.config.vkRemixnsid = 'nsid-secret';
   st.config.yandexToken = 'ya-secret';
   st.config.yandexRefresh = 'ya-refresh';
-  st.config.spotifyClientId = 'sp-client-id';
-  st.config.spotifyToken = 'sp-access-secret';
-  st.config.spotifyRefresh = 'sp-refresh-secret';
-  st.config.spotifyExpiresAt = 1700000000000;
+  st.config.spotifyCookie = 'sp_dc=sp-cookie-secret-0123456789';
   st.config.spotifyUid = 'sp-uid';
   st.config.spotifyName = 'sp-name';
   st.config.waveMode = 'fresh';
@@ -631,9 +623,7 @@ let rev = 0;
     'nsid-secret',
     'ya-secret',
     'ya-refresh',
-    'sp-client-id',
-    'sp-access-secret',
-    'sp-refresh-secret',
+    'sp-cookie-secret',
     'sp-uid',
     'sp-name',
   ]) {
@@ -663,16 +653,14 @@ let rev = 0;
   assert.equal(st.config.vkRemixsid, 'remix-secret');
   assert.equal(st.config.yandexToken, 'ya-secret');
   assert.equal(st.config.yandexRefresh, 'ya-refresh');
-  assert.equal(st.config.spotifyClientId, 'sp-client-id');
-  assert.equal(st.config.spotifyToken, 'sp-access-secret');
-  assert.equal(st.config.spotifyRefresh, 'sp-refresh-secret');
-  assert.equal(st.config.spotifyExpiresAt, 1700000000000);
-  assert.equal(st.config.spotifyUid, 'sp-uid');
-  assert.equal(st.config.spotifyName, 'sp-name');
 
   const defaults = Store.defaultState();
-  for (const key of ['spotifyClientId', 'spotifyToken', 'spotifyRefresh', 'spotifyExpiresAt', 'spotifyUid', 'spotifyName']) {
-    assert.ok(Object.prototype.hasOwnProperty.call(defaults.config, key), `default config must define ${key}`);
+  for (const key of ['spotifyCookie', 'spotifyUid', 'spotifyName', 'spotifyToken']) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(defaults.config, key),
+      false,
+      `default config must not define legacy ${key}`
+    );
   }
 }
 

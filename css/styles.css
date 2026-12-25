@@ -1472,6 +1472,7 @@ button.playlist-card {
 }
 
 .guide textarea,
+#spLinksInput,
 .guide input[type='text'],
 .guide input[type='password'] {
   width: 100%;
@@ -1485,6 +1486,18 @@ button.playlist-card {
   outline: none;
   -webkit-appearance: none;
   appearance: none;
+}
+
+#spLinksInput {
+  display: block;
+  margin-bottom: 10px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+#spLinksInput:focus {
+  border-color: rgba(47, 140, 255, 0.65);
+  box-shadow: 0 0 0 3px rgba(47, 140, 255, 0.16);
 }
 
 .row > input[type='text'],

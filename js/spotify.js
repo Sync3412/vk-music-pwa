@@ -185,620 +185,212 @@ export async function fetchSpotifyMeta(input, { api = null } = {}) {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Spotify account import: Authorization Code + PKCE, liked tracks,   */
-/*  playlists. Token exchange and Web API calls go straight from the   */
-/*  browser (accounts.spotify.com echoes the page Origin in CORS).     */
+/*  Spotify tokenless link import: playlist / album / artist / track   */
+/*  Public links only — no sign-in, no cookies, no tokens, no Premium. */
+/*  Playlists larger than 100 tracks are paged through anonymous       */
+/*  web-player queries handled by the worker; other kinds come from    */
+/*  Spotify's public embed pages.                                      */
 /* ------------------------------------------------------------------ */
-
-export const SPOTIFY_AUTH_URL = 'https://accounts.spotify.com/authorize';
-export const SPOTIFY_TOKEN_URL = 'https://accounts.spotify.com/api/token';
-export const SPOTIFY_API_BASE = 'https://api.spotify.com/v1';
-export const SPOTIFY_SCOPES =
-  'user-library-read playlist-read-private playlist-read-collaborative user-read-private';
-export const SPOTIFY_PENDING_KEY = 'vkmu_spotify_oauth_v1';
-export const SPOTIFY_PENDING_TTL_MS = 10 * 60 * 1000;
-export const SPOTIFY_LIKED_PAGE = 50;
-export const SPOTIFY_PLAYLIST_PAGE = 50;
-export const SPOTIFY_PLAYLIST_ITEM_PAGE = 100;
-export const SPOTIFY_MAX_LIKED = 10000;
-export const SPOTIFY_MAX_PLAYLISTS = 200;
+export const SPOTIFY_LINK_KINDS = ['track', 'playlist', 'album', 'artist'];
+export const SPOTIFY_FREE_PLAYLIST_PAGE = 100;
 export const SPOTIFY_MAX_PLAYLIST_TRACKS = 5000;
-const SPOTIFY_MAX_ATTEMPTS = 6;
+export const SPOTIFY_MAX_LINKS = 300;
 
-function spotifyDefaultStorage() {
+const SPOTIFY_LINK_ID_RE = /^[A-Za-z0-9]{22}$/;
+
+/** Parse a Spotify link or URI into { kind, id }; null when not recognised. */
+export function parseSpotifyLink(value) {
+  const text = String(value || '').trim();
+  if (!text) return null;
+  const uri = text.match(/^spotify:(track|playlist|album|artist):([A-Za-z0-9]{22})(?:[?#].*)?$/i);
+  if (uri) return { kind: uri[1].toLowerCase(), id: uri[2] };
+  let candidate = text;
+  if (!/^https?:\/\//i.test(candidate)) {
+    if (/^(?:open|play|embed)\.spotify\.com\//i.test(candidate)) candidate = `https://${candidate}`;
+    else return null;
+  }
   try {
-    return typeof localStorage !== 'undefined' ? localStorage : null;
+    const u = new URL(candidate);
+    if (!/(^|\.)spotify\.com$/i.test(u.hostname)) return null;
+    const parts = u.pathname.split('/').filter(Boolean);
+    let i = 0;
+    if (/^intl-[a-z]{2}$/i.test(parts[0] || '')) i = 1;
+    if (String(parts[i] || '').toLowerCase() === 'embed') i++;
+    const kind = String(parts[i] || '').toLowerCase();
+    const id = String(parts[i + 1] || '');
+    if (!SPOTIFY_LINK_KINDS.includes(kind) || !SPOTIFY_LINK_ID_RE.test(id)) return null;
+    return { kind, id };
   } catch {
     return null;
   }
 }
 
-function base64Url(bytes) {
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-  const b64 =
-    typeof btoa === 'function' ? btoa(bin) : Buffer.from(bytes).toString('base64');
-  return b64.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
-}
-
-/** RFC 7636 code_verifier: 43 chars of base64url for 32 random bytes. */
-export function randomSpotifyVerifier(bytes = 32) {
-  const buf = new Uint8Array(bytes);
-  crypto.getRandomValues(buf);
-  return base64Url(buf);
-}
-
-export function randomSpotifyState(bytes = 16) {
-  const buf = new Uint8Array(bytes);
-  crypto.getRandomValues(buf);
-  return base64Url(buf);
-}
-
-export async function pkceChallenge(verifier) {
-  const data = new TextEncoder().encode(String(verifier || ''));
-  const digest = await crypto.subtle.digest('SHA-256', data);
-  return base64Url(new Uint8Array(digest));
-}
-
-/** Redirect URI must be registered verbatim in the Spotify app dashboard. */
-export function spotifyRedirectUri(loc = typeof location !== 'undefined' ? location : null) {
-  if (!loc || !loc.origin || loc.origin === 'null') return '';
-  return `${loc.origin}${loc.pathname || '/'}`;
-}
-
-export async function buildSpotifyAuthUrl({
-  clientId,
-  redirectUri,
-  state,
-  verifier,
-  scope = SPOTIFY_SCOPES,
-} = {}) {
-  const cid = String(clientId || '').trim();
-  const uri = String(redirectUri || '').trim();
-  const st = String(state || '').trim();
-  const ver = String(verifier || '').trim();
-  if (!cid) throw new Error('Не указан Spotify Client ID');
-  if (!uri) throw new Error('Не определён redirect URI');
-  if (!st) throw new Error('Не сгенерирован state');
-  if (!ver) throw new Error('Не сгенерирован code_verifier');
-  const url = new URL(SPOTIFY_AUTH_URL);
-  url.searchParams.set('client_id', cid);
-  url.searchParams.set('response_type', 'code');
-  url.searchParams.set('redirect_uri', uri);
-  url.searchParams.set('scope', scope);
-  url.searchParams.set('state', st);
-  url.searchParams.set('code_challenge_method', 'S256');
-  url.searchParams.set('code_challenge', await pkceChallenge(ver));
-  return url.toString();
-}
-
-export function loadSpotifyPending(storage = spotifyDefaultStorage()) {
-  if (!storage || typeof storage.getItem !== 'function') return null;
-  try {
-    const raw = storage.getItem(SPOTIFY_PENDING_KEY);
-    if (!raw) return null;
-    const pending = JSON.parse(raw);
-    if (
-      !pending ||
-      typeof pending !== 'object' ||
-      !pending.state ||
-      !pending.verifier ||
-      !pending.redirectUri ||
-      !pending.clientId
-    ) {
-      return null;
-    }
-    return pending;
-  } catch {
-    return null;
+/** Split pasted text into unique Spotify link tokens (newline/space separated). */
+export function splitSpotifyLinks(text) {
+  const seen = new Set();
+  const out = [];
+  for (const raw of String(text || '').split(/\s+/)) {
+    const token = raw.trim().replace(/^[<("']+|[>)"',.;]+$/g, '');
+    if (!token || seen.has(token)) continue;
+    seen.add(token);
+    out.push(token);
+    if (out.length >= SPOTIFY_MAX_LINKS) break;
   }
-}
-
-export function clearSpotifyPending(storage = spotifyDefaultStorage()) {
-  try {
-    if (storage && typeof storage.removeItem === 'function') storage.removeItem(SPOTIFY_PENDING_KEY);
-  } catch {
-    // storage disabled: nothing to clear
-  }
-}
-
-/** Starts the redirect flow: stores PKCE verifier + state, returns Spotify URL. */
-export async function startSpotifyAuth({
-  clientId,
-  redirectUri,
-  storage = spotifyDefaultStorage(),
-  now = () => Date.now(),
-} = {}) {
-  const cid = String(clientId || '').trim();
-  const uri = String(redirectUri || '').trim();
-  if (!cid) throw new Error('Не указан Spotify Client ID');
-  if (!uri) throw new Error('Не определён redirect URI (открой сайт по https или localhost)');
-  if (!storage) throw new Error('localStorage недоступен — вход невозможен');
-  const verifier = randomSpotifyVerifier();
-  const state = randomSpotifyState();
-  const url = await buildSpotifyAuthUrl({ clientId: cid, redirectUri: uri, state, verifier });
-  try {
-    storage.setItem(
-      SPOTIFY_PENDING_KEY,
-      JSON.stringify({ v: 1, clientId: cid, redirectUri: uri, state, verifier, createdAt: now() })
-    );
-  } catch {
-    throw new Error('Не удалось сохранить состояние входа в localStorage');
-  }
-  return url;
-}
-
-/** Accepts a full callback URL (pasted from Safari) or a bare query string. */
-export function parseSpotifyCallbackInput(input) {
-  const text = String(input || '').trim();
-  const out = { code: '', state: '', error: '', errorDescription: '' };
-  if (!text) return out;
-  let query = '';
-  try {
-    if (/^https?:\/\//i.test(text)) {
-      const u = new URL(text);
-      query = u.search || '';
-      if (!query && u.hash && u.hash.includes('=')) query = u.hash.slice(1);
-    } else if (text.includes('?')) {
-      query = text.slice(text.indexOf('?') + 1);
-      if (query.includes('#')) query = query.slice(0, query.indexOf('#'));
-    } else {
-      query = text.replace(/^#/, '');
-    }
-  } catch {
-    query = '';
-  }
-  const params = new URLSearchParams(query);
-  out.code = params.get('code') || '';
-  out.state = params.get('state') || '';
-  out.error = params.get('error') || '';
-  out.errorDescription = params.get('error_description') || '';
   return out;
 }
 
-function stateEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
-  return diff === 0;
-}
-
-/** Exchanges ?code for tokens using the stored PKCE pending state. */
-export async function completeSpotifyAuth({
-  input,
-  storage = spotifyDefaultStorage(),
-  fetchImpl = fetch,
-  now = () => Date.now(),
-} = {}) {
-  const cb = parseSpotifyCallbackInput(input);
-  if (cb.error) {
-    clearSpotifyPending(storage);
-    const detail = cb.errorDescription || cb.error;
-    const suffix = cb.error === 'access_denied' ? ' (доступ отклонён)' : '';
-    throw new Error(`Spotify отказал во входе: ${detail}${suffix}`);
-  }
-  if (!cb.code || !cb.state) {
-    throw new Error('В ссылке нет code/state — скопируй адрес страницы целиком после входа в Spotify');
-  }
-  const pending = loadSpotifyPending(storage);
-  if (!pending) {
-    throw new Error('Сессия входа не найдена или уже использована — нажми «Войти через Spotify» ещё раз');
-  }
-  const created = Number(pending.createdAt) || 0;
-  if (created && now() - created > SPOTIFY_PENDING_TTL_MS) {
-    clearSpotifyPending(storage);
-    throw new Error('Сессия входа истекла (10 минут) — нажми «Войти через Spotify» ещё раз');
-  }
-  if (!stateEqual(pending.state, cb.state)) {
-    clearSpotifyPending(storage);
-    throw new Error('state не совпал — попробуй войти заново');
-  }
-  const body = new URLSearchParams({
-    grant_type: 'authorization_code',
-    code: cb.code,
-    redirect_uri: pending.redirectUri,
-    client_id: pending.clientId,
-    code_verifier: pending.verifier,
-  });
-  let res;
-  try {
-    res = await fetchImpl(SPOTIFY_TOKEN_URL, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
-      body: body.toString(),
-    });
-  } catch (e) {
-    throw new Error('Spotify: сеть недоступна при обмене кода — ' + (e && e.message ? e.message : String(e)));
-  }
-  let data = null;
-  try {
-    data = await res.json();
-  } catch {
-    data = null;
-  }
-  if (!res.ok || !data || !data.access_token) {
-    clearSpotifyPending(storage);
-    const detail = (data && (data.error_description || data.error)) || `HTTP ${res.status}`;
-    const err = new Error('Spotify не принял код входа: ' + detail);
-    err.status = res.status;
-    throw err;
-  }
-  clearSpotifyPending(storage);
-  return {
-    accessToken: String(data.access_token),
-    refreshToken: String(data.refresh_token || ''),
-    expiresAt: now() + (Number(data.expires_in) || 3600) * 1000,
-    scope: String(data.scope || ''),
-  };
-}
-
-/** Refreshes an access token (PKCE public client: no secret, only client_id). */
-export async function refreshSpotifyToken({
-  clientId,
-  refreshToken,
-  fetchImpl = fetch,
-  now = () => Date.now(),
-} = {}) {
-  const cid = String(clientId || '').trim();
-  const rt = String(refreshToken || '').trim();
-  if (!cid) throw new Error('Не указан Spotify Client ID');
-  if (!rt) {
-    const err = new Error('Сессия Spotify истекла — войди заново');
-    err.status = 401;
-    throw err;
-  }
-  const body = new URLSearchParams({
-    grant_type: 'refresh_token',
-    refresh_token: rt,
-    client_id: cid,
-  });
-  let res;
-  try {
-    res = await fetchImpl(SPOTIFY_TOKEN_URL, {
-      method: 'POST',
-      headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' },
-      body: body.toString(),
-    });
-  } catch (e) {
-    throw new Error('Spotify: сеть недоступна при обновлении токена — ' + (e && e.message ? e.message : String(e)));
-  }
-  let data = null;
-  try {
-    data = await res.json();
-  } catch {
-    data = null;
-  }
-  if (!res.ok || !data || !data.access_token) {
-    const detail = (data && (data.error_description || data.error)) || `HTTP ${res.status}`;
-    const err = new Error('Spotify не обновил токен: ' + detail);
-    err.status = res.status;
-    throw err;
-  }
-  return {
-    accessToken: String(data.access_token),
-    refreshToken: String(data.refresh_token || rt),
-    expiresAt: now() + (Number(data.expires_in) || 3600) * 1000,
-    scope: String(data.scope || ''),
-  };
-}
-
-function spotifyImageUrl(images) {
-  if (!Array.isArray(images)) return '';
-  let best = null;
-  let bestScore = -1;
-  for (const img of images) {
-    if (!img || !img.url) continue;
-    const w = Number(img.width) || 0;
-    const h = Number(img.height) || 0;
-    const score = w * h || w || h || 1;
-    if (score > bestScore) {
-      best = img;
-      bestScore = score;
-    }
-  }
-  return best ? String(best.url) : '';
-}
-
-/** Convert a Spotify Web API track object to the app catalog track shape. */
-export function trackFromSpotifyApi(raw) {
-  if (!raw || typeof raw !== 'object' || raw.is_local) return null;
-  if (raw.type === 'episode' || raw.type === 'local') return null;
-  const id = String(raw.id || '');
-  if (!SPOTIFY_ID_RE.test(id)) return null;
-  const title = String(raw.name || '').trim();
+/** Convert a worker-parsed track to the app's catalog shape. */
+export function trackFromSpotifyFree(raw) {
+  if (!raw || typeof raw !== 'object') return null;
+  const id = spotifyTrackId(String(raw.id || raw.providerId || ''));
+  if (!id) return null;
+  const title = String(raw.title || '').trim();
   if (!title) return null;
-  const album = raw.album && typeof raw.album === 'object' ? raw.album : {};
-  const artists = Array.isArray(raw.artists)
-    ? raw.artists
-        .map((a) => (a && a.name) || '')
-        .filter(Boolean)
-        .join(', ')
-    : '';
-  const permalink =
-    raw.external_urls && raw.external_urls.spotify
-      ? String(raw.external_urls.spotify)
-      : `https://open.spotify.com/track/${id}`;
   const track = trackFromSpotify({
     providerId: id,
     title,
-    artist: artists || 'Spotify',
-    album: album.name || '',
-    durationMs: Number(raw.duration_ms) || 0,
-    cover: spotifyImageUrl(album.images),
-    permalink,
+    artist: raw.artist,
+    album: raw.album,
+    durationMs: raw.durationMs,
+    cover: raw.cover,
+    permalink: raw.permalink || `https://open.spotify.com/track/${id}`,
   });
   if (raw.explicit) track.metrics = { ...(track.metrics || {}), explicit: true };
   return track;
 }
 
-/** Entry from GET /playlists/{id}/items: new `item`, or legacy `track`. */
-export function trackFromSpotifyPlaylistEntry(entry) {
-  if (!entry || typeof entry !== 'object' || entry.is_local) return null;
-  const raw = entry.item || entry.track || null;
-  if (!raw || typeof raw !== 'object' || raw.is_local) return null;
-  return trackFromSpotifyApi(raw);
-}
-
 /**
- * Imports the whole Spotify library: profile, saved ("liked") tracks and the
- * user's playlists. Returns the same shape as importYandex():
- *   { profile, playlists: [{ id, source: 'spotify', sourceId, title, cover, trackIds }], tracks }
+ * Import one or more Spotify links without any tokens/cookies:
+ * track, playlist (full length via paging), album, artist top tracks.
+ * Returns the same mergeable shape as importYandex()/old account import:
+ *   { playlists: [{ id, source: 'spotify', sourceId, title, cover, trackIds }], tracks, entries }
  */
-export async function importSpotifyAccount({
-  clientId,
-  accessToken = '',
-  refreshToken = '',
-  expiresAt = 0,
-  fetchImpl = fetch,
-  log = () => {},
-  onToken = null,
-  now = () => Date.now(),
-  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
-} = {}) {
-  const cid = String(clientId || '').trim();
-  if (!cid) throw new Error('Не указан Spotify Client ID');
-  let tok = {
-    accessToken: String(accessToken || ''),
-    refreshToken: String(refreshToken || ''),
-    expiresAt: Number(expiresAt) || 0,
-  };
-  if (!tok.accessToken && !tok.refreshToken) {
-    const err = new Error('Нет токена Spotify — войди в аккаунт');
-    err.status = 401;
-    throw err;
+export async function importSpotifyLinks(input, { api = null, log = () => {} } = {}) {
+  const tokens = splitSpotifyLinks(input);
+  if (!tokens.length) {
+    throw new Error('Вставь хотя бы одну ссылку Spotify (плейлист, альбом, артист или трек)');
   }
-  const refresh = async () => {
-    let next;
-    try {
-      next = await refreshSpotifyToken({
-        clientId: cid,
-        refreshToken: tok.refreshToken,
-        fetchImpl,
-        now,
-      });
-    } catch (e) {
-      if (e && (e.status === 400 || e.status === 401 || !tok.refreshToken)) {
-        const err = new Error('Сессия Spotify истекла — войди заново');
-        err.status = 401;
-        throw err;
-      }
-      throw e;
-    }
-    tok = {
-      accessToken: next.accessToken,
-      refreshToken: next.refreshToken || tok.refreshToken,
-      expiresAt: next.expiresAt,
-    };
-    if (typeof onToken === 'function') {
-      try {
-        onToken({ ...tok, scope: next.scope || '' });
-      } catch {
-        // persistence callback must not abort the import
-      }
-    }
-  };
-  const getJson = async (path) => {
-    let refreshed = false;
-    const url = `${SPOTIFY_API_BASE}${path}`;
-    for (let attempt = 0; attempt < SPOTIFY_MAX_ATTEMPTS; attempt++) {
-      if (tok.expiresAt && now() >= tok.expiresAt - 30000 && !refreshed) {
-        await refresh();
-        refreshed = true;
-      }
-      let res;
-      try {
-        res = await fetchImpl(url, {
-          method: 'GET',
-          headers: { authorization: `Bearer ${tok.accessToken}`, accept: 'application/json' },
-        });
-      } catch (e) {
-        throw new Error('Spotify: сеть недоступна — ' + (e && e.message ? e.message : String(e)));
-      }
-      if (res.status === 401 && !refreshed && tok.refreshToken) {
-        await refresh();
-        refreshed = true;
-        continue;
-      }
-      if (res.status === 429) {
-        if (attempt === SPOTIFY_MAX_ATTEMPTS - 1) break;
-        const ra = Number(res.headers && res.headers.get ? res.headers.get('retry-after') : 0) || 1;
-        const waitMs = Math.min(60, Math.max(1, ra)) * 1000;
-        log(`Spotify: лимит запросов, жду ${Math.round(waitMs / 1000)} с…`);
-        await sleep(waitMs);
-        continue;
-      }
-      let data = null;
-      try {
-        data = await res.json();
-      } catch {
-        data = null;
-      }
-      if (!res.ok) {
-        const msg =
-          data && data.error
-            ? typeof data.error === 'string'
-              ? data.error
-              : data.error.message || ''
-            : '';
-        const err = new Error(`Spotify API ${res.status}${msg ? ': ' + msg : ''}`);
-        err.status = res.status;
-        throw err;
-      }
-      return data;
-    }
-    const err = new Error('Spotify API: не удалось выполнить запрос после повторов');
-    err.status = 429;
-    throw err;
-  };
-  const fetchPaged = async (pathBase, pageSize, onPage) => {
-    let offset = 0;
-    let total = Infinity;
-    for (let guard = 0; guard < 500; guard++) {
-      if (offset >= total) break;
-      const sep = pathBase.includes('?') ? '&' : '?';
-      const page = await getJson(`${pathBase}${sep}limit=${pageSize}&offset=${offset}`);
-      const items = page && Array.isArray(page.items) ? page.items : [];
-      const declared = Number(page && page.total);
-      if (Number.isFinite(declared) && declared >= 0) total = declared;
-      else if (!(page && page.next)) total = offset + items.length;
-      if (!items.length) break;
-      const keepGoing = onPage(items, page);
-      offset += items.length;
-      if (keepGoing === false) break;
-    }
-  };
-
+  if (
+    !api ||
+    typeof api.spotifyLink !== 'function' ||
+    typeof api.spotifyPlaylistPage !== 'function'
+  ) {
+    throw new Error('Прокси не поддерживает импорт Spotify по ссылкам — обнови приложение');
+  }
   const started = Date.now();
-  const me = await getJson('/me');
-  const uid = String((me && me.id) || '');
-  if (!uid) throw new Error('Spotify не вернул профиль пользователя');
-  const displayName = String((me && (me.display_name || me.displayName)) || uid);
-  log(`Spotify: профиль ${displayName}`);
-
   const trackMap = new Map();
   const playlists = [];
-  const addTrack = (track, sourceLiked = false) => {
-    if (!track || !track.id) return null;
+  const entries = [];
+  let failedLinks = 0;
+  let firstError = null;
+
+  const addTrack = (track) => {
+    if (!track || !track.id) return;
     const prev = trackMap.get(track.id);
-    const merged = prev
-      ? {
-          ...prev,
-          ...track,
-          metrics: { ...(prev.metrics || {}), ...(track.metrics || {}) },
-        }
-      : { ...track, metrics: { ...(track.metrics || {}) } };
-    if (sourceLiked) merged.metrics = { ...merged.metrics, sourceLiked: true };
-    trackMap.set(track.id, merged);
-    return merged;
+    if (!prev) {
+      trackMap.set(track.id, { ...track, metrics: { ...(track.metrics || {}) } });
+      return;
+    }
+    trackMap.set(track.id, {
+      ...prev,
+      ...track,
+      metrics: { ...(prev.metrics || {}), ...(track.metrics || {}) },
+    });
   };
 
-  const likedIds = [];
-  const likedSeen = new Set();
-  let likedCover = '';
-  const tLiked = Date.now();
-  await fetchPaged('/me/tracks', SPOTIFY_LIKED_PAGE, (items) => {
-    for (const entry of items) {
-      if (likedIds.length >= SPOTIFY_MAX_LIKED) return false;
-      const raw = entry && entry.track ? entry.track : entry && entry.item ? entry.item : entry;
-      const track = trackFromSpotifyApi(raw);
-      if (!track || likedSeen.has(track.id)) continue;
-      likedSeen.add(track.id);
-      likedIds.push(track.id);
-      addTrack(track, true);
-      if (!likedCover && track.cover) likedCover = track.cover;
+  for (const token of tokens) {
+    const t0 = Date.now();
+    let info;
+    try {
+      info = await api.spotifyLink(token);
+    } catch (e) {
+      failedLinks++;
+      if (!firstError) firstError = e;
+      log(`Spotify: ссылка пропущена — ${e && e.message ? e.message : e}`);
+      continue;
     }
-    return likedIds.length < SPOTIFY_MAX_LIKED;
-  });
-  if (likedIds.length) {
-    log(`Spotify: ${likedIds.length} треков в «Мне нравится» за ${Date.now() - tLiked} мс`);
-    playlists.push({
-      id: `sp:liked:${uid}`,
-      source: 'spotify',
-      sourceId: `liked:${uid}`,
-      title: 'Spotify — Мне нравится',
-      cover: likedCover,
-      trackIds: likedIds.slice(),
-    });
-  } else {
-    log('Spotify: «Мне нравится» пусто');
-  }
-
-  const list = [];
-  const tList = Date.now();
-  try {
-    await fetchPaged('/me/playlists', SPOTIFY_PLAYLIST_PAGE, (items) => {
-      for (const p of items) {
-        if (list.length >= SPOTIFY_MAX_PLAYLISTS) break;
-        if (p && p.id) list.push(p);
-      }
-      return list.length < SPOTIFY_MAX_PLAYLISTS;
-    });
-    log(`Spotify: ${list.length} плейлистов за ${Date.now() - tList} мс`);
-  } catch (e) {
-    log(`Spotify /me/playlists: ${e.message}`);
-  }
-
-  let processed = 0;
-  for (const p of list) {
-    if (processed >= SPOTIFY_MAX_PLAYLISTS) break;
-    const title = String(p.name || 'Плейлист').trim() || 'Плейлист';
-    const tPl = Date.now();
+    if (!info || typeof info !== 'object') {
+      failedLinks++;
+      log('Spotify: ссылка пропущена — пустой ответ');
+      continue;
+    }
+    const kind = SPOTIFY_LINK_KINDS.includes(String(info.kind || '')) ? String(info.kind) : 'playlist';
+    const pid = String(info.id || '').trim();
+    if (!SPOTIFY_LINK_ID_RE.test(pid)) {
+      failedLinks++;
+      log('Spotify: ссылка пропущена — не удалось определить id');
+      continue;
+    }
+    const name = String(info.name || '').trim() || 'Spotify';
+    let cover = String(info.cover || '');
+    let total = Math.max(0, Number(info.total) || 0);
     const ids = [];
     const seen = new Set();
-    let firstCover = '';
-    const base = `/playlists/${encodeURIComponent(p.id)}/items`;
-    const readItems = async (pathBase) => {
-      await fetchPaged(pathBase, SPOTIFY_PLAYLIST_ITEM_PAGE, (items) => {
-        for (const entry of items) {
-          if (ids.length >= SPOTIFY_MAX_PLAYLIST_TRACKS) return false;
-          const track = trackFromSpotifyPlaylistEntry(entry);
-          if (!track || seen.has(track.id)) continue;
-          seen.add(track.id);
-          ids.push(track.id);
-          addTrack(track);
-          if (!firstCover && track.cover) firstCover = track.cover;
-        }
-        return ids.length < SPOTIFY_MAX_PLAYLIST_TRACKS;
-      });
+    const addItems = (items) => {
+      for (const raw of Array.isArray(items) ? items : []) {
+        if (ids.length >= SPOTIFY_MAX_PLAYLIST_TRACKS) break;
+        const track = trackFromSpotifyFree(raw);
+        if (!track || seen.has(track.id)) continue;
+        seen.add(track.id);
+        ids.push(track.id);
+        addTrack(track);
+      }
     };
-    try {
-      await readItems(base);
-    } catch (e) {
-      // Followed/editorial playlists can refuse item reads; try the legacy
-      // /tracks endpoint once, then skip this playlist and keep the rest.
-      if (!ids.length && e && (e.status === 404 || e.status === 400 || e.status === 403)) {
+    addItems(info.items);
+
+    if (kind === 'playlist' && ids.length < SPOTIFY_MAX_PLAYLIST_TRACKS) {
+      let offset = Number(info.nextOffset);
+      if (!Number.isFinite(offset)) offset = (Number(info.offset) || 0) + (Array.isArray(info.items) ? info.items.length : 0);
+      for (let guard = 0; guard < 100; guard++) {
+        if (offset <= 0 || offset >= total || ids.length >= SPOTIFY_MAX_PLAYLIST_TRACKS) break;
+        let page;
         try {
-          await readItems(`/playlists/${encodeURIComponent(p.id)}/tracks`);
-        } catch (e2) {
-          log(`Spotify плейлист «${title}»: пропущен — ${e2.message}`);
-          continue;
+          page = await api.spotifyPlaylistPage(pid, offset, SPOTIFY_FREE_PLAYLIST_PAGE);
+        } catch (e) {
+          log(`Spotify «${name}»: часть треков не догрузилась — ${e && e.message ? e.message : e}`);
+          break;
         }
-      } else if (!ids.length) {
-        log(`Spotify плейлист «${title}»: пропущен — ${e.message}`);
-        continue;
+        if (!page || typeof page !== 'object') break;
+        const items = Array.isArray(page.items) ? page.items : [];
+        if (!cover && page.cover) cover = String(page.cover);
+        const declared = Number(page.total);
+        if (Number.isFinite(declared) && declared >= 0) total = Math.round(declared);
+        addItems(items);
+        if (!items.length) break;
+        const advanced = Number(page.nextOffset);
+        const next = Number.isFinite(advanced) ? advanced : offset + items.length;
+        if (next <= offset) break;
+        offset = next;
       }
     }
-    if (!ids.length) continue;
-    processed++;
-    const cover = spotifyImageUrl(p.images) || firstCover || '';
+
+    if (!ids.length) {
+      log(`Spotify «${name}»: треков нет — пропущен`);
+      continue;
+    }
+    const playlistId = `sp:${kind}:${pid}`;
     playlists.push({
-      id: `sp:${uid}:${p.id}`,
+      id: playlistId,
       source: 'spotify',
-      sourceId: String(p.id),
-      title: `Spotify — ${title}`,
+      sourceId: `${kind}:${pid}`,
+      title: `Spotify — ${name}`,
       cover,
       trackIds: ids,
     });
-    log(`Spotify плейлист «${title}»: ${ids.length} треков за ${Date.now() - tPl} мс`);
+    entries.push({ kind, id: pid, name, playlistId, count: ids.length });
+    const label =
+      kind === 'playlist' ? 'плейлист' : kind === 'album' ? 'альбом' : kind === 'artist' ? 'артист' : 'трек';
+    log(`Spotify ${label} «${name}»: ${ids.length} треков за ${Date.now() - t0} мс`);
   }
 
   if (!playlists.length) {
-    throw new Error('Spotify не вернул ни одного трека — проверь, что в аккаунте есть любимые треки или плейлисты');
+    if (firstError) throw firstError;
+    throw new Error('Spotify не вернул ни одного трека — проверь, что ссылки публичные');
   }
-  log(`Spotify: итого ${trackMap.size} уникальных треков, ${playlists.length} плейлистов за ${Date.now() - started} мс`);
-  return {
-    profile: { id: uid, name: displayName, login: displayName },
-    playlists,
-    tracks: [...trackMap.values()],
-  };
+  log(
+    `Spotify: итого ${trackMap.size} уникальных треков, ${playlists.length} плейлистов` +
+      (failedLinks ? `, пропущено ссылок: ${failedLinks}` : '') +
+      ` за ${Date.now() - started} мс`
+  );
+  return { playlists, tracks: [...trackMap.values()], entries };
 }

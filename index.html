@@ -228,43 +228,21 @@
 
         <div class="card" id="spotifyCard">
           <h2>Spotify</h2>
-          <p class="hint">Вход в аккаунт Spotify: импорт «Мне нравится» и твоих плейлистов целиком. Звук идёт из SoundCloud/YouTube по названию и исполнителю. Токен Spotify хранится только на этом устройстве и в облако аккаунта не уходит.</p>
-          <div id="spStatus" class="status">Не подключён</div>
+          <p class="hint">Импорт из Spotify без входа, cookie, токенов и Premium: вставь ссылки на плейлисты, альбомы, артиста или отдельные треки — всё подтянется в библиотеку. Звук идёт из SoundCloud/YouTube по названию и исполнителю.</p>
+          <textarea id="spLinksInput" rows="4" placeholder="https://open.spotify.com/playlist/…&#10;https://open.spotify.com/album/…&#10;https://open.spotify.com/track/…" autocapitalize="off" autocomplete="off" spellcheck="false"></textarea>
           <div class="row wrap">
-            <button id="spLoginBtn" class="btn primary" type="button">Войти через Spotify</button>
-            <button id="spImportBtn" class="btn" type="button" hidden>Импортировать заново</button>
-            <button id="spLogoutBtn" class="btn ghost" type="button" hidden>Выйти</button>
+            <button id="spImportBtn" class="btn primary" type="button">Импортировать из Spotify</button>
           </div>
-          <details id="spSetup" class="guide">
-            <summary>Настройка входа (один раз): Client ID из Spotify for Developers</summary>
-            <ol>
-              <li>Открой <a href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener">developer.spotify.com/dashboard</a> и войди обычным Spotify-аккаунтом. Владельцу приложения нужен <b>Spotify Premium</b> — это требование Spotify с 2026 года.</li>
-              <li>Нажми <b>Create app</b>, укажи любое имя и описание, в поле <b>Redirect URI</b> вставь точно этот адрес: <code id="spRedirectUri">…</code> и сохрани.</li>
-              <li>Скопируй <b>Client ID</b> приложения (Client Secret не нужен). Если библиотека с другого Spotify-аккаунта — добавь его email в <b>User Management</b> (до 5 пользователей, владелец уже разрешён).</li>
-              <li>Вставь Client ID сюда, сохрани и нажми «Войти через Spotify».</li>
-            </ol>
-            <div class="row wrap">
-              <input id="spClientIdInput" type="text" placeholder="Spotify Client ID" autocapitalize="off" autocomplete="off" spellcheck="false" />
-              <button id="spClientIdSaveBtn" class="btn" type="button">Сохранить Client ID</button>
-            </div>
-          </details>
-          <details id="spManual" class="guide">
-            <summary>Если после входа открылся Safari, а не приложение</summary>
-            <p class="hint">Скопируй из Safari адрес страницы (он начинается с <code>https://sync3412.github.io/…</code> и содержит <code>code=…</code>) и вставь его сюда — вход завершится в приложении.</p>
-            <div class="row wrap">
-              <input id="spCallbackInput" type="url" placeholder="https://…?code=…&amp;state=…" autocapitalize="off" autocomplete="off" spellcheck="false" />
-              <button id="spCallbackBtn" class="btn" type="button">Завершить вход</button>
-            </div>
-          </details>
+          <div id="spStatus" class="status">Вставь ссылки и нажми «Импортировать»</div>
           <pre id="spLog" class="log" hidden></pre>
-          <details class="guide">
-            <summary>Импорт одного трека по ссылке</summary>
-            <p class="hint">Вставь <code>https://open.spotify.com/track/…</code> или <code>spotify:track:…</code> — трек добавится в каталог (плейлист Spotify) и заиграет из SoundCloud/YouTube.</p>
-            <div class="row">
-              <input id="spotifyInput" type="url" placeholder="https://open.spotify.com/track/…" autocapitalize="off" autocomplete="off" spellcheck="false" />
-              <button id="spotifyImportBtn" class="btn" type="button">Импортировать</button>
-            </div>
-            <div id="spotifyStatus" class="status"></div>
+          <details id="spSetup" class="guide">
+            <summary>Как скопировать ссылки (работает на телефоне и ПК)</summary>
+            <ol>
+              <li>В Spotify открой нужный плейлист, альбом, артиста или трек → <b>⋯</b> → <b>Поделиться</b> → <b>Копировать ссылку</b>.</li>
+              <li>Вставь ссылки в поле выше — можно сразу несколько, каждую с новой строки (например, все свои плейлисты разом).</li>
+              <li>Нажми <b>«Импортировать из Spotify»</b>. Плейлист сохранится как «Spotify — название» целиком (до 5000 треков), альбом и топ-треки артиста — отдельными плейлистами, одиночный трек попадёт в каталог.</li>
+            </ol>
+            <p class="hint">Вход в аккаунт Spotify не нужен: импортируются публичные ссылки. Приватный плейлист открой в Spotify → Поделиться → Сделать публичным (или скопируй ссылку на публичный). «Мне нравится» без входа Spotify не отдаёт — перенеси его треки в публичный плейлист и вставь ссылку на него. Короткие ссылки spotify.link тоже работают.</p>
           </details>
         </div>
 

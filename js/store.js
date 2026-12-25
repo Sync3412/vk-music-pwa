@@ -33,12 +33,6 @@ const DEFAULTS = {
     yandexRefresh: '',
     yandexUid: '',
     yandexName: '',
-    spotifyToken: '',
-    spotifyRefresh: '',
-    spotifyExpiresAt: 0,
-    spotifyUid: '',
-    spotifyName: '',
-    spotifyClientId: '',
     vkToken: '',
     vkP: '',
     vkRemixsid: '',
@@ -132,6 +126,18 @@ export function loadState() {
           : [],
       },
     };
+    // Old Spotify OAuth/cookie fields are gone; drop them from local state.
+    for (const legacy of [
+      'spotifyToken',
+      'spotifyRefresh',
+      'spotifyExpiresAt',
+      'spotifyClientId',
+      'spotifyCookie',
+      'spotifyUid',
+      'spotifyName',
+    ]) {
+      delete state.config[legacy];
+    }
     migrateLegacyOnline(state);
     return state;
   } catch {

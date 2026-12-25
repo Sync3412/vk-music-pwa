@@ -1,814 +1,1101 @@
-// Spotify account import: OAuth Authorization Code + PKCE, token refresh,
-// paged liked tracks + playlists, Web API track mapping.
+// Spotify tokenless import: public links only (playlist, album, artist,
+// track). No sign-in, no sp_dc cookie, no OAuth/Client ID, no Premium.
 import assert from 'node:assert/strict';
 import {
-  SPOTIFY_AUTH_URL,
-  SPOTIFY_TOKEN_URL,
-  SPOTIFY_API_BASE,
-  SPOTIFY_SCOPES,
-  SPOTIFY_PENDING_KEY,
-  SPOTIFY_PENDING_TTL_MS,
-  pkceChallenge,
-  spotifyRedirectUri,
-  buildSpotifyAuthUrl,
-  startSpotifyAuth,
-  loadSpotifyPending,
-  clearSpotifyPending,
-  parseSpotifyCallbackInput,
-  completeSpotifyAuth,
-  refreshSpotifyToken,
-  trackFromSpotifyApi,
-  trackFromSpotifyPlaylistEntry,
-  importSpotifyAccount,
+  SPOTIFY_LINK_KINDS,
+  SPOTIFY_FREE_PLAYLIST_PAGE,
+  SPOTIFY_MAX_PLAYLIST_TRACKS,
+  SPOTIFY_MAX_LINKS,
+  parseSpotifyLink,
+  splitSpotifyLinks,
+  trackFromSpotifyFree,
+  importSpotifyLinks,
 } from '../js/spotify.js';
+import { Api } from '../js/api.js';
 import * as Store from '../js/store.js';
+import { __test__ as worker, handle as workerHandle } from '../worker/core.js';
 
 const ID = (ch) => ch.repeat(22);
 const A = ID('A');
 const B = ID('B');
 const C = ID('C');
-const D = ID('D');
-const LOCAL = ID('L');
-const EPISODE = ID('E');
+const P1 = ID('P');
+const P2 = ID('Q');
+const P3 = ID('R');
+const Z = ID('Z');
 
-const coverOf = (id) => `https://img/${id}-640.jpg`;
-const rawTrack = (id, name, extra = {}) => ({
+const rawTrack = (id, title, extra = {}) => ({
   id,
-  name,
-  type: 'track',
-  duration_ms: 180000,
+  title,
+  artist: 'Artist A',
+  album: 'Album',
+  durationMs: 180000,
+  cover: `https://img/${id}-640.jpg`,
+  permalink: `https://open.spotify.com/track/${id}`,
   explicit: false,
-  artists: [{ name: 'Artist A' }, { name: 'Artist B' }],
-  album: {
-    name: 'Album',
-    images: [
-      { url: `https://img/${id}-64.jpg`, width: 64, height: 64 },
-      { url: `https://img/${id}-640.jpg`, width: 640, height: 640 },
-    ],
-  },
-  external_urls: { spotify: `https://open.spotify.com/track/${id}` },
   ...extra,
 });
 
-function memStorage(initial = {}) {
-  const map = new Map(Object.entries(initial));
-  return {
-    map,
-    getItem: (k) => (map.has(k) ? map.get(k) : null),
-    setItem: (k, v) => map.set(k, String(v)),
-    removeItem: (k) => map.delete(k),
-  };
-}
-
-function jsonResponse(data, status = 200, headers = {}) {
+function jsonResponse(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
-    headers: { 'content-type': 'application/json', ...headers },
+    headers: { 'content-type': 'application/json' },
   });
 }
 
+function htmlResponse(html, status = 200) {
+  return new Response(html, {
+    status,
+    headers: { 'content-type': 'text/html' },
+  });
+}
+
+function embedHtml(entity) {
+  return (
+    '<html><body><script id="__NEXT_DATA__" type="application/json">' +
+    JSON.stringify({ props: { pageProps: { state: { data: { entity } } } } }) +
+    '</script></body></html>'
+  );
+}
+
 /* ------------------------------------------------------------------ */
-/*  PKCE + redirect URI + auth URL                                     */
+/*  Link parsing                                                       */
 /* ------------------------------------------------------------------ */
 {
-  // RFC 7636 Appendix B test vector.
-  assert.equal(
-    await pkceChallenge('dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk'),
-    'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM'
-  );
+  assert.deepEqual(SPOTIFY_LINK_KINDS, ['track', 'playlist', 'album', 'artist']);
+  assert.deepEqual(parseSpotifyLink(`https://open.spotify.com/playlist/${P1}?si=abc`), {
+    kind: 'playlist',
+    id: P1,
+  });
+  assert.deepEqual(parseSpotifyLink(`https://open.spotify.com/intl-ru/album/${A}?si=x`), {
+    kind: 'album',
+    id: A,
+  });
+  assert.deepEqual(parseSpotifyLink(`https://open.spotify.com/embed/artist/${B}`), {
+    kind: 'artist',
+    id: B,
+  });
+  assert.deepEqual(parseSpotifyLink(`open.spotify.com/track/${C}`), { kind: 'track', id: C });
+  assert.deepEqual(parseSpotifyLink(`spotify:playlist:${P1}?si=abc`), { kind: 'playlist', id: P1 });
+  assert.deepEqual(parseSpotifyLink(`  https://play.spotify.com/album/${P2}  `), {
+    kind: 'album',
+    id: P2,
+  });
 
-  assert.equal(
-    spotifyRedirectUri({ origin: 'https://sync3412.github.io', pathname: '/vk-music-pwa/' }),
-    'https://sync3412.github.io/vk-music-pwa/'
-  );
-  assert.equal(spotifyRedirectUri({ origin: 'http://localhost:8080', pathname: '/' }), 'http://localhost:8080/');
-  assert.equal(spotifyRedirectUri({ origin: 'null', pathname: '/' }), '');
-  assert.equal(spotifyRedirectUri(null), '');
-
-  const url = new URL(
-    await buildSpotifyAuthUrl({
-      clientId: 'client-123',
-      redirectUri: 'https://sync3412.github.io/vk-music-pwa/',
-      state: 'state-xyz',
-      verifier: 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk',
-    })
-  );
-  assert.equal(url.origin + url.pathname, SPOTIFY_AUTH_URL);
-  assert.equal(url.searchParams.get('client_id'), 'client-123');
-  assert.equal(url.searchParams.get('response_type'), 'code');
-  assert.equal(url.searchParams.get('redirect_uri'), 'https://sync3412.github.io/vk-music-pwa/');
-  assert.equal(url.searchParams.get('state'), 'state-xyz');
-  assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
-  assert.equal(url.searchParams.get('code_challenge'), 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM');
-  assert.equal(url.searchParams.get('scope'), SPOTIFY_SCOPES);
-  assert.ok(!url.href.includes('client_secret'));
-  const scopes = url.searchParams.get('scope').split(' ');
-  for (const s of ['user-library-read', 'playlist-read-private', 'playlist-read-collaborative', 'user-read-private']) {
-    assert.ok(scopes.includes(s), `missing scope ${s}`);
+  for (const bad of [
+    '',
+    'not a link',
+    `https://open.spotify.com/user/${P1}`,
+    'https://open.spotify.com/collection/tracks',
+    'https://open.spotify.com/track/short',
+    `https://example.com/track/${A}`,
+    `spotify:user:${P1}`,
+    `spotify:track:${A.slice(1)}`,
+  ]) {
+    assert.equal(parseSpotifyLink(bad), null, `should reject ${bad}`);
   }
-
-  await assert.rejects(
-    () => buildSpotifyAuthUrl({ clientId: '', redirectUri: 'https://x.test/', state: 's', verifier: 'v' }),
-    /Client ID/
-  );
-  await assert.rejects(
-    () => buildSpotifyAuthUrl({ clientId: 'c', redirectUri: '', state: 's', verifier: 'v' }),
-    /redirect URI/
-  );
-  await assert.rejects(
-    () => buildSpotifyAuthUrl({ clientId: 'c', redirectUri: 'https://x.test/', state: '', verifier: 'v' }),
-    /state/
-  );
-  await assert.rejects(
-    () => buildSpotifyAuthUrl({ clientId: 'c', redirectUri: 'https://x.test/', state: 's', verifier: '' }),
-    /code_verifier/
-  );
 }
 
 /* ------------------------------------------------------------------ */
-/*  Callback parsing                                                   */
+/*  Link list splitting                                                */
 /* ------------------------------------------------------------------ */
 {
-  const full = parseSpotifyCallbackInput(
-    'https://sync3412.github.io/vk-music-pwa/?code=abc123&state=st1&extra=1#frag'
-  );
-  assert.deepEqual(full, { code: 'abc123', state: 'st1', error: '', errorDescription: '' });
+  const text = [
+    `"https://open.spotify.com/playlist/${P1}",`,
+    `<https://open.spotify.com/album/${P2}>`,
+    `https://open.spotify.com/track/${A}`,
+    `https://open.spotify.com/playlist/${P1}`,
+    `'spotify:artist:${P3}'`,
+  ].join('\n  ');
+  assert.deepEqual(splitSpotifyLinks(text), [
+    `https://open.spotify.com/playlist/${P1}`,
+    `https://open.spotify.com/album/${P2}`,
+    `https://open.spotify.com/track/${A}`,
+    `spotify:artist:${P3}`,
+  ]);
+  assert.deepEqual(splitSpotifyLinks('   \n\t '), []);
 
-  const bare = parseSpotifyCallbackInput('code=xyz&state=q');
-  assert.equal(bare.code, 'xyz');
-  assert.equal(bare.state, 'q');
-
-  const hash = parseSpotifyCallbackInput('https://sync3412.github.io/vk-music-pwa/#code=h1&state=h2');
-  assert.equal(hash.code, 'h1');
-  assert.equal(hash.state, 'h2');
-
-  const err = parseSpotifyCallbackInput(
-    'https://sync3412.github.io/vk-music-pwa/?error=access_denied&error_description=Denied%20by%20user&state=x'
-  );
-  assert.equal(err.error, 'access_denied');
-  assert.equal(err.errorDescription, 'Denied by user');
-
-  assert.deepEqual(parseSpotifyCallbackInput(''), { code: '', state: '', error: '', errorDescription: '' });
+  const many = Array.from(
+    { length: SPOTIFY_MAX_LINKS + 15 },
+    (_, i) => `https://open.spotify.com/track/${String(i).padStart(22, 'a')}`
+  ).join(' ');
+  assert.equal(splitSpotifyLinks(many).length, SPOTIFY_MAX_LINKS);
 }
 
 /* ------------------------------------------------------------------ */
-/*  startSpotifyAuth: pending state stored in localStorage              */
+/*  Worker-parsed track -> catalog track mapping                       */
 /* ------------------------------------------------------------------ */
-const storage = memStorage();
-let pending;
 {
-  const url = new URL(
-    await startSpotifyAuth({
-      clientId: 'client-123',
-      redirectUri: 'https://sync3412.github.io/vk-music-pwa/',
-      storage,
-      now: () => 1000,
-    })
-  );
-  pending = loadSpotifyPending(storage);
-  assert.ok(pending, 'pending PKCE record stored');
-  assert.equal(pending.clientId, 'client-123');
-  assert.equal(pending.redirectUri, 'https://sync3412.github.io/vk-music-pwa/');
-  assert.equal(pending.createdAt, 1000);
-  assert.match(pending.verifier, /^[A-Za-z0-9_-]{43}$/);
-  assert.match(pending.state, /^[A-Za-z0-9_-]{22}$/);
-  assert.equal(url.searchParams.get('state'), pending.state);
-  assert.equal(url.searchParams.get('code_challenge'), await pkceChallenge(pending.verifier));
-  assert.equal(url.searchParams.get('code_challenge_method'), 'S256');
-  assert.ok(storage.getItem(SPOTIFY_PENDING_KEY));
+  const mapped = trackFromSpotifyFree(rawTrack(A, 'Song', { explicit: true }));
+  assert.equal(mapped.id, `spotify:${A}`);
+  assert.equal(mapped.source, 'spotify');
+  assert.equal(mapped.sourceKey, A);
+  assert.equal(mapped.providerId, A);
+  assert.equal(mapped.title, 'Song');
+  assert.equal(mapped.artist, 'Artist A');
+  assert.equal(mapped.album, 'Album');
+  assert.equal(mapped.durationMs, 180000);
+  assert.equal(mapped.cover, `https://img/${A}-640.jpg`);
+  assert.equal(mapped.permalink, `https://open.spotify.com/track/${A}`);
+  assert.equal(mapped.preview, false);
+  assert.equal(mapped.metrics.explicit, true);
 
-  // A fresh call rotates state + verifier.
-  await startSpotifyAuth({
-    clientId: 'client-123',
-    redirectUri: 'https://sync3412.github.io/vk-music-pwa/',
-    storage,
-    now: () => 1000,
-  });
-  const second = loadSpotifyPending(storage);
-  assert.notEqual(second.state, pending.state);
-  assert.notEqual(second.verifier, pending.verifier);
-
-  await assert.rejects(() => startSpotifyAuth({ clientId: '', redirectUri: 'https://x.test/', storage }), /Client ID/);
-  await assert.rejects(() => startSpotifyAuth({ clientId: 'c', redirectUri: '', storage }), /redirect URI/);
-  await assert.rejects(() => startSpotifyAuth({ clientId: 'c', redirectUri: 'https://x.test/', storage: null }), /localStorage/);
+  const clean = trackFromSpotifyFree(rawTrack(B, 'Clean'));
+  assert.equal(clean.metrics && clean.metrics.explicit, undefined);
+  assert.equal(trackFromSpotifyFree(null), null);
+  assert.equal(trackFromSpotifyFree({ id: 'bad' }), null);
+  assert.equal(trackFromSpotifyFree({ id: A, title: '' }), null);
 }
 
 /* ------------------------------------------------------------------ */
-/*  completeSpotifyAuth: code exchange, state checks, error paths       */
+/*  Api methods: no auth headers, page size clamps                     */
 /* ------------------------------------------------------------------ */
 {
-  const s = memStorage();
-  await startSpotifyAuth({
-    clientId: 'client-123',
-    redirectUri: 'https://sync3412.github.io/vk-music-pwa/',
-    storage: s,
-    now: () => 5000,
-  });
-  const p = loadSpotifyPending(s);
+  const api = new Api(() => 'https://proxy.test');
   const calls = [];
-  const fetchMock = async (url, init = {}) => {
-    calls.push({ url: String(url), init });
-    return jsonResponse({
-      access_token: 'at-1',
-      token_type: 'Bearer',
-      expires_in: 3600,
-      refresh_token: 'rt-1',
-      scope: 'user-library-read playlist-read-private',
-    });
+  api.request = async (path, opts) => {
+    calls.push({ path, opts });
+    return { ok: true };
   };
-  const tokens = await completeSpotifyAuth({
-    input: `https://sync3412.github.io/vk-music-pwa/?code=the-code&state=${p.state}`,
-    storage: s,
-    fetchImpl: fetchMock,
-    now: () => 5000,
-  });
-  assert.equal(calls.length, 1);
-  assert.equal(calls[0].url, SPOTIFY_TOKEN_URL);
-  assert.equal(calls[0].init.method, 'POST');
-  assert.equal(calls[0].init.headers['content-type'], 'application/x-www-form-urlencoded');
-  const body = new URLSearchParams(calls[0].init.body);
-  assert.equal(body.get('grant_type'), 'authorization_code');
-  assert.equal(body.get('code'), 'the-code');
-  assert.equal(body.get('redirect_uri'), 'https://sync3412.github.io/vk-music-pwa/');
-  assert.equal(body.get('client_id'), 'client-123');
-  assert.equal(body.get('code_verifier'), p.verifier);
-  assert.equal(body.get('client_secret'), null);
-  assert.equal(tokens.accessToken, 'at-1');
-  assert.equal(tokens.refreshToken, 'rt-1');
-  assert.equal(tokens.expiresAt, 5000 + 3600 * 1000);
-  assert.equal(tokens.scope, 'user-library-read playlist-read-private');
-  assert.equal(loadSpotifyPending(s), null, 'pending state consumed after exchange');
-}
-
-{
-  // state mismatch clears pending and refuses to exchange.
-  const s = memStorage();
-  await startSpotifyAuth({ clientId: 'c', redirectUri: 'https://x.test/', storage: s, now: () => 1 });
-  let called = false;
-  await assert.rejects(
-    () =>
-      completeSpotifyAuth({
-        input: 'https://x.test/?code=abc&state=wrong-state',
-        storage: s,
-        fetchImpl: async () => {
-          called = true;
-          return jsonResponse({});
-        },
-        now: () => 2,
-      }),
-    /state/
+  await api.spotifyLink(`https://open.spotify.com/playlist/${P1}`);
+  await api.spotifyPlaylistPage(`spotify:playlist:${P2}`, 10, 500);
+  await api.spotifyPlaylistPage(P1, -5, 0);
+  assert.equal(
+    calls[0].path,
+    `/sp/link?url=${encodeURIComponent(`https://open.spotify.com/playlist/${P1}`)}`
   );
-  assert.equal(called, false);
-  assert.equal(loadSpotifyPending(s), null);
-}
-
-{
-  // expired pending state (10 minutes).
-  const s = memStorage();
-  await startSpotifyAuth({ clientId: 'c', redirectUri: 'https://x.test/', storage: s, now: () => 100 });
-  const p = loadSpotifyPending(s);
-  await assert.rejects(
-    () =>
-      completeSpotifyAuth({
-        input: `https://x.test/?code=abc&state=${p.state}`,
-        storage: s,
-        fetchImpl: async () => jsonResponse({ access_token: 'never' }),
-        now: () => 100 + SPOTIFY_PENDING_TTL_MS + 1,
-      }),
-    /истекла/
-  );
-  assert.equal(loadSpotifyPending(s), null);
-}
-
-{
-  // callback error from Spotify (user denied).
-  const s = memStorage();
-  await startSpotifyAuth({ clientId: 'c', redirectUri: 'https://x.test/', storage: s });
-  await assert.rejects(
-    () =>
-      completeSpotifyAuth({
-        input: 'https://x.test/?error=access_denied&error_description=User%20denied&state=x',
-        storage: s,
-      }),
-    /доступ отклонён/
-  );
-  assert.equal(loadSpotifyPending(s), null);
-}
-
-{
-  // token endpoint rejects the code: pending cleared, status surfaced.
-  const s = memStorage();
-  await startSpotifyAuth({ clientId: 'c', redirectUri: 'https://x.test/', storage: s, now: () => 1 });
-  const p = loadSpotifyPending(s);
-  await assert.rejects(
-    () =>
-      completeSpotifyAuth({
-        input: `https://x.test/?code=bad&state=${p.state}`,
-        storage: s,
-        fetchImpl: async () => jsonResponse({ error: 'invalid_grant', error_description: 'Invalid authorization code' }, 400),
-        now: () => 2,
-      }),
-    (e) => e.status === 400 && /Invalid authorization code/.test(e.message)
-  );
-  assert.equal(loadSpotifyPending(s), null);
-  await assert.rejects(() => completeSpotifyAuth({ input: '', storage: s }), /code\/state/);
+  assert.equal(calls[0].opts.hedge, false);
+  assert.equal(calls[0].opts.headers, undefined);
+  assert.equal(calls[1].path, `/sp/playlist?id=${P2}&offset=10&limit=343`);
+  assert.equal(calls[2].path, `/sp/playlist?id=${P1}&offset=0&limit=1`);
+  for (const call of calls) {
+    assert.equal(call.opts.headers, undefined, 'no token/cookie headers on Spotify requests');
+    assert.equal(call.opts.hedge, false);
+  }
 }
 
 /* ------------------------------------------------------------------ */
-/*  refreshSpotifyToken                                                */
+/*  importSpotifyLinks: playlist paging + album/artist/track links     */
 /* ------------------------------------------------------------------ */
 {
-  let seen = null;
-  const fresh = await refreshSpotifyToken({
-    clientId: 'client-123',
-    refreshToken: 'rt-old',
-    now: () => 10000,
-    fetchImpl: async (url, init) => {
-      seen = { url: String(url), init };
-      return jsonResponse({ access_token: 'at-new', expires_in: 3600 });
-    },
-  });
-  assert.equal(seen.url, SPOTIFY_TOKEN_URL);
-  const body = new URLSearchParams(seen.init.body);
-  assert.equal(body.get('grant_type'), 'refresh_token');
-  assert.equal(body.get('refresh_token'), 'rt-old');
-  assert.equal(body.get('client_id'), 'client-123');
-  assert.equal(fresh.accessToken, 'at-new');
-  assert.equal(fresh.refreshToken, 'rt-old', 'keeps old refresh token when Spotify does not rotate');
-  assert.equal(fresh.expiresAt, 10000 + 3600 * 1000);
-
-  const rotated = await refreshSpotifyToken({
-    clientId: 'client-123',
-    refreshToken: 'rt-old',
-    now: () => 10000,
-    fetchImpl: async () => jsonResponse({ access_token: 'at-2', refresh_token: 'rt-new', expires_in: 1800 }),
-  });
-  assert.equal(rotated.refreshToken, 'rt-new');
-  assert.equal(rotated.expiresAt, 10000 + 1800 * 1000);
-
-  await assert.rejects(() => refreshSpotifyToken({ clientId: '', refreshToken: 'rt' }), /Client ID/);
-  await assert.rejects(
-    () => refreshSpotifyToken({ clientId: 'c', refreshToken: '' }),
-    (e) => e.status === 401 && /истекла/.test(e.message)
-  );
-  await assert.rejects(
-    () =>
-      refreshSpotifyToken({
-        clientId: 'c',
-        refreshToken: 'rt',
-        fetchImpl: async () => jsonResponse({ error: 'invalid_grant', error_description: 'Refresh token revoked' }, 400),
-      }),
-    (e) => e.status === 400 && /Refresh token revoked/.test(e.message)
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/*  Web API track mapping                                              */
-/* ------------------------------------------------------------------ */
-{
-  const t = trackFromSpotifyApi(rawTrack(A, 'Alpha', { explicit: true }));
-  assert.equal(t.id, `spotify:${A}`);
-  assert.equal(t.source, 'spotify');
-  assert.equal(t.sourceKey, A);
-  assert.equal(t.providerId, A);
-  assert.equal(t.title, 'Alpha');
-  assert.equal(t.artist, 'Artist A, Artist B');
-  assert.equal(t.album, 'Album');
-  assert.equal(t.durationMs, 180000);
-  assert.equal(t.cover, coverOf(A));
-  assert.equal(t.permalink, `https://open.spotify.com/track/${A}`);
-  assert.equal(t.preview, false);
-  assert.equal(t.metrics.explicit, true);
-
-  const plain = trackFromSpotifyApi({ ...rawTrack(B, 'Beta'), explicit: false, artists: [], album: {}, external_urls: {} });
-  assert.equal(plain.artist, 'Spotify');
-  assert.equal(plain.album, '');
-  assert.equal(plain.cover, '');
-  assert.equal(plain.permalink, `https://open.spotify.com/track/${B}`);
-  assert.equal(plain.metrics, undefined);
-
-  assert.equal(trackFromSpotifyApi(null), null);
-  assert.equal(trackFromSpotifyApi({ ...rawTrack(A, ''), name: '' }), null);
-  assert.equal(trackFromSpotifyApi({ ...rawTrack(A, 'X'), id: 'too-short' }), null);
-  assert.equal(trackFromSpotifyApi({ ...rawTrack(LOCAL, 'Local'), is_local: true }), null);
-  assert.equal(trackFromSpotifyApi({ ...rawTrack(EPISODE, 'Episode'), type: 'episode' }), null);
-
-  assert.equal(trackFromSpotifyPlaylistEntry({ item: rawTrack(A, 'Alpha') }).id, `spotify:${A}`);
-  assert.equal(trackFromSpotifyPlaylistEntry({ track: rawTrack(B, 'Beta') }).id, `spotify:${B}`);
-  assert.equal(trackFromSpotifyPlaylistEntry({ item: { ...rawTrack(LOCAL, 'Local'), is_local: true } }), null);
-  assert.equal(trackFromSpotifyPlaylistEntry({ item: { ...rawTrack(EPISODE, 'Ep'), type: 'episode' } }), null);
-  assert.equal(trackFromSpotifyPlaylistEntry({ item: null }), null);
-  assert.equal(trackFromSpotifyPlaylistEntry(null), null);
-}
-
-/* ------------------------------------------------------------------ */
-/*  importSpotifyAccount: profile + liked tracks + playlists           */
-/* ------------------------------------------------------------------ */
-{
-  const calls = [];
+  const pageCalls = [];
+  const linkCalls = [];
   const logs = [];
-  const fetchMock = async (url, init = {}) => {
-    const u = new URL(String(url));
-    const rec = { url: String(url), path: u.pathname, method: init.method || 'GET', init };
-    calls.push(rec);
-    if (u.pathname === '/v1/me') return jsonResponse({ id: 'u1', display_name: 'Tester' });
-
-    if (u.pathname === '/v1/me/tracks') {
-      const offset = Number(u.searchParams.get('offset'));
-      assert.equal(u.searchParams.get('limit'), '50');
-      if (offset === 0) {
-        return jsonResponse({
-          items: [
-            { added_at: 't', track: rawTrack(A, 'Alpha') },
-            { added_at: 't', track: { ...rawTrack(LOCAL, 'Local File'), is_local: true } },
-            { added_at: 't', track: rawTrack(B, 'Beta') },
-          ],
-          total: 4,
-          next: `${SPOTIFY_API_BASE}/me/tracks?offset=3&limit=50`,
-        });
+  const api = {
+    async spotifyLink(token) {
+      linkCalls.push(token);
+      if (token.includes(P1)) {
+        return {
+          ok: true,
+          kind: 'playlist',
+          id: P1,
+          name: 'Road Trip',
+          owner: 'Killy',
+          cover: 'https://img/pl.jpg',
+          total: 3,
+          offset: 0,
+          limit: 100,
+          nextOffset: 2,
+          items: [rawTrack(A, 'One'), rawTrack(B, 'Two')],
+        };
       }
-      if (offset === 3) {
-        return jsonResponse({
-          items: [
-            { added_at: 't', track: rawTrack(C, 'Gamma') },
-            { added_at: 't', track: rawTrack(A, 'Alpha') },
-          ],
-          total: 4,
-          next: null,
-        });
+      if (token.includes(P2)) {
+        return {
+          ok: true,
+          kind: 'album',
+          id: P2,
+          name: 'Album X',
+          cover: 'https://img/al.jpg',
+          total: 2,
+          offset: 0,
+          nextOffset: 2,
+          items: [rawTrack(B, 'Two'), rawTrack(C, 'Three', { explicit: true })],
+        };
       }
-      throw new Error('unexpected tracks offset ' + offset);
-    }
-
-    if (u.pathname === '/v1/me/playlists') {
-      assert.equal(u.searchParams.get('limit'), '50');
-      return jsonResponse({
-        items: [
-          { id: 'p1', name: 'Chill', images: [{ url: 'https://pl/1-640.jpg', width: 640, height: 640 }] },
-          { id: 'p2', name: 'Broken', images: [] },
-          { id: 'p3', name: 'Empty', images: [] },
-        ],
-        total: 3,
-        next: null,
-      });
-    }
-
-    if (u.pathname === '/v1/playlists/p1/items') {
-      assert.equal(u.searchParams.get('limit'), '100');
-      return jsonResponse({
-        items: [
-          { item: rawTrack(B, 'Beta') },
-          { item: rawTrack(D, 'Delta', { explicit: true }) },
-          { item: { ...rawTrack(LOCAL, 'Local File'), is_local: true } },
-          { item: { ...rawTrack(EPISODE, 'Episode'), type: 'episode' } },
-        ],
-        total: 4,
-        next: null,
-      });
-    }
-
-    if (u.pathname === '/v1/playlists/p2/items') {
-      return jsonResponse({ error: { status: 403, message: 'Forbidden' } }, 403);
-    }
-
-    if (u.pathname === '/v1/playlists/p2/tracks') {
-      return jsonResponse({
-        items: [
-          { track: rawTrack(C, 'Gamma') },
-          { track: { ...rawTrack(LOCAL, 'Local File'), is_local: true } },
-        ],
-        total: 2,
-        next: null,
-      });
-    }
-
-    if (u.pathname === '/v1/playlists/p3/items') {
-      return jsonResponse({ items: [], total: 0, next: null });
-    }
-
-    throw new Error('unexpected fetch ' + url);
+      if (token.endsWith(P3)) {
+        return {
+          ok: true,
+          kind: 'artist',
+          id: P3,
+          name: 'Artist Y',
+          cover: 'https://img/ar.jpg',
+          total: 1,
+          offset: 0,
+          nextOffset: 1,
+          items: [rawTrack(C, 'Three')],
+        };
+      }
+      if (token.endsWith(A)) {
+        return {
+          ok: true,
+          kind: 'track',
+          id: A,
+          name: 'One',
+          owner: 'Artist A',
+          cover: `https://img/${A}-640.jpg`,
+          total: 1,
+          offset: 0,
+          nextOffset: 1,
+          items: [rawTrack(A, 'One')],
+        };
+      }
+      throw new Error(`unexpected link ${token}`);
+    },
+    async spotifyPlaylistPage(id, offset, limit) {
+      pageCalls.push({ id, offset, limit });
+      assert.equal(id, P1);
+      assert.equal(limit, SPOTIFY_FREE_PLAYLIST_PAGE);
+      if (offset === 2) {
+        return {
+          ok: true,
+          id: P1,
+          name: 'Road Trip',
+          cover: '',
+          total: 3,
+          offset: 2,
+          limit,
+          nextOffset: 3,
+          items: [rawTrack(C, 'Three'), rawTrack(A, 'One duplicate')],
+        };
+      }
+      return { ok: true, total: 3, offset, nextOffset: offset, items: [] };
+    },
   };
 
-  const result = await importSpotifyAccount({
-    clientId: 'client-123',
-    accessToken: 'at-1',
-    refreshToken: 'rt-1',
-    expiresAt: Date.now() + 3600000,
-    fetchImpl: fetchMock,
-    log: (line) => logs.push(String(line)),
-  });
+  const input = [
+    `spotify:playlist:${P1}`,
+    `https://open.spotify.com/album/${P2}?si=1`,
+    `https://open.spotify.com/artist/${P3}`,
+    `https://open.spotify.com/track/${A}`,
+  ].join('\n');
+  const result = await importSpotifyLinks(input, { api, log: (m) => logs.push(m) });
 
-  // Every API call carries the bearer token.
-  for (const c of calls) assert.equal(c.init.headers.authorization, 'Bearer at-1');
-  assert.equal(calls[0].path, '/v1/me');
-  assert.ok(calls.some((c) => c.path === '/v1/playlists/p2/tracks'), 'falls back to legacy /tracks on 403');
-  assert.ok(!calls.some((c) => c.path.includes('/v1/me/player')), 'no player/playback scopes needed');
-
-  assert.deepEqual(result.profile, { id: 'u1', name: 'Tester', login: 'Tester' });
-
-  // Liked = [A, B] page 0 + [C, dup A] page 1; local skipped.
-  const liked = result.playlists.find((p) => p.id === 'sp:liked:u1');
-  assert.ok(liked);
-  assert.equal(liked.source, 'spotify');
-  assert.equal(liked.sourceId, 'liked:u1');
-  assert.equal(liked.title, 'Spotify — Мне нравится');
-  assert.equal(liked.cover, coverOf(A));
-  assert.deepEqual(liked.trackIds, [`spotify:${A}`, `spotify:${B}`, `spotify:${C}`]);
-
-  const p1 = result.playlists.find((p) => p.id === 'sp:u1:p1');
-  assert.ok(p1);
-  assert.equal(p1.source, 'spotify');
-  assert.equal(p1.sourceId, 'p1');
-  assert.equal(p1.title, 'Spotify — Chill');
-  assert.equal(p1.cover, 'https://pl/1-640.jpg');
-  assert.deepEqual(p1.trackIds, [`spotify:${B}`, `spotify:${D}`]);
-
-  const p2 = result.playlists.find((p) => p.id === 'sp:u1:p2');
-  assert.ok(p2);
-  assert.equal(p2.title, 'Spotify — Broken');
-  assert.equal(p2.cover, coverOf(C), 'falls back to first track cover when playlist has no image');
-  assert.deepEqual(p2.trackIds, [`spotify:${C}`]);
-
-  assert.ok(!result.playlists.some((p) => p.id === 'sp:u1:p3'), 'empty playlist skipped');
-  assert.equal(result.playlists.length, 3);
-
-  // Unique catalog tracks across liked + playlists (B deduped; C kept from liked).
+  assert.equal(linkCalls.length, 4);
+  assert.equal(result.tracks.length, 3);
   assert.deepEqual(
     result.tracks.map((t) => t.id).sort(),
-    [`spotify:${A}`, `spotify:${B}`, `spotify:${C}`, `spotify:${D}`].sort()
+    [`spotify:${A}`, `spotify:${B}`, `spotify:${C}`].sort()
   );
-  const d = result.tracks.find((t) => t.id === `spotify:${D}`);
-  assert.equal(d.title, 'Delta');
-  assert.equal(d.metrics.explicit, true);
-  const b = result.tracks.find((t) => t.id === `spotify:${B}`);
-  assert.equal(b.metrics.sourceLiked, true);
-  assert.equal(d.metrics.sourceLiked, undefined);
+  const trackC = result.tracks.find((t) => t.id === `spotify:${C}`);
+  assert.equal(trackC.title, 'Three');
+  assert.equal(trackC.metrics.explicit, true);
+  const trackA = result.tracks.find((t) => t.id === `spotify:${A}`);
+  assert.equal(trackA.title, 'One');
+  assert.equal(trackA.preview, false);
 
-  // Logs record progress and the skipped legacy playlist fallback path.
-  assert.ok(logs.some((l) => /профиль Tester/.test(l)));
-  assert.ok(logs.some((l) => /«Мне нравится»/.test(l)));
-  assert.ok(logs.some((l) => /итого 4 уникальных треков, 3 плейлистов/.test(l)));
+  assert.equal(result.playlists.length, 4);
+  const byId = Object.fromEntries(result.playlists.map((p) => [p.id, p]));
+  const pl = byId[`sp:playlist:${P1}`];
+  assert.ok(pl, 'playlist imported');
+  assert.equal(pl.source, 'spotify');
+  assert.equal(pl.sourceId, `playlist:${P1}`);
+  assert.equal(pl.title, 'Spotify — Road Trip');
+  assert.equal(pl.cover, 'https://img/pl.jpg');
+  assert.deepEqual(pl.trackIds, [`spotify:${A}`, `spotify:${B}`, `spotify:${C}`]);
 
-  // Merge into state: catalog tracks + playlists land; re-import is idempotent.
+  const al = byId[`sp:album:${P2}`];
+  assert.ok(al, 'album imported');
+  assert.equal(al.sourceId, `album:${P2}`);
+  assert.equal(al.title, 'Spotify — Album X');
+  assert.equal(al.cover, 'https://img/al.jpg');
+  assert.deepEqual(al.trackIds, [`spotify:${B}`, `spotify:${C}`]);
+
+  const ar = byId[`sp:artist:${P3}`];
+  assert.ok(ar, 'artist imported');
+  assert.equal(ar.sourceId, `artist:${P3}`);
+  assert.equal(ar.title, 'Spotify — Artist Y');
+  assert.deepEqual(ar.trackIds, [`spotify:${C}`]);
+
+  const tr = byId[`sp:track:${A}`];
+  assert.ok(tr, 'track imported');
+  assert.equal(tr.sourceId, `track:${A}`);
+  assert.equal(tr.title, 'Spotify — One');
+  assert.deepEqual(tr.trackIds, [`spotify:${A}`]);
+
+  assert.deepEqual(
+    result.entries.map((e) => `${e.kind}:${e.id}:${e.count}`),
+    [`playlist:${P1}:3`, `album:${P2}:2`, `artist:${P3}:1`, `track:${A}:1`]
+  );
+  assert.equal(result.entries[0].playlistId, `sp:playlist:${P1}`);
+  assert.deepEqual(pageCalls, [{ id: P1, offset: 2, limit: SPOTIFY_FREE_PLAYLIST_PAGE }]);
+  assert.ok(logs.some((m) => /плейлист «Road Trip»: 3 треков/.test(m)));
+  assert.ok(logs.some((m) => /альбом «Album X»: 2 треков/.test(m)));
+  assert.ok(logs.some((m) => /артист «Artist Y»: 1 треков/.test(m)));
+  assert.ok(logs.some((m) => /трек «One»: 1 треков/.test(m)));
+  assert.ok(logs.some((m) => /итого 3 уникальных треков, 4 плейлистов/.test(m)));
+
+  // Result merges into the local store and the playlists stay playable.
   const st = Store.defaultState();
   Store.mergeImport(st, result);
-  assert.equal(Object.keys(st.catalog).length, 4);
-  assert.ok(st.catalog[`spotify:${D}`]);
-  assert.equal(st.playlists.length, 3);
-  Store.mergeImport(st, result);
-  assert.equal(st.playlists.length, 3, 'playlists upsert by id');
-  assert.equal(st.playlists.find((p) => p.id === 'sp:u1:p1').trackIds.length, 2);
+  assert.equal(st.playlists.length, 4);
+  assert.ok(st.catalog[`spotify:${A}`]);
+  assert.ok(st.catalog[`spotify:${C}`]);
 }
 
 /* ------------------------------------------------------------------ */
-/*  importSpotifyAccount: expiry refresh + 401 refresh + onToken       */
+/*  importSpotifyLinks: guards, failures, bounds                       */
 /* ------------------------------------------------------------------ */
 {
-  // Expired token is refreshed before the first API call.
-  const calls = [];
-  let nowMs = 1_000_000;
-  const persisted = [];
-  const result = await importSpotifyAccount({
-    clientId: 'client-123',
-    accessToken: 'stale',
-    refreshToken: 'rt-old',
-    expiresAt: nowMs - 1,
-    now: () => nowMs,
-    onToken: (t) => persisted.push(t),
-    fetchImpl: async (url, init = {}) => {
-      const u = new URL(String(url));
-      calls.push({ url: String(url), path: u.pathname, init });
-      if (String(url) === SPOTIFY_TOKEN_URL) {
-        return jsonResponse({ access_token: 'fresh', refresh_token: 'rt-new', expires_in: 3600 });
-      }
-      if (u.pathname === '/v1/me') return jsonResponse({ id: 'u2', display_name: 'Refresh User' });
-      if (u.pathname === '/v1/me/tracks') {
-        return jsonResponse({ items: [{ track: rawTrack(A, 'Alpha') }], total: 1, next: null });
-      }
-      if (u.pathname === '/v1/me/playlists') return jsonResponse({ items: [], total: 0, next: null });
-      throw new Error('unexpected ' + url);
-    },
-  });
-  assert.equal(calls[0].url, SPOTIFY_TOKEN_URL);
-  assert.equal(calls[0].init.method, 'POST');
-  const tokenBody = new URLSearchParams(calls[0].init.body);
-  assert.equal(tokenBody.get('grant_type'), 'refresh_token');
-  assert.equal(tokenBody.get('refresh_token'), 'rt-old');
-  assert.equal(tokenBody.get('client_id'), 'client-123');
-  assert.equal(calls[1].path, '/v1/me');
-  assert.equal(calls[1].init.headers.authorization, 'Bearer fresh');
-  assert.equal(persisted.length, 1);
-  assert.equal(persisted[0].accessToken, 'fresh');
-  assert.equal(persisted[0].refreshToken, 'rt-new');
-  assert.equal(persisted[0].expiresAt, nowMs + 3600 * 1000);
-  assert.equal(result.profile.id, 'u2');
-  assert.equal(result.playlists[0].id, 'sp:liked:u2');
-}
+  await assert.rejects(() => importSpotifyLinks('   '), /Вставь хотя бы одну ссылку Spotify/);
+  await assert.rejects(
+    () => importSpotifyLinks(`https://open.spotify.com/track/${A}`, { api: {} }),
+    /Прокси не поддерживает импорт Spotify/
+  );
+  await assert.rejects(
+    () => importSpotifyLinks(`https://open.spotify.com/track/${A}`, { api: null }),
+    /Прокси не поддерживает импорт Spotify/
+  );
 
-{
-  // Server-side 401 on the first call triggers one refresh and a retry.
-  const calls = [];
-  const persisted = [];
-  let meHits = 0;
-  const result = await importSpotifyAccount({
-    clientId: 'client-123',
-    accessToken: 'old-at',
-    refreshToken: 'rt-old',
-    expiresAt: Date.now() + 3600000 * 10,
-    now: () => 1_000_000,
-    onToken: (t) => persisted.push(t),
-    fetchImpl: async (url, init = {}) => {
-      const u = new URL(String(url));
-      calls.push({ url: String(url), init });
-      if (String(url) === SPOTIFY_TOKEN_URL) {
-        return jsonResponse({ access_token: 'new-at', expires_in: 3600 });
-      }
-      if (u.pathname === '/v1/me') {
-        meHits++;
-        if (meHits === 1) return jsonResponse({ error: { status: 401, message: 'The access token expired' } }, 401);
-        return jsonResponse({ id: 'u3', display_name: 'Retry User' });
-      }
-      if (u.pathname === '/v1/me/tracks') return jsonResponse({ items: [{ track: rawTrack(B, 'Beta') }], total: 1, next: null });
-      if (u.pathname === '/v1/me/playlists') return jsonResponse({ items: [], total: 0, next: null });
-      throw new Error('unexpected ' + url);
+  // Every link fails -> the first error is rethrown.
+  const alwaysFail = {
+    async spotifyLink() {
+      throw new Error('плейлист Spotify не найден или приватный');
     },
-  });
-  assert.equal(meHits, 2);
-  assert.equal(calls[0].init.headers.authorization, 'Bearer old-at');
-  assert.equal(calls[1].url, SPOTIFY_TOKEN_URL);
-  assert.equal(calls[2].url, `${SPOTIFY_API_BASE}/me`);
-  assert.equal(calls[2].init.headers.authorization, 'Bearer new-at');
-  assert.equal(persisted.length, 1);
-  assert.equal(persisted[0].accessToken, 'new-at');
-  assert.equal(persisted[0].refreshToken, 'rt-old', 'refresh token kept when not rotated');
-  assert.equal(result.profile.id, 'u3');
-}
+    async spotifyPlaylistPage() {
+      throw new Error('should not be called');
+    },
+  };
+  await assert.rejects(
+    () => importSpotifyLinks(`https://open.spotify.com/playlist/${P1}`, { api: alwaysFail }),
+    /не найден или приватный/
+  );
 
-{
-  // Refresh failure (revoked refresh token) surfaces as 401 session expiry.
+  // Partial failure: successful links still import, the failure is logged.
+  const partialLogs = [];
+  let partialLink = 0;
+  const partialApi = {
+    async spotifyLink() {
+      partialLink++;
+      if (partialLink === 1) throw new Error('альбом не найден');
+      return {
+        ok: true,
+        kind: 'track',
+        id: B,
+        name: 'Two',
+        total: 1,
+        offset: 0,
+        nextOffset: 1,
+        items: [rawTrack(B, 'Two')],
+      };
+    },
+    async spotifyPlaylistPage() {
+      throw new Error('should not be called');
+    },
+  };
+  const partial = await importSpotifyLinks(
+    `https://open.spotify.com/album/${P2}\nhttps://open.spotify.com/track/${B}`,
+    { api: partialApi, log: (m) => partialLogs.push(m) }
+  );
+  assert.equal(partial.playlists.length, 1);
+  assert.deepEqual(partial.playlists[0].trackIds, [`spotify:${B}`]);
+  assert.ok(partialLogs.some((m) => /ссылка пропущена — альбом не найден/.test(m)));
+  assert.ok(partialLogs.some((m) => /пропущено ссылок: 1/.test(m)));
+
+  // Empty pages / bogus ids are skipped; only-empty result fails cleanly.
+  const emptyLogs = [];
+  const emptyApi = {
+    async spotifyLink(token) {
+      if (token.endsWith(P1)) {
+        return { ok: true, kind: 'playlist', id: P1, name: 'Empty', total: 0, items: [] };
+      }
+      if (token.endsWith(P2)) {
+        return { ok: true, kind: 'playlist', id: 'bad', name: 'Bogus', items: [rawTrack(A, 'One')] };
+      }
+      return null;
+    },
+    async spotifyPlaylistPage() {
+      throw new Error('should not be called');
+    },
+  };
   await assert.rejects(
     () =>
-      importSpotifyAccount({
-        clientId: 'client-123',
-        accessToken: 'old-at',
-        refreshToken: 'rt-bad',
-        expiresAt: 0,
-        fetchImpl: async (url) => {
-          if (String(url) === SPOTIFY_TOKEN_URL) {
-            return jsonResponse({ error: 'invalid_grant', error_description: 'Refresh token revoked' }, 400);
-          }
-          return jsonResponse({ error: { status: 401 } }, 401);
-        },
-      }),
-    (e) => e.status === 401 && /Сессия Spotify истекла/.test(e.message)
-  );
-}
-
-/* ------------------------------------------------------------------ */
-/*  importSpotifyAccount: 429 Retry-After, falling back, error paths   */
-/* ------------------------------------------------------------------ */
-{
-  // 429 with Retry-After waits and retries the same page.
-  const sleeps = [];
-  const logs = [];
-  let tracksHits = 0;
-  const result = await importSpotifyAccount({
-    clientId: 'cid',
-    accessToken: 'at',
-    expiresAt: Date.now() + 3600000,
-    sleep: async (ms) => {
-      sleeps.push(ms);
-    },
-    log: (l) => logs.push(String(l)),
-    fetchImpl: async (url) => {
-      const u = new URL(String(url));
-      if (u.pathname === '/v1/me') return jsonResponse({ id: 'u4' });
-      if (u.pathname === '/v1/me/tracks') {
-        tracksHits++;
-        if (tracksHits === 1) {
-          return jsonResponse({ error: { status: 429, message: 'Rate limit exceeded' } }, 429, { 'retry-after': '2' });
-        }
-        return jsonResponse({ items: [{ track: rawTrack(A, 'Alpha') }], total: 1, next: null });
-      }
-      if (u.pathname === '/v1/me/playlists') return jsonResponse({ items: [], total: 0, next: null });
-      throw new Error('unexpected ' + url);
-    },
-  });
-  assert.deepEqual(sleeps, [2000]);
-  assert.equal(tracksHits, 2);
-  assert.ok(logs.some((l) => /лимит запросов/.test(l)));
-  assert.equal(result.profile.id, 'u4');
-  assert.equal(result.profile.name, 'u4', 'falls back to user id when display_name missing');
-  assert.equal(result.tracks.length, 1);
-}
-
-{
-  // /me/playlists failure does not lose liked tracks.
-  const logs = [];
-  const result = await importSpotifyAccount({
-    clientId: 'cid',
-    accessToken: 'at',
-    expiresAt: Date.now() + 3600000,
-    log: (l) => logs.push(String(l)),
-    fetchImpl: async (url) => {
-      const u = new URL(String(url));
-      if (u.pathname === '/v1/me') return jsonResponse({ id: 'u5', display_name: 'Five' });
-      if (u.pathname === '/v1/me/tracks') return jsonResponse({ items: [{ track: rawTrack(A, 'Alpha') }], total: 1, next: null });
-      if (u.pathname === '/v1/me/playlists') return jsonResponse({ error: { status: 500, message: 'boom' } }, 500);
-      throw new Error('unexpected ' + url);
-    },
-  });
-  assert.equal(result.playlists.length, 1);
-  assert.equal(result.playlists[0].id, 'sp:liked:u5');
-  assert.ok(logs.some((l) => /\/me\/playlists: Spotify API 500/.test(l)));
-}
-
-{
-  // Persistent 429 gives up after 6 attempts (5 sleeps).
-  let hits = 0;
-  const sleeps = [];
-  await assert.rejects(
-    () =>
-      importSpotifyAccount({
-        clientId: 'cid',
-        accessToken: 'at',
-        expiresAt: Date.now() + 3600000,
-        sleep: async (ms) => {
-          sleeps.push(ms);
-        },
-        fetchImpl: async () => {
-          hits++;
-          return jsonResponse({ error: { status: 429 } }, 429);
-        },
-      }),
-    (e) => e.status === 429 && /после повторов/.test(e.message)
-  );
-  assert.equal(hits, 6);
-  assert.equal(sleeps.length, 5);
-}
-
-{
-  // No tokens / no Client ID / empty library fail cleanly.
-  await assert.rejects(
-    () => importSpotifyAccount({ clientId: 'cid' }),
-    (e) => e.status === 401 && /Нет токена Spotify/.test(e.message)
-  );
-  await assert.rejects(
-    () => importSpotifyAccount({ clientId: '', accessToken: 'at' }),
-    /Client ID/
-  );
-  await assert.rejects(
-    () =>
-      importSpotifyAccount({
-        clientId: 'cid',
-        accessToken: 'at',
-        expiresAt: Date.now() + 3600000,
-        fetchImpl: async (url) => {
-          const u = new URL(String(url));
-          if (u.pathname === '/v1/me') return jsonResponse({ id: 'u6' });
-          if (u.pathname === '/v1/me/tracks') return jsonResponse({ items: [], total: 0, next: null });
-          if (u.pathname === '/v1/me/playlists') return jsonResponse({ items: [], total: 0, next: null });
-          throw new Error('unexpected ' + url);
-        },
-      }),
+      importSpotifyLinks(
+        `https://open.spotify.com/playlist/${P1}\nhttps://open.spotify.com/playlist/${P2}\nhttps://open.spotify.com/playlist/${P3}`,
+        { api: emptyApi, log: (m) => emptyLogs.push(m) }
+      ),
     /ни одного трека/
   );
-  await assert.rejects(
-    () =>
-      importSpotifyAccount({
-        clientId: 'cid',
-        accessToken: 'at',
-        expiresAt: Date.now() + 3600000,
-        fetchImpl: async () => jsonResponse({ id: '' }),
-      }),
-    /профиль/
+  assert.ok(emptyLogs.some((m) => /«Empty»: треков нет — пропущен/.test(m)));
+  assert.ok(emptyLogs.some((m) => /не удалось определить id/.test(m)));
+  assert.ok(emptyLogs.some((m) => /пустой ответ/.test(m)));
+
+  // A stuck nextOffset never loops forever.
+  let stuckPages = 0;
+  const stuckApi = {
+    async spotifyLink() {
+      return {
+        ok: true,
+        kind: 'playlist',
+        id: P1,
+        name: 'Stuck',
+        total: 100,
+        offset: 0,
+        nextOffset: 1,
+        items: [rawTrack(A, 'One')],
+      };
+    },
+    async spotifyPlaylistPage(id, offset, limit) {
+      stuckPages++;
+      return {
+        ok: true,
+        id,
+        total: 100,
+        offset,
+        limit,
+        nextOffset: offset,
+        items: [rawTrack(B, 'Two')],
+      };
+    },
+  };
+  const stuck = await importSpotifyLinks(`https://open.spotify.com/playlist/${P1}`, {
+    api: stuckApi,
+  });
+  assert.equal(stuckPages, 1);
+  assert.deepEqual(stuck.playlists[0].trackIds, [`spotify:${A}`, `spotify:${B}`]);
+
+  // Playlist import stops at the hard track cap.
+  const hugeItems = Array.from({ length: SPOTIFY_MAX_PLAYLIST_TRACKS + 20 }, (_, i) =>
+    rawTrack(String(i).padStart(22, '0'), `Song ${i}`)
   );
-  await assert.rejects(
-    () =>
-      importSpotifyAccount({
-        clientId: 'cid',
-        accessToken: 'at',
-        expiresAt: Date.now() + 3600000,
-        fetchImpl: async () => jsonResponse({ error: { status: 500, message: 'Server error' } }, 500),
-      }),
-    (e) => e.status === 500 && /Spotify API 500: Server error/.test(e.message)
+  const hugeApi = {
+    async spotifyLink() {
+      return {
+        ok: true,
+        kind: 'playlist',
+        id: P1,
+        name: 'Huge',
+        total: hugeItems.length,
+        offset: 0,
+        nextOffset: hugeItems.length,
+        items: hugeItems,
+      };
+    },
+    async spotifyPlaylistPage() {
+      throw new Error('should not be called after the cap');
+    },
+  };
+  const huge = await importSpotifyLinks(`https://open.spotify.com/playlist/${P1}`, {
+    api: hugeApi,
+  });
+  assert.equal(huge.playlists[0].trackIds.length, SPOTIFY_MAX_PLAYLIST_TRACKS);
+  assert.equal(huge.tracks.length, SPOTIFY_MAX_PLAYLIST_TRACKS);
+
+  assert.ok(SPOTIFY_FREE_PLAYLIST_PAGE > 0 && SPOTIFY_FREE_PLAYLIST_PAGE <= 100);
+  assert.ok(SPOTIFY_MAX_PLAYLIST_TRACKS >= 1000);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Worker TOTP (anonymous web-player session, no user account)        */
+/* ------------------------------------------------------------------ */
+{
+  const rawSecret = ',7/*F("rLJ2oxaKL^f+E1xvP@N';
+  const key = worker.spTotpKeyBytes(new TextEncoder().encode(rawSecret));
+  assert.equal(
+    new TextDecoder().decode(key),
+    '376136387538459893883312310911992847112448894410210511297108'
+  );
+  assert.equal(await worker.spGenerateTotp(key, 1699999980), '371599');
+  assert.equal(await worker.spGenerateTotp(key, 1699999981), '371599');
+  const next = await worker.spGenerateTotp(key, 1700000010);
+  assert.match(next, /^\d{6}$/);
+  assert.notEqual(next, '371599');
+}
+
+/* ------------------------------------------------------------------ */
+/*  Worker parsers: Spotify links, embed entities, pathfinder pages    */
+/* ------------------------------------------------------------------ */
+{
+  assert.deepEqual(worker.spParseSpotifyLink(`https://open.spotify.com/intl-ru/playlist/${P1}?si=1`), {
+    kind: 'playlist',
+    id: P1,
+  });
+  assert.equal(worker.spParseSpotifyLink('https://open.spotify.com/user/abc'), null);
+
+  // Embed page: playlist with duplicates, local tracks and cover art.
+  const playlistEntity = {
+    type: 'playlist',
+    name: 'Public Mix',
+    uri: `spotify:playlist:${P1}`,
+    subtitle: 'Killy',
+    coverArt: {
+      sources: [
+        { url: 'https://img/s.jpg', width: 64, height: 64 },
+        { url: 'https://img/l.jpg', width: 640, height: 640 },
+      ],
+    },
+    trackList: [
+      {
+        uri: `spotify:track:${A}`,
+        title: 'One',
+        subtitle: 'Artist A',
+        duration: 180000,
+        isExplicit: true,
+      },
+      { uri: 'spotify:local:xyz', title: 'Local', subtitle: 'Local Artist', duration: 1000 },
+      { uri: `spotify:track:${B}`, title: 'Two', subtitle: 'Artist B', duration: 200000 },
+      { uri: `spotify:track:${A}`, title: 'One duplicate', subtitle: 'Artist A', duration: 1 },
+      { uri: `spotify:episode:${C}`, title: 'Episode', subtitle: 'Podcast', duration: 1 },
+    ],
+  };
+  const playlist = worker.spParseEmbedEntity(embedHtml(playlistEntity), 'playlist', P1);
+  assert.equal(playlist.kind, 'playlist');
+  assert.equal(playlist.id, P1);
+  assert.equal(playlist.name, 'Public Mix');
+  assert.equal(playlist.owner, 'Killy');
+  assert.equal(playlist.cover, 'https://img/l.jpg');
+  assert.equal(playlist.total, 2);
+  assert.equal(playlist.nextOffset, 2);
+  assert.deepEqual(playlist.items, [
+    {
+      id: A,
+      title: 'One',
+      artist: 'Artist A',
+      album: '',
+      durationMs: 180000,
+      cover: 'https://img/l.jpg',
+      permalink: `https://open.spotify.com/track/${A}`,
+      explicit: true,
+    },
+    {
+      id: B,
+      title: 'Two',
+      artist: 'Artist B',
+      album: '',
+      durationMs: 200000,
+      cover: 'https://img/l.jpg',
+      permalink: `https://open.spotify.com/track/${B}`,
+      explicit: false,
+    },
+  ]);
+
+  // Embed page: album uses visualIdentity for cover and puts the album name on tracks.
+  const album = worker.spParseEmbedEntity(
+    embedHtml({
+      type: 'album',
+      name: 'Album X',
+      uri: `spotify:album:${P2}`,
+      subtitle: 'Artist X · 2020',
+      visualIdentity: {
+        image: [
+          { url: 'https://img/al-64.jpg', maxWidth: 64, maxHeight: 64 },
+          { url: 'https://img/al-640.jpg', maxWidth: 640, maxHeight: 640 },
+        ],
+      },
+      trackList: [
+        { uri: `spotify:track:${C}`, title: 'Three', subtitle: 'Artist X', duration: 210000 },
+      ],
+    }),
+    'album',
+    P2
+  );
+  assert.equal(album.kind, 'album');
+  assert.equal(album.name, 'Album X');
+  assert.equal(album.cover, 'https://img/al-640.jpg');
+  assert.equal(album.total, 1);
+  assert.equal(album.items[0].album, 'Album X');
+  assert.equal(album.items[0].id, C);
+
+  // Embed page: artist has no owner subtitle and keeps top tracks.
+  const artist = worker.spParseEmbedEntity(
+    embedHtml({
+      type: 'artist',
+      name: 'Artist Y',
+      uri: `spotify:artist:${P3}`,
+      coverArt: { sources: [{ url: 'https://img/ar.jpg', width: 300, height: 300 }] },
+      trackList: [
+        { uri: `spotify:track:${A}`, title: 'One', subtitle: 'Artist Y', duration: 180000 },
+      ],
+    }),
+    'artist',
+    P3
+  );
+  assert.equal(artist.kind, 'artist');
+  assert.equal(artist.owner, '');
+  assert.equal(artist.cover, 'https://img/ar.jpg');
+  assert.deepEqual(artist.items.map((t) => t.id), [A]);
+
+  // Kind/id mismatches and malformed pages are rejected.
+  assert.equal(worker.spParseEmbedEntity(embedHtml(playlistEntity), 'album', P1), null);
+  assert.equal(worker.spParseEmbedEntity(embedHtml(playlistEntity), 'playlist', P2), null);
+  assert.equal(worker.spParseEmbedEntity('<html>no data</html>', 'playlist', P1), null);
+  assert.equal(
+    worker.spParseEmbedEntity(
+      '<script id="__NEXT_DATA__" type="application/json">{bad json</script>',
+      'playlist',
+      P1
+    ),
+    null
+  );
+
+  // Pathfinder playlist page parsing.
+  const page = worker.spParsePlaylistPage(
+    {
+      playlistV2: {
+        __typename: 'Playlist',
+        name: 'Today’s Top Hits',
+        uri: `spotify:playlist:${P1}`,
+        ownerV2: { data: { name: 'Spotify' } },
+        images: { items: [{ sources: [{ url: 'https://img/p.jpg', width: 300, height: 300 }] }] },
+        content: {
+          totalCount: 3,
+          items: [
+            {
+              itemV2: {
+                data: {
+                  __typename: 'Track',
+                  uri: `spotify:track:${A}`,
+                  name: 'One',
+                  artists: { items: [{ profile: { name: 'Artist A' } }] },
+                  albumOfTrack: {
+                    name: 'Album',
+                    coverArt: {
+                      sources: [
+                        { url: 'https://img/s.jpg', width: 64, height: 64 },
+                        { url: 'https://img/b.jpg', width: 640, height: 640 },
+                      ],
+                    },
+                  },
+                  trackDuration: { totalMilliseconds: 180000 },
+                  contentRating: { label: 'EXPLICIT' },
+                },
+              },
+            },
+            { itemV2: { data: { __typename: 'LocalTrack', uri: 'spotify:local:x', name: 'Local' } } },
+            {
+              itemV2: {
+                data: {
+                  __typename: 'Track',
+                  uri: `spotify:track:${B}`,
+                  name: 'Two',
+                  artists: { items: [{ profile: { name: 'Artist B' } }] },
+                  trackDuration: { totalMilliseconds: 190000 },
+                },
+              },
+            },
+          ],
+        },
+      },
+    },
+    100,
+    100
+  );
+  assert.equal(page.id, P1);
+  assert.equal(page.name, 'Today’s Top Hits');
+  assert.equal(page.owner, 'Spotify');
+  assert.equal(page.cover, 'https://img/p.jpg');
+  assert.equal(page.total, 3);
+  assert.equal(page.offset, 100);
+  assert.equal(page.limit, 100);
+  assert.equal(page.nextOffset, 103);
+  assert.deepEqual(page.items, [
+    {
+      id: A,
+      title: 'One',
+      artist: 'Artist A',
+      album: 'Album',
+      durationMs: 180000,
+      cover: 'https://img/b.jpg',
+      permalink: `https://open.spotify.com/track/${A}`,
+      explicit: true,
+    },
+    {
+      id: B,
+      title: 'Two',
+      artist: 'Artist B',
+      album: '',
+      durationMs: 190000,
+      cover: '',
+      permalink: `https://open.spotify.com/track/${B}`,
+      explicit: false,
+    },
+  ]);
+  assert.throws(
+    () => worker.spParsePlaylistPage({ playlistV2: { __typename: 'NotFound' } }, 0, 100),
+    (e) => e.status === 404
+  );
+
+  assert.equal(
+    worker.spNormalizeHashMap(
+      { operations: { fetchPlaylist: { hash: 'f'.repeat(64) }, unknown: { hash: 'a'.repeat(64) } } },
+      { fetchPlaylist: 'old' }
+    ).fetchPlaylist,
+    'f'.repeat(64)
+  );
+  assert.equal(
+    worker.spPickArt([
+      { url: 'https://img/s.jpg', width: 64, height: 64 },
+      { url: 'https://img/l.jpg', maxWidth: 640, maxHeight: 640 },
+    ]),
+    'https://img/l.jpg'
   );
 }
 
 /* ------------------------------------------------------------------ */
-/*  No Spotify secrets leak into the account sync snapshot             */
+/*  Worker routes with a mocked Spotify upstream (no user credentials) */
+/* ------------------------------------------------------------------ */
+{
+  const realFetch = globalThis.fetch;
+  const calls = [];
+  let pathfinderCalls = 0;
+  let tokenCalls = 0;
+
+  const trackItem = (id, name, artist) => ({
+    itemV2: {
+      data: {
+        __typename: 'Track',
+        uri: `spotify:track:${id}`,
+        name,
+        artists: { items: [{ profile: { name: artist } }] },
+        trackDuration: { totalMilliseconds: 180000 },
+      },
+    },
+  });
+
+  const mock = async (input, init = {}) => {
+    const url = String(input);
+    calls.push({ url, method: init.method || 'GET', body: init.body || '', headers: init.headers || {} });
+    if (url.startsWith('https://open.spotify.com/api/server-time')) {
+      return jsonResponse({ serverTime: 1700000000 });
+    }
+    if (url.startsWith('https://open.spotify.com/api/token')) {
+      tokenCalls++;
+      const u = new URL(url);
+      assert.equal(u.searchParams.get('productType'), 'web-player');
+      assert.match(u.searchParams.get('totp') || '', /^\d{6}$/);
+      assert.ok(u.searchParams.get('totpVer'));
+      const cookie = String((init.headers && init.headers.cookie) || '');
+      assert.equal(cookie.includes('sp_dc='), false, 'anonymous token must not send a user cookie');
+      return jsonResponse({
+        accessToken: 'anon-access',
+        clientId: 'cid',
+        isAnonymous: true,
+        accessTokenExpirationTimestampMs: Date.now() + 3600000,
+      });
+    }
+    if (url.startsWith('https://clienttoken.spotify.com/v1/clienttoken')) {
+      return jsonResponse({
+        response_type: 'RESPONSE_GRANTED_TOKEN_RESPONSE',
+        granted_token: { token: 'anon-client-token' },
+      });
+    }
+    if (url === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+      pathfinderCalls++;
+      const body = JSON.parse(init.body || '{}');
+      assert.equal(body.operationName, 'fetchPlaylist');
+      assert.equal(init.headers['client-token'], 'anon-client-token');
+      assert.equal(init.headers.authorization, 'Bearer anon-access');
+      assert.match(body.extensions.persistedQuery.sha256Hash, /^[a-f0-9]{64}$/);
+      const uri = String(body.variables && body.variables.uri);
+      if (uri.endsWith(`:${Z}`)) {
+        return jsonResponse({ data: { playlistV2: { __typename: 'NotFound' } } });
+      }
+      const offset = Number(body.variables && body.variables.offset) || 0;
+      const items =
+        offset === 0
+          ? [
+              trackItem(A, 'One', 'Artist A'),
+              { itemV2: { data: { __typename: 'LocalTrack', uri: 'spotify:local:x', name: 'Local' } } },
+            ]
+          : [trackItem(B, 'Two', 'Artist B')];
+      return jsonResponse({
+        data: {
+          playlistV2: {
+            __typename: 'Playlist',
+            name: 'Public Mix',
+            uri,
+            ownerV2: { data: { name: 'Killy' } },
+            images: {
+              items: [{ sources: [{ url: 'https://img/pl-640.jpg', width: 640, height: 640 }] }],
+            },
+            content: { totalCount: 3, items },
+          },
+        },
+      });
+    }
+    if (url === `https://open.spotify.com/embed/playlist/${P1}`) {
+      return htmlResponse(
+        embedHtml({
+          type: 'playlist',
+          name: 'Public Mix',
+          uri: `spotify:playlist:${P1}`,
+          subtitle: 'Killy',
+          coverArt: { sources: [{ url: 'https://img/pl-640.jpg', width: 640, height: 640 }] },
+          trackList: [
+            { uri: `spotify:track:${A}`, title: 'One', subtitle: 'Artist A', duration: 180000 },
+          ],
+        })
+      );
+    }
+    if (url === `https://open.spotify.com/embed/playlist/${P3}`) {
+      return htmlResponse(
+        embedHtml({
+          type: 'playlist',
+          name: 'Embed Fallback',
+          uri: `spotify:playlist:${P3}`,
+          subtitle: 'Killy',
+          trackList: [
+            { uri: `spotify:track:${B}`, title: 'Two', subtitle: 'Artist B', duration: 190000 },
+          ],
+        })
+      );
+    }
+    if (url === `https://open.spotify.com/embed/album/${P2}`) {
+      return htmlResponse(
+        embedHtml({
+          type: 'album',
+          name: 'Album X',
+          uri: `spotify:album:${P2}`,
+          subtitle: 'Artist X',
+          coverArt: { sources: [{ url: 'https://img/al-640.jpg', width: 640, height: 640 }] },
+          trackList: [
+            { uri: `spotify:track:${C}`, title: 'Three', subtitle: 'Artist X', duration: 210000 },
+          ],
+        })
+      );
+    }
+    if (url === `https://open.spotify.com/embed/artist/${P3}`) {
+      return htmlResponse(
+        embedHtml({
+          type: 'artist',
+          name: 'Artist Y',
+          uri: `spotify:artist:${P3}`,
+          coverArt: { sources: [{ url: 'https://img/ar-640.jpg', width: 640, height: 640 }] },
+          trackList: [
+            { uri: `spotify:track:${A}`, title: 'One', subtitle: 'Artist Y', duration: 180000 },
+          ],
+        })
+      );
+    }
+    if (url === `https://open.spotify.com/embed/track/${A}`) {
+      return htmlResponse(
+        embedHtml({
+          type: 'track',
+          name: 'One',
+          uri: `spotify:track:${A}`,
+          artists: [{ name: 'Artist A' }],
+          album: { name: 'Album' },
+          duration: 180000,
+          visualIdentity: {
+            image: [{ url: 'https://img/t-640.jpg', maxWidth: 640, maxHeight: 640 }],
+          },
+        })
+      );
+    }
+    return new Response('not found', { status: 404 });
+  };
+
+  try {
+    globalThis.fetch = mock;
+
+    // OPTIONS advertises no sp_dc header.
+    const opt = await workerHandle(new Request('https://proxy.test/sp/link', { method: 'OPTIONS' }), {}, null);
+    assert.equal(opt.status, 204);
+    assert.equal(opt.headers.get('access-control-allow-headers').includes('x-sp-dc'), false);
+
+    // Removed cookie routes are gone.
+    for (const path of ['/sp/account', '/sp/liked']) {
+      const res = await workerHandle(new Request(`https://proxy.test${path}`), {}, null);
+      assert.equal(res.status, 404, `${path} should be removed`);
+    }
+
+    // Playlist link: anonymous token + pathfinder, full page metadata.
+    calls.length = 0;
+    const plUrl = `https://open.spotify.com/playlist/${P1}?si=test`;
+    const plRes = await workerHandle(
+      new Request(`https://proxy.test/sp/link?url=${encodeURIComponent(plUrl)}`),
+      {},
+      null
+    );
+    assert.equal(plRes.status, 200);
+    const pl = await plRes.json();
+    assert.equal(pl.ok, true);
+    assert.equal(pl.kind, 'playlist');
+    assert.equal(pl.id, P1);
+    assert.equal(pl.name, 'Public Mix');
+    assert.equal(pl.cover, 'https://img/pl-640.jpg');
+    assert.equal(pl.total, 3);
+    assert.equal(pl.nextOffset, 2);
+    assert.deepEqual(pl.items.map((t) => t.id), [A]);
+    assert.equal(tokenCalls, 1);
+    assert.equal(pathfinderCalls, 1);
+    const pfCall = calls.find((c) => c.url.includes('api-partner.spotify.com'));
+    const pfBody = JSON.parse(pfCall.body);
+    assert.deepEqual(pfBody.variables, {
+      uri: `spotify:playlist:${P1}`,
+      offset: 0,
+      limit: 100,
+      enableWatchFeedEntrypoint: false,
+    });
+    assert.ok(
+      calls.every((c) => !String(c.headers.cookie || '').includes('sp_dc=')),
+      'no route sends sp_dc upstream'
+    );
+
+    // Playlist paging route: offset/limit clamped, cached anonymous session.
+    const pageRes = await workerHandle(
+      new Request(`https://proxy.test/sp/playlist?id=spotify:playlist:${P1}&offset=100&limit=999`),
+      {},
+      null
+    );
+    assert.equal(pageRes.status, 200);
+    const page = await pageRes.json();
+    assert.equal(page.ok, true);
+    assert.equal(page.offset, 100);
+    assert.equal(page.limit, 343);
+    assert.equal(page.nextOffset, 101);
+    assert.deepEqual(page.items.map((t) => t.id), [B]);
+    assert.equal(pathfinderCalls, 2);
+    assert.equal(tokenCalls, 1, 'anonymous session is reused across requests');
+    const pagePf = JSON.parse(
+      calls.filter((c) => c.url.includes('api-partner.spotify.com')).pop().body
+    );
+    assert.equal(pagePf.variables.offset, 100);
+    assert.equal(pagePf.variables.limit, 343);
+
+    // Album link: embed page, no pathfinder hit.
+    const pathBeforeAlbum = pathfinderCalls;
+    const albumRes = await workerHandle(
+      new Request(
+        `https://proxy.test/sp/link?url=${encodeURIComponent(`https://open.spotify.com/album/${P2}`)}`
+      ),
+      {},
+      null
+    );
+    assert.equal(albumRes.status, 200);
+    const album = await albumRes.json();
+    assert.equal(album.kind, 'album');
+    assert.equal(album.name, 'Album X');
+    assert.equal(album.cover, 'https://img/al-640.jpg');
+    assert.deepEqual(album.items.map((t) => t.id), [C]);
+    assert.equal(album.items[0].album, 'Album X');
+    assert.equal(pathfinderCalls, pathBeforeAlbum, 'album import needs no token');
+
+    // Artist link: embed page top tracks.
+    const artistRes = await workerHandle(
+      new Request(
+        `https://proxy.test/sp/link?url=${encodeURIComponent(`https://open.spotify.com/artist/${P3}`)}`
+      ),
+      {},
+      null
+    );
+    assert.equal(artistRes.status, 200);
+    const artist = await artistRes.json();
+    assert.equal(artist.kind, 'artist');
+    assert.equal(artist.name, 'Artist Y');
+    assert.equal(artist.owner, '');
+    assert.deepEqual(artist.items.map((t) => t.id), [A]);
+
+    // Track link: embed metadata -> single-item response.
+    const trackRes = await workerHandle(
+      new Request(
+        `https://proxy.test/sp/link?url=${encodeURIComponent(`https://open.spotify.com/track/${A}`)}`
+      ),
+      {},
+      null
+    );
+    assert.equal(trackRes.status, 200);
+    const track = await trackRes.json();
+    assert.equal(track.kind, 'track');
+    assert.equal(track.id, A);
+    assert.equal(track.name, 'One');
+    assert.equal(track.owner, 'Artist A');
+    assert.equal(track.total, 1);
+    assert.deepEqual(track.items, [
+      {
+        id: A,
+        title: 'One',
+        artist: 'Artist A',
+        album: 'Album',
+        durationMs: 180000,
+        cover: 'https://img/t-640.jpg',
+        permalink: `https://open.spotify.com/track/${A}`,
+        explicit: false,
+      },
+    ]);
+
+    // Invalid link / id are 400.
+    const badLink = await workerHandle(
+      new Request('https://proxy.test/sp/link?url=not-a-link'),
+      {},
+      null
+    );
+    assert.equal(badLink.status, 400);
+    const badId = await workerHandle(new Request('https://proxy.test/sp/playlist?id=bad'), {}, null);
+    assert.equal(badId.status, 400);
+
+    // Pathfinder 500 falls back to the public embed playlist (first 100).
+    const fallbackMock = async (input, init = {}) => {
+      const url = String(input);
+      calls.push({ url, method: init.method || 'GET', body: init.body || '', headers: init.headers || {} });
+      if (url === 'https://api-partner.spotify.com/pathfinder/v2/query') {
+        return jsonResponse({ errors: [{ message: 'upstream down' }] }, 500);
+      }
+      if (url === `https://open.spotify.com/embed/playlist/${P3}`) {
+        return htmlResponse(
+          embedHtml({
+            type: 'playlist',
+            name: 'Embed Fallback',
+            uri: `spotify:playlist:${P3}`,
+            subtitle: 'Killy',
+            trackList: [
+              { uri: `spotify:track:${B}`, title: 'Two', subtitle: 'Artist B', duration: 190000 },
+            ],
+          })
+        );
+      }
+      if (url.startsWith('https://open.spotify.com/api/token')) {
+        return jsonResponse({ accessToken: 'anon-access', clientId: 'cid', isAnonymous: true });
+      }
+      return new Response('not found', { status: 404 });
+    };
+    globalThis.fetch = fallbackMock;
+    const fbRes = await workerHandle(
+      new Request(
+        `https://proxy.test/sp/link?url=${encodeURIComponent(`https://open.spotify.com/playlist/${P3}`)}`
+      ),
+      {},
+      null
+    );
+    assert.equal(fbRes.status, 200);
+    const fb = await fbRes.json();
+    assert.equal(fb.kind, 'playlist');
+    assert.equal(fb.name, 'Embed Fallback');
+    assert.deepEqual(fb.items.map((t) => t.id), [B]);
+
+    // Private / missing playlist: pathfinder NotFound + embed 404 -> 404.
+    globalThis.fetch = mock;
+    const missingRes = await workerHandle(
+      new Request(
+        `https://proxy.test/sp/link?url=${encodeURIComponent(`https://open.spotify.com/playlist/${Z}`)}`
+      ),
+      {},
+      null
+    );
+    assert.equal(missingRes.status, 404);
+    assert.match((await missingRes.json()).error, /не найден|приватный/);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+}
+
+/* ------------------------------------------------------------------ */
+/*  No Spotify secrets/legacy fields in local state or sync snapshot   */
 /* ------------------------------------------------------------------ */
 {
   const st = Store.defaultState();
-  st.config.spotifyClientId = 'cid';
-  st.config.spotifyToken = 'at-secret';
-  st.config.spotifyRefresh = 'rt-secret';
-  st.config.spotifyExpiresAt = 123;
-  st.config.spotifyUid = 'u1';
-  st.config.spotifyName = 'Name';
+  for (const key of ['spotifyCookie', 'spotifyUid', 'spotifyName', 'spotifyToken']) {
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(st.config, key),
+      false,
+      `default config must not define ${key}`
+    );
+  }
+  st.config.spotifyCookie = 'sp_dc=sp-cookie-secret-0123456789';
+  st.config.spotifyUid = 'sp-uid';
+  st.config.spotifyName = 'sp-name';
   const snap = Store.buildSyncData(st);
   const raw = JSON.stringify(snap);
-  for (const needle of ['at-secret', 'rt-secret', 'cid', 'spotifyToken', 'spotifyRefresh', 'spotifyClientId']) {
+  for (const needle of ['sp-cookie-secret', 'spotifyCookie', 'spotifyUid', 'spotifyName']) {
     assert.ok(!raw.includes(needle), `sync snapshot leaked ${needle}`);
   }
 }
