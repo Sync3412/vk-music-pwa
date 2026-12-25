@@ -68,4 +68,4 @@ export const ACCOUNT_URL = 'https://vkmu-accounts.vkmu-proxy-ru1.workers.dev';
 // client, no secret). Can also be entered in Settings → Spotify: stored in
 // localStorage on that device only and never synced to the cloud account.
 export const SPOTIFY_CLIENT_ID = '';
-export const APP_VERSION = '0.9.0';
+export const APP_VERSION = '0.9.1';
