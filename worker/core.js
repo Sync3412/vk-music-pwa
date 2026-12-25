@@ -43,10 +43,6 @@ const VK_LOGIN_REDIRECT = 'https://vk.com/feed';
 // left out here.
 const VK_LOGIN_WAYS =
   'push,email,qr_code,codegen,sms,callreset,password,reserve_code,max_messenger,max_code,official_messenger';
-// The phone flow VK ID's web client actually uses: auth.validatePhone both
-// picks the channel and sends the code, so no ecosystem.sendOtp* call is made.
-const VK_LOGIN_PHONE_WAYS = 'messenger,max_messenger,max_code,push,email,passkey';
-const VK_LOGIN_PHONE_WAYS_SETTINGS = 'callreset_preview_enabled';
 const VK_LOGIN_COOKIE_MAX = 16 * 1024;
 // ecosystem.sendOtp* RPC per verification method, same map as the web client.
 const VK_LOGIN_SEND_METHODS = {
@@ -933,20 +929,6 @@ function vkLoginRandom(len, alphabet) {
   return out;
 }
 
-// VK ID's web client sends phone numbers in +7XXXXXXXXXX form. Accept the
-// ways users type a Russian number in the PWA: 8999..., 7999..., 999... and
-// formatted variants, and return '' for logins that are not phone numbers.
-function vkLoginNormalizePhone(raw) {
-  const text = String(raw || '').trim();
-  if (!text || text.length > 40) return '';
-  if (!/^[+\d][\d\s().-]+$/.test(text)) return '';
-  let digits = text.replace(/\D/g, '');
-  if (digits.length === 10) digits = '7' + digits;
-  else if (digits.length === 11 && digits[0] === '8') digits = '7' + digits.slice(1);
-  if (digits.length !== 11 || digits[0] !== '7') return '';
-  return '+' + digits;
-}
-
 function encodeVkLoginState(state) {
   return base64UrlEncode(JSON.stringify(state));
 }
@@ -1231,16 +1213,14 @@ async function vkLoginApiRaw(state, jar, method, urlQuery, body, timeout = 0) {
   return vkLoginParseJson(out.text);
 }
 
-async function vkLoginApi(state, jar, method, params, timeout = 0, withAccessToken = true) {
+async function vkLoginApi(state, jar, method, params, timeout = 0) {
   // Same wire shape the VK ID web client builds (module 20909): v and
-  // client_id ride in the query string, method parameters go in the body.
-  // access_token is present for validateAccount/checkOtp/sendOtp (empty for
-  // anonymous calls), but auth.validatePhone and auth.validatePhoneConfirm are
-  // sent without it — the live web client omits the field for those two RPCs.
+  // client_id ride in the query string, method parameters go in the body, and
+  // access_token is always present (empty for anonymous auth calls, never
+  // omitted — VK answers 8/1153 Invalid request when the field is missing).
   const query = `v=${encodeURIComponent(VK_LOGIN_VERSION)}&client_id=${encodeURIComponent(state.appId || '')}`;
-  const bodyParams = { ...(params || {}) };
-  if (withAccessToken) bodyParams.access_token = '';
-  return await vkLoginApiRaw(state, jar, method, query, vkLoginFormEncode(bodyParams), timeout);
+  const body = vkLoginFormEncode({ ...(params || {}), access_token: '' });
+  return await vkLoginApiRaw(state, jar, method, query, body, timeout);
 }
 
 // Cookies the browser stored on the proxy host during the VK ID captcha
@@ -1594,239 +1574,29 @@ async function vkLoginValidate(state, payload) {
   return await vkLoginDeliverOtp(state, jar, methods, nextMethod, {}, 'validate');
 }
 
-function vkLoginPhoneErrorText(method, err) {
-  const diag = vkLoginErrorDiag(method, err);
-  const code = diag.error_code;
-  if (code === 1000 || code === 1004) return 'VK не принял номер телефона — проверь номер и попробуй снова';
-  if (code === 103) return 'VK временно ограничил запросы кода — подожди минуту и попробуй снова';
-  if (code === 104) return 'VK не нашёл аккаунт с таким номером — проверь номер';
-  if (code === 5 || code === VK_LOGIN_ANON_EXPIRED) return 'Сессия входа истекла — начни вход заново';
-  const detail = [diag.error_msg, diag.error_text && diag.error_text !== diag.error_msg ? diag.error_text : '']
-    .filter(Boolean)
-    .join(' — ');
-  const head = `VK не дал войти по номеру${detail ? `: ${detail}` : ''}`;
-  return `${head}${code ? ` (код ${diag.error_subcode ? `${code}/${diag.error_subcode}` : code})` : ''} [${method}]`;
-}
-
-function vkLoginPhoneChallenge(state, resp) {
-  let method = String(resp.validation_type || state.validationType || 'sms')
-    .trim()
-    .toLowerCase();
-  if (method === 'call_reset' || method === 'callreset_preview') method = 'callreset';
-  if (resp.sid) state.sid = String(resp.sid);
-  state.mode = 'phone';
-  state.validationType = method;
-  state.validationResend = String(resp.validation_resend || state.validationResend || '')
-    .trim()
-    .toLowerCase();
-  state.otpMethod = method;
-  state.otpMethods = [{ name: method, canFallback: false, timeout: 0 }];
-  state.codeLength = Number(resp.code_length) || state.codeLength || 0;
-  state.delay = Number(resp.delay) || 0;
-  if (resp.phone) state.maskedLogin = String(resp.phone);
-  if (resp.device_name) state.deviceName = String(resp.device_name).slice(0, 120);
-  state.otpPending = false;
-  return {
-    challenge: {
-      type: 'otp',
-      method,
-      methods: [],
-      fallback: false,
-      codeLength: state.codeLength || 6,
-      delay: state.delay || 0,
-      state: encodeVkLoginState(state),
-    },
-  };
-}
-
-// auth.validatePhone is the RPC the live VK ID web client calls for a phone
-// login: it picks the channel, sends the code itself and returns
-// {type:'general', sid, validation_type:'max_code'|'sms'|..., validation_resend}.
-// It is sent without access_token (matching the web client) and the code is
-// confirmed with auth.validatePhoneConfirm.
-async function vkLoginPhoneSend(state, jar, phone, sid, payload) {
-  const params = {
-    phone: phone || '',
-    supported_ways: VK_LOGIN_PHONE_WAYS,
-    supported_ways_settings: VK_LOGIN_PHONE_WAYS_SETTINGS,
-    sid: sid || '',
-    super_app_token: '',
-    device_id: state.deviceId,
-    external_device_id: '',
-    service_group: state.serviceGroup || '',
-    lang: 'ru',
-    auth_token: state.authToken,
-    allow_callreset: '1',
-  };
-  vkCaptchaRetryParams(params, payload);
-  const data = await vkLoginApi(state, jar, 'auth.validatePhone', params, 10000, false);
-  if (!data) throw vkLoginError('VK не ответил на вход по номеру');
-  if (data.error) {
-    const cap = vkCaptchaChallenge(data.error, sid ? 'otp' : 'validate', state, jar);
-    if (cap) {
-      state.remixstlid = cap.remixstlid || state.remixstlid || '';
-      cap.state = encodeVkLoginState(state);
-      return { challenge: cap };
-    }
-    throw vkLoginError(vkLoginPhoneErrorText('auth.validatePhone', data.error));
-  }
-  const resp = data.response && typeof data.response === 'object' ? data.response : {};
-  if (resp.type === 'qr_code') {
-    throw vkLoginError('VK предлагает вход по QR-коду — войди по cookies в разделе «Для продвинутых»');
-  }
-  if (!resp.sid) throw vkLoginError('VK не выдал sid для входа — попробуй ещё раз');
-  return vkLoginPhoneChallenge(state, resp);
-}
-
-async function vkLoginValidatePhoneStart(state, payload) {
-  const jar = vkCookieJar(state);
-  const phone = vkLoginNormalizePhone(state.phone || state.login) || vkLoginNormalizePhone(payload.login);
-  if (!phone) throw vkLoginError('Укажи номер телефона VK');
-  state.mode = 'phone';
-  state.phone = phone;
-  state.login = phone;
-  return await vkLoginPhoneSend(state, jar, phone, '', payload);
-}
-
-async function handleVkLoginPhoneOtp(state, payload) {
-  const code = String(payload.code || '').replace(/\s+/g, '');
-  if (!code || code.length > 20) throw vkLoginError('Введи код подтверждения из VK');
-  if (!state.sid || !state.phone) throw vkLoginError('Код подтверждения сейчас не запрашивался');
-  const jar = vkCookieJar(state);
-  const params = {
-    device_id: state.deviceId,
-    sid: state.sid,
-    phone: state.phone,
-    code,
-    auth_token: state.authToken,
-    service_group: state.serviceGroup || '',
-    verification_type: state.validationType || '',
-  };
-  vkCaptchaRetryParams(params, payload);
-  const data = await vkLoginApi(state, jar, 'auth.validatePhoneConfirm', params, 0, false);
-  if (!data) throw vkLoginError('VK не ответил на проверку кода');
-  if (data.error) {
-    const captcha = vkCaptchaChallenge(data.error, 'otp', state, jar);
-    if (captcha) {
-      state.remixstlid = captcha.remixstlid || state.remixstlid || '';
-      captcha.state = encodeVkLoginState(state);
-      return json({ challenge: captcha });
-    }
-    const diag = vkLoginErrorDiag('auth.validatePhoneConfirm', data.error);
-    const codeNum = diag.error_code;
-    const errMsg = diag.error_msg;
-    if (VK_LOGIN_OTP_WRONG.has(codeNum) || /code|код/i.test(errMsg)) {
-      throw vkLoginError('Неверный код подтверждения — проверь и попробуй снова');
-    }
-    if (codeNum === 5 || codeNum === VK_LOGIN_ANON_EXPIRED) {
-      throw vkLoginError('Сессия входа истекла — начни вход заново');
-    }
-    const detail = [errMsg, diag.error_text && diag.error_text !== errMsg ? diag.error_text : '']
-      .filter(Boolean)
-      .join(' — ');
-    throw vkLoginError(
-      detail
-        ? `VK: ${detail}${codeNum ? ` (код ${diag.error_subcode ? `${codeNum}/${diag.error_subcode}` : codeNum})` : ''}`
-        : 'VK: ошибка проверки кода'
-    );
-  }
-  const resp = data.response && typeof data.response === 'object' ? data.response : {};
-  if (resp.sid) state.sid = String(resp.sid);
-  if (resp.auth_hash) state.authHash = String(resp.auth_hash);
-  if (resp.profile && typeof resp.profile === 'object') {
-    state.profile = {
-      id: String(resp.profile.id || '').slice(0, 40),
-      first_name: String(resp.profile.first_name || '').slice(0, 100),
-      last_name: String(resp.profile.last_name || '').slice(0, 100),
-    };
-  }
-  const nextStep = String(resp.next_step || '')
-    .trim()
-    .toLowerCase();
-  if (resp.profile_exist === false || nextStep === 'registration') {
-    throw vkLoginError('VK не нашёл профиль у этого номера — войди по cookies в разделе «Для продвинутых»');
-  }
-  if (nextStep === 'show_with_account_recovery') {
-    throw vkLoginError('VK просит восстановить доступ — восстанови вход в браузере VK или войди по cookies ниже');
-  }
-  state.otpMethod = '';
-  state.otpPending = false;
-  state.nextStep = nextStep;
-  state.canSkipPassword =
-    !nextStep ||
-    nextStep === 'auth' ||
-    nextStep === 'show_without_password' ||
-    nextStep === 'on_success_validation' ||
-    Number(resp.hide_password) === 2 ||
-    !!resp.can_skip_password;
-  if (nextStep === 'show_with_password') state.canSkipPassword = false;
-  return json(vkLoginPasswordChallenge(state));
-}
-
-async function handleVkLoginPhoneOtpSend(state, payload) {
-  if (!state.phone || !state.sid || !state.authToken) {
-    throw vkLoginError('Сессия входа истекла — начни вход заново');
-  }
-  const jar = vkCookieJar(state);
-  const requested = String(payload.method || state.otpMethod || '')
-    .trim()
-    .toLowerCase()
-    .slice(0, 40);
-  if (!requested) throw vkLoginError('Не выбран способ подтверждения');
-  if (requested === 'password') return json(vkLoginPasswordChallenge(state));
-  if (
-    ![
-      'sms',
-      'email',
-      'push',
-      'callreset',
-      'max_code',
-      'max_messenger',
-      'official_messenger',
-      'messenger',
-      'codegen',
-      'passkey',
-    ].includes(requested)
-  ) {
-    throw vkLoginError(`Способ «${requested}» здесь недоступен`);
-  }
-  // Same channel => resend (validatePhone with phone:'' and the existing sid);
-  // another channel => switch method (phone + sid), like the web client.
-  const switching = requested !== (state.validationType || state.otpMethod || '');
-  return json(await vkLoginPhoneSend(state, jar, switching ? state.phone : '', state.sid, payload));
-}
-
 async function handleVkLoginStart(payload, reqCookies = {}) {
   const login = String(payload.login || '').trim();
   if (!login || login.length > 200) return fail('Укажи телефон, email или ID VK', 400);
-  const normalizedPhone = vkLoginNormalizePhone(login);
   const state = payload.state
     ? decodeVkLoginState(payload.state)
     : {
         v: 1,
-        login: normalizedPhone || login,
+        login,
         deviceId: vkLoginRandom(21, 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_'),
         cookies: {},
       };
-  if (payload.state) {
-    const sameLogin = normalizedPhone
-      ? vkLoginNormalizePhone(state.login) === normalizedPhone
-      : state.login === login;
-    if (!sameLogin) {
-      throw vkLoginError('Логин изменился — начни вход заново');
-    }
+  if (payload.state && state.login !== login) {
+    throw vkLoginError('Логин изменился — начни вход заново');
   }
-  state.login = normalizedPhone || login;
+  state.login = login;
   vkLoginMergeCookies(state, reqCookies);
   if (!state.authToken || !state.appId || !state.anonymousToken) await vkLoginAuthPage(state);
-  if (normalizedPhone) return json(await vkLoginValidatePhoneStart(state, payload));
   return json(await vkLoginValidate(state, payload));
 }
 
 async function handleVkLoginOtp(payload, reqCookies) {
   const state = decodeVkLoginState(payload.state);
   vkLoginMergeCookies(state, reqCookies);
-  if (state.mode === 'phone') return await handleVkLoginPhoneOtp(state, payload);
   const code = String(payload.code || '').replace(/\s+/g, '');
   if (!code || code.length > 20) throw vkLoginError('Введи код подтверждения из VK');
   if (!state.otpMethod) throw vkLoginError('Код подтверждения сейчас не запрашивался');
@@ -1888,7 +1658,6 @@ async function handleVkLoginOtp(payload, reqCookies) {
 async function handleVkLoginOtpSend(payload, reqCookies) {
   const state = decodeVkLoginState(payload.state);
   vkLoginMergeCookies(state, reqCookies);
-  if (state.mode === 'phone') return await handleVkLoginPhoneOtpSend(state, payload);
   if (!state.login || !state.sid || !state.authToken || !state.uuid) {
     throw vkLoginError('Сессия входа устарела — начни вход заново');
   }
