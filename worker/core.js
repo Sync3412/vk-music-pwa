@@ -1190,14 +1190,8 @@ function vkLoginErrorDiag(method, err) {
   };
 }
 
-async function vkLoginApi(state, jar, method, params) {
-  // Same wire shape the VK ID web client builds (module 20909): v and
-  // client_id ride in the query string, method parameters go in the body, and
-  // access_token is always present (empty for anonymous auth calls, never
-  // omitted — VK answers 8/1153 Invalid request when the field is missing).
-  const query = `v=${encodeURIComponent(VK_LOGIN_VERSION)}&client_id=${encodeURIComponent(state.appId || '')}`;
-  const body = vkLoginFormEncode({ ...(params || {}), access_token: '' });
-  const out = await vkLoginFetch(`${VK_LOGIN_API}${method}?${query}`, {
+async function vkLoginApiRaw(state, jar, method, urlQuery, body) {
+  const out = await vkLoginFetch(`${VK_LOGIN_API}${method}?${urlQuery}`, {
     method: 'POST',
     headers: {
       'content-type': 'application/x-www-form-urlencoded',
@@ -1210,6 +1204,43 @@ async function vkLoginApi(state, jar, method, params) {
   });
   state.cookies = Object.fromEntries(jar);
   return vkLoginParseJson(out.text);
+}
+
+async function vkLoginApi(state, jar, method, params) {
+  // Same wire shape the VK ID web client builds (module 20909): v and
+  // client_id ride in the query string, method parameters go in the body, and
+  // access_token is always present (empty for anonymous auth calls, never
+  // omitted — VK answers 8/1153 Invalid request when the field is missing).
+  const query = `v=${encodeURIComponent(VK_LOGIN_VERSION)}&client_id=${encodeURIComponent(state.appId || '')}`;
+  const body = vkLoginFormEncode({ ...(params || {}), access_token: '' });
+  return await vkLoginApiRaw(state, jar, method, query, body);
+}
+
+// Cookies the browser stored on the proxy host during the VK ID captcha
+// session (captcha proxy strips Domain= so they live on the proxy origin).
+// The app sends them with credentials:'include'; they are the live VK cookies
+// for this login attempt and supersede the older jar captured with the auth
+// page fetch.
+function vkLoginRequestCookies(request) {
+  const out = {};
+  const raw = request && request.headers ? request.headers.get('cookie') || '' : '';
+  for (const part of raw.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq <= 0) continue;
+    const name = part.slice(0, eq).trim();
+    const value = part.slice(eq + 1).trim();
+    if (!value || value.length > 4096) continue;
+    if (!/^(p|remix[A-Za-z0-9_]*)$/.test(name)) continue;
+    out[name] = value;
+  }
+  return out;
+}
+
+function vkLoginMergeCookies(state, extra) {
+  if (!state.cookies || typeof state.cookies !== 'object') state.cookies = {};
+  for (const [k, v] of Object.entries(extra || {})) {
+    if (v) state.cookies[k] = v;
+  }
 }
 
 async function vkLoginMethods(state, jar) {
@@ -1235,10 +1266,15 @@ async function vkLoginMethods(state, jar) {
     // Keep the VK error instead of silently degrading to an empty method list:
     // the OTP send error then names the real subcode/method.
     state.methodsDiag = vkLoginErrorDiag('ecosystem.getVerificationMethods', data.error);
+    state.methodsRawNames = [];
     return [];
   }
   state.methodsDiag = null;
   const raw = data.response && Array.isArray(data.response.methods) ? data.response.methods : [];
+  state.methodsRawNames = raw
+    .slice(0, 16)
+    .map((m) => String((m && m.name) || '').trim().toLowerCase())
+    .filter(Boolean);
   const out = [];
   for (const m of raw.slice(0, 16)) {
     const name = String((m && m.name) || '')
@@ -1301,6 +1337,9 @@ function vkLoginSendErrorText(err, method, state, tried) {
   }
   const extras = [];
   if (Array.isArray(tried) && tried.length > 1) extras.push(`пробовал: ${tried.join(',')}`);
+  if (state && Array.isArray(state.methodsRawNames) && state.methodsRawNames.length) {
+    extras.push(`способы VK: ${state.methodsRawNames.join(',')}`);
+  }
   const md = state && state.methodsDiag;
   if (md && md.method) {
     const mdCode = md.error_code
@@ -1335,7 +1374,29 @@ async function vkLoginSendOtp(state, jar, method, payload) {
     return { error: { error_msg: e && e.message ? e.message : String(e) }, rpc };
   }
   if (!data) return { error: { error_msg: 'VK не ответил на отправку кода' }, rpc };
-  if (data.error) return { error: data.error, rpc };
+  if (data.error) {
+    // 8/1153 is VK ID's generic "Invalid request / Failed to sign in". Its
+    // exact trigger is not documented; when the web shape gets it, retry the
+    // same RPC with the two older shapes known to work against api.vk.ru:
+    // (A) v/client_id in the body and no access_token field, (B) anonymous
+    // token in access_token instead of the anonymous_token body field.
+    if (Number(data.error.error_code) === 8) {
+      const query = `v=${encodeURIComponent(VK_LOGIN_VERSION)}&client_id=${encodeURIComponent(state.appId || '')}`;
+      const variants = [
+        vkLoginFormEncode({ v: VK_LOGIN_VERSION, client_id: state.appId, ...params }),
+        vkLoginFormEncode({ ...params, access_token: state.anonymousToken }),
+      ];
+      for (const bodyAlt of variants) {
+        try {
+          const alt = await vkLoginApiRaw(state, jar, rpc, query, bodyAlt);
+          if (alt && !alt.error) return { ok: true, rpc };
+        } catch {
+          // try the next shape; the original error is reported below
+        }
+      }
+    }
+    return { error: data.error, rpc };
+  }
   return { ok: true, rpc };
 }
 
@@ -1408,14 +1469,15 @@ async function vkLoginDeliverOtp(state, jar, methods, preferred, payload, stage)
     if (r.ok) return vkLoginOtpChallenge(state, m.name, list);
     if (r.challenge) return r.challenge;
   }
-  // Empty list (getVerificationMethods failed): try the standard channels.
-  if (!list.length) {
-    for (const name of ['sms', 'email', 'callreset', 'push', 'official_messenger']) {
-      if (tried.includes(name) || !VK_LOGIN_SEND_METHODS[name]) continue;
-      const r = await attempt(name);
-      if (r.ok) return vkLoginOtpChallenge(state, name, list);
-      if (r.challenge) return r.challenge;
-    }
+  // Always try the standard channels that were not attempted yet: when VK's
+  // method list is empty or lists only push/codegen/reserve_code, an SMS or
+  // email send can still go through (the web lists channels it allows, but a
+  // push rejection must not hide a working SMS).
+  for (const name of ['sms', 'email', 'callreset', 'push', 'official_messenger']) {
+    if (tried.includes(name) || !VK_LOGIN_SEND_METHODS[name]) continue;
+    const r = await attempt(name);
+    if (r.ok) return vkLoginOtpChallenge(state, name, list);
+    if (r.challenge) return r.challenge;
   }
   // Report the first failure VK gave (the primary channel) so the error names
   // the RPC that actually got rejected; tried list carries the rest.
@@ -1483,7 +1545,7 @@ async function vkLoginValidate(state, payload) {
   return await vkLoginDeliverOtp(state, jar, methods, nextMethod, {}, 'validate');
 }
 
-async function handleVkLoginStart(payload) {
+async function handleVkLoginStart(payload, reqCookies = {}) {
   const login = String(payload.login || '').trim();
   if (!login || login.length > 200) return fail('Укажи телефон, email или ID VK', 400);
   const state = payload.state
@@ -1498,12 +1560,14 @@ async function handleVkLoginStart(payload) {
     throw vkLoginError('Логин изменился — начни вход заново');
   }
   state.login = login;
+  vkLoginMergeCookies(state, reqCookies);
   if (!state.authToken || !state.appId || !state.anonymousToken) await vkLoginAuthPage(state);
   return json(await vkLoginValidate(state, payload));
 }
 
-async function handleVkLoginOtp(payload) {
+async function handleVkLoginOtp(payload, reqCookies) {
   const state = decodeVkLoginState(payload.state);
+  vkLoginMergeCookies(state, reqCookies);
   const code = String(payload.code || '').replace(/\s+/g, '');
   if (!code || code.length > 20) throw vkLoginError('Введи код подтверждения из VK');
   if (!state.otpMethod) throw vkLoginError('Код подтверждения сейчас не запрашивался');
@@ -1562,8 +1626,9 @@ async function handleVkLoginOtp(payload) {
 
 // Re-sends the code or switches verification method from the OTP screen
 // («Отправить ещё раз» / «Другой способ» in the VK web client).
-async function handleVkLoginOtpSend(payload) {
+async function handleVkLoginOtpSend(payload, reqCookies) {
   const state = decodeVkLoginState(payload.state);
+  vkLoginMergeCookies(state, reqCookies);
   if (!state.login || !state.sid || !state.authToken || !state.uuid) {
     throw vkLoginError('Сессия входа устарела — начни вход заново');
   }
@@ -1691,8 +1756,9 @@ async function vkLoginPasswordFollowUp(state, jar, responseType, result) {
   );
 }
 
-async function handleVkLoginPassword(payload) {
+async function handleVkLoginPassword(payload, reqCookies) {
   const state = decodeVkLoginState(payload.state);
+  vkLoginMergeCookies(state, reqCookies);
   if (!state.login || !state.sid || !state.authToken || !state.uuid) {
     throw vkLoginError('Сессия входа устарела — начни вход заново');
   }
@@ -1866,26 +1932,62 @@ async function handleVkCaptchaApi(request, url) {
 }
 
 async function handleVkLogin(request, url) {
-  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: CORS_HEADERS });
-  if (request.method !== 'POST') return fail('POST required', 405);
-  const raw = await readBodyText(request);
-  let payload;
-  try {
-    payload = JSON.parse(raw || '{}');
-  } catch {
-    return fail('bad json body', 400);
+  // Credentialed CORS for /vklogin/*: the app sends cookies collected on this
+  // proxy host during the captcha session (credentials:'include'), so the
+  // Worker can merge the live VK cookies into the login jar.
+  const origin = request.headers.get('origin') || '';
+  const cors = origin
+    ? {
+        'access-control-allow-origin': origin,
+        'access-control-allow-credentials': 'true',
+        'access-control-allow-methods': 'POST, OPTIONS',
+        'access-control-allow-headers': 'content-type',
+        vary: 'Origin',
+      }
+    : {
+        'access-control-allow-origin': '*',
+        'access-control-allow-methods': 'POST, OPTIONS',
+        'access-control-allow-headers': 'content-type',
+      };
+  if (request.method === 'OPTIONS') return new Response(null, { status: 204, headers: cors });
+  let res;
+  if (request.method !== 'POST') {
+    res = fail('POST required', 405);
+  } else {
+    let payload = null;
+    try {
+      payload = JSON.parse((await readBodyText(request)) || '{}');
+    } catch {
+      res = fail('bad json body', 400);
+    }
+    if (!res && (!payload || typeof payload !== 'object')) res = fail('bad json body', 400);
+    if (!res) {
+      const reqCookies = vkLoginRequestCookies(request);
+      try {
+        if (url.pathname === '/vklogin/start') res = await handleVkLoginStart(payload, reqCookies);
+        else if (url.pathname === '/vklogin/otp') res = await handleVkLoginOtp(payload, reqCookies);
+        else if (url.pathname === '/vklogin/otp/send') res = await handleVkLoginOtpSend(payload, reqCookies);
+        else if (url.pathname === '/vklogin/password') res = await handleVkLoginPassword(payload, reqCookies);
+        else res = fail('not found', 404);
+      } catch (e) {
+        const message = e && e.message ? e.message : String(e);
+        res = fail(message, e && e.status ? e.status : 400);
+      }
+    }
   }
-  if (!payload || typeof payload !== 'object') return fail('bad json body', 400);
-  try {
-    if (url.pathname === '/vklogin/start') return await handleVkLoginStart(payload);
-    if (url.pathname === '/vklogin/otp') return await handleVkLoginOtp(payload);
-    if (url.pathname === '/vklogin/otp/send') return await handleVkLoginOtpSend(payload);
-    if (url.pathname === '/vklogin/password') return await handleVkLoginPassword(payload);
-    return fail('not found', 404);
-  } catch (e) {
-    const message = e && e.message ? e.message : String(e);
-    return fail(message, e && e.status ? e.status : 400);
+  const headers = new Headers(res.headers);
+  for (const key of [
+    'access-control-allow-origin',
+    'access-control-allow-credentials',
+    'access-control-allow-methods',
+    'access-control-allow-headers',
+    'access-control-expose-headers',
+    'access-control-max-age',
+  ]) {
+    headers.delete(key);
   }
+  for (const [key, value] of Object.entries(cors)) headers.set(key, value);
+  return new Response(res.body, { status: res.status, headers });
 }
 
 async function handleVk(request, url) {

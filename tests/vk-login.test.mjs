@@ -1165,3 +1165,63 @@ const error8153 = {
   );
   assert.equal(badName.status, 400);
 }
+
+
+// Credentialed CORS on /vklogin/* + browser cookies from the captcha session
+// are merged into the VK jar (sent with validateAccount and sendOtp*)
+{
+  const calls = [];
+  let sendAttempts = 0;
+  await withFetchMock(
+    async (url, opts) => {
+      const u = String(url);
+      calls.push({ url: u, opts, body: opts.body ? String(opts.body) : '' });
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validateAccount')) {
+        return jsonResponse({ response: { sid: 'SIDC', next_step: { verification_method: 'push' } } });
+      }
+      if (u.includes('/method/ecosystem.getVerificationMethods')) {
+        return jsonResponse({ response: { methods: [{ name: 'push', can_fallback: false }, { name: 'codegen' }] } });
+      }
+      if (u.includes('/method/ecosystem.sendOtpPush')) {
+        sendAttempts++;
+        if (sendAttempts === 1) {
+          return jsonResponse({
+            error: { error_code: 8, error_subcode: 1153, error_msg: 'Invalid request', error_text: 'Failed to sign in. Please try again later.' },
+          });
+        }
+        return jsonResponse({ response: { status: 'ok' } });
+      }
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const res = await handle(
+        new Request('https://proxy.test/vklogin/start', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            origin: 'https://sync3412.github.io',
+            cookie: 'remixstlid=FRESH123; other=skipme',
+          },
+          body: JSON.stringify({ login: '79990000000', state: '' }),
+        })
+      );
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('access-control-allow-origin'), 'https://sync3412.github.io');
+      assert.equal(res.headers.get('access-control-allow-credentials'), 'true');
+      const body = await res.json();
+      assert.equal(body.challenge.type, 'otp');
+      assert.equal(body.challenge.method, 'push');
+      const valCall = calls.find((c) => c.url.includes('auth.validateAccount'));
+      assert.match(valCall.opts.headers.cookie, /remixstlid=FRESH123/);
+      const pushCalls = calls.filter((c) => c.url.includes('ecosystem.sendOtpPush'));
+      assert.equal(pushCalls.length, 2);
+      const firstParams = new URLSearchParams(pushCalls[0].body);
+      assert.equal(firstParams.get('access_token'), '');
+      const altParams = new URLSearchParams(pushCalls[1].body);
+      assert.equal(altParams.get('v'), '5.280');
+      assert.equal(altParams.get('client_id'), '7913379');
+      assert.match(pushCalls[1].url, /\?v=5\.280&client_id=7913379$/);
+    }
+  );
+}

@@ -863,7 +863,16 @@ export class Api {
    */
   async request(
     path,
-    { method = 'GET', body, headers = {}, allowError = false, timeoutMs = 20000, hedge = true, bases: forcedBases = null } = {}
+    {
+      method = 'GET',
+      body,
+      headers = {},
+      allowError = false,
+      timeoutMs = 20000,
+      hedge = true,
+      bases: forcedBases = null,
+      credentials = 'same-origin',
+    } = {}
   ) {
     if (!this.activeBase && this._pendingHealth) {
       try {
@@ -952,6 +961,7 @@ export class Api {
           allowError,
           timeoutMs: attemptTimeout,
           controller,
+          credentials,
         }).then(
           (data) => {
             active--;
@@ -1016,8 +1026,13 @@ export class Api {
     });
   }
 
-  async _requestBase(base, path, { method, body, headers, allowError, timeoutMs, controller: providedController = null }) {
+  async _requestBase(
+    base,
+    path,
+    { method, body, headers, allowError, timeoutMs, controller: providedController = null, credentials = 'same-origin' }
+  ) {
     const opts = { method, headers: { ...headers } };
+    if (credentials && credentials !== 'same-origin') opts.credentials = credentials;
     if (body !== undefined && body !== null) {
       if (typeof body === 'string' || body instanceof URLSearchParams || body instanceof FormData) {
         opts.body = body;
@@ -1483,6 +1498,10 @@ export class Api {
       const base = String(value || '').trim().replace(/\/+$/, '');
       if (base && !list.includes(base)) list.push(base);
     };
+    // The base that answered the previous /vklogin/* call goes first so the
+    // captcha iframe and follow-up calls share one origin (cookies from the
+    // captcha session live on that origin and are sent back with credentials).
+    add(this.vkLoginLastBase || '');
     // An explicitly configured proxy (Settings → proxy URL) is the user's
     // escape hatch for VK login: try it before the built-in fleet.
     add(this.configuredBase());
@@ -1497,7 +1516,9 @@ export class Api {
   // serves the page under /vklogin/captcha with its API under /method/*.
   vkLoginCaptchaUrl(redirectUri) {
     const raw = String(redirectUri || '');
-    const base = String(this.activeBase || this.configuredBase() || PROXY_URL).replace(/\/+$/, '');
+    const base = String(
+      this.vkLoginLastBase || this.activeBase || this.configuredBase() || PROXY_URL
+    ).replace(/\/+$/, '');
     try {
       const source = new URL(raw);
       return `${base}/vklogin/captcha${source.search}`;
@@ -1506,64 +1527,11 @@ export class Api {
     }
   }
 
-  // VK ID web API answers JSONP (cb({...})) even without CORS headers, so the
-  // browser can call api.vk.ru directly from the user's own IP — the same way
-  // id.vk.ru's own page does. The Worker cannot do this for OTP: VK flags
-  // datacenter egress with 8/1153 on ecosystem.sendOtp*.
-  vkJsonp(method, params = {}, appId = '7913379', timeoutMs = 20000) {
-    return new Promise((resolve, reject) => {
-      const cb = '__vkmuJsonp_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
-      const all = { ...(params || {}) };
-      const clientId = String(all.client_id || appId || '7913379');
-      delete all.client_id;
-      if (!Object.prototype.hasOwnProperty.call(all, 'access_token')) all.access_token = '';
-      const parts = ['v=5.280', 'client_id=' + encodeURIComponent(clientId)];
-      for (const key of Object.keys(all)) {
-        const raw = all[key];
-        const value = raw === undefined || raw === null ? '' : String(raw);
-        parts.push(encodeURIComponent(key) + '=' + encodeURIComponent(value));
-      }
-      parts.push('callback=' + encodeURIComponent(cb));
-      const src = 'https://api.vk.ru/method/' + encodeURIComponent(method) + '?' + parts.join('&');
-      const script = document.createElement('script');
-      let settled = false;
-      const timer = setTimeout(() => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error('VK не ответил напрямую (таймаут) — проверь сеть или попробуй позже'));
-      }, timeoutMs);
-      const cleanup = () => {
-        clearTimeout(timer);
-        try {
-          delete window[cb];
-        } catch {
-          window[cb] = undefined;
-        }
-        if (script.parentNode) script.parentNode.removeChild(script);
-      };
-      window[cb] = (data) => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        resolve(data);
-      };
-      script.onerror = () => {
-        if (settled) return;
-        settled = true;
-        cleanup();
-        reject(new Error('VK недоступен напрямую — проверь сеть или попробуй позже'));
-      };
-      script.src = src;
-      script.async = true;
-      (document.head || document.documentElement).appendChild(script);
-    });
-  }
-
   async vkLoginStart(login, state = '', opts = {}) {
-    return this.request('/vklogin/start', {
+    const res = await this.request('/vklogin/start', {
       method: 'POST',
       bases: this.vkLoginBases(),
+      credentials: 'include',
       body: {
         login,
         state,
@@ -1574,12 +1542,15 @@ export class Api {
         captchaAttempt: opts.captchaAttempt || '',
       },
     });
+    this.vkLoginLastBase = this.activeBase || this.vkLoginLastBase || '';
+    return res;
   }
 
   async vkLoginOtp(state, code, opts = {}) {
-    return this.request('/vklogin/otp', {
+    const res = await this.request('/vklogin/otp', {
       method: 'POST',
       bases: this.vkLoginBases(),
+      credentials: 'include',
       body: {
         state,
         code,
@@ -1590,12 +1561,15 @@ export class Api {
         captchaAttempt: opts.captchaAttempt || '',
       },
     });
+    this.vkLoginLastBase = this.activeBase || this.vkLoginLastBase || '';
+    return res;
   }
 
   async vkLoginOtpSend(state, method, opts = {}) {
-    return this.request('/vklogin/otp/send', {
+    const res = await this.request('/vklogin/otp/send', {
       method: 'POST',
       bases: this.vkLoginBases(),
+      credentials: 'include',
       body: {
         state,
         method,
@@ -1606,12 +1580,15 @@ export class Api {
         captchaAttempt: opts.captchaAttempt || '',
       },
     });
+    this.vkLoginLastBase = this.activeBase || this.vkLoginLastBase || '';
+    return res;
   }
 
   async vkLoginPassword(state, password, opts = {}) {
-    return this.request('/vklogin/password', {
+    const res = await this.request('/vklogin/password', {
       method: 'POST',
       bases: this.vkLoginBases(),
+      credentials: 'include',
       body: {
         state,
         password,
@@ -1622,6 +1599,8 @@ export class Api {
         captchaAttempt: opts.captchaAttempt || '',
       },
     });
+    this.vkLoginLastBase = this.activeBase || this.vkLoginLastBase || '';
+    return res;
   }
 
   async vkWebCall(cookies, method, params = {}, version = '5.282') {
