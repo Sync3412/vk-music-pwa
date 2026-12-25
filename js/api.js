@@ -1,4 +1,4 @@
-import { PROXY_URL, PROXY_URLS, PROXY_FLEET, PROXY_STATS_KEY } from './config.js';
+import { PROXY_URL, PROXY_URLS, PROXY_FLEET, PROXY_STATS_KEY, PROXY_NET_KEY } from './config.js';
 
 const PROXY_PROBE_TIMEOUT_MS = 4500;
 const PROXY_DEEP_TIMEOUT_MS = 8000;
@@ -52,6 +52,58 @@ function loadProxyStats() {
   }
 }
 
+// Per-network-class best origin memory: a host that works on Wi-Fi at home may
+// be filtered on a carrier, and vice versa. Classes: fast, cellular, slow, save.
+function loadNetMemory() {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage) return {};
+    const raw = JSON.parse(localStorage.getItem(PROXY_NET_KEY) || '{}');
+    if (!raw || typeof raw !== 'object') return {};
+    const out = {};
+    for (const cls of ['fast', 'cellular', 'slow', 'save']) {
+      if (isHttpBase(raw[cls])) out[cls] = String(raw[cls]).replace(/\/+$/, '');
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+function baseFamily(base) {
+  const host = String(base || '').replace(/^https?:\/\//i, '').split('/')[0].toLowerCase();
+  if (host.endsWith('.pages.dev')) return 'pages';
+  if (host.endsWith('.workers.dev')) return 'workers';
+  return 'other';
+}
+
+// Keep the top two ranked origins in order, then round-robin the families for
+// the hedge slots so a carrier blocking one domain family hits a different
+// family next without displacing the primary fallback.
+function diversifyBases(list) {
+  if (!Array.isArray(list) || list.length < 4) return list.slice();
+  const head = list.slice(0, 2);
+  const rest = list.slice(2);
+  const buckets = new Map();
+  for (const base of rest) {
+    const family = baseFamily(base);
+    if (!buckets.has(family)) buckets.set(family, []);
+    buckets.get(family).push(base);
+  }
+  const queues = [...buckets.values()];
+  const out = head.slice();
+  let added = true;
+  while (added) {
+    added = false;
+    for (const queue of queues) {
+      if (queue.length) {
+        out.push(queue.shift());
+        added = true;
+      }
+    }
+  }
+  return out;
+}
+
 function proxyScore(base, stat, configured, index) {
   if (!stat) return 900 + index * 7;
   const deepOk = stat.scOk === true || stat.ytOk === true;
@@ -77,9 +129,9 @@ function proxyScore(base, stat, configured, index) {
 // answers from the listener's own network and returns a native audio URL, so
 // playback stays in the HTMLAudioElement and continues in the background on iOS.
 const YT_ALT_HOSTS = [
-  'https://y.com.sb',
   'https://invi.susurrando.com',
   'https://yt.chocolatemoo53.com',
+  'https://y.com.sb',
 ];
 const YT_ALT_HOST = YT_ALT_HOSTS[0];
 const YT_HLS_HOST = 'https://yt.chocolatemoo53.com';
@@ -254,6 +306,10 @@ export class Api {
     this.hedgeDelayMs = PROXY_HEDGE_DELAY_MS;
     this.probeTimeoutMs = PROXY_PROBE_TIMEOUT_MS;
     this.deepTimeoutMs = PROXY_DEEP_TIMEOUT_MS;
+    this.probeConcurrency = 12;
+    this.maxHedge = PROXY_MAX_HEDGE;
+    this.networkClass = 'fast';
+    this.netMemory = loadNetMemory();
     this._probePromise = null;
     this._watchTimer = null;
     this._watchIntervalMs = PROXY_PROBE_INTERVAL_MS;
@@ -273,6 +329,51 @@ export class Api {
 
   setVkCookies(cookies) {
     this.vkCookies = cookies && cookies.p && cookies.remixsid ? { ...cookies } : null;
+  }
+
+  /**
+   * Apply the device profile's network/device heuristics to the proxy layer:
+   * faster race and wider sweep on desktop Wi-Fi, fewer concurrent probes and
+   * a longer hedge delay on low-end / slow mobile links.
+   */
+  applyProfile(profile) {
+    if (!profile || typeof profile !== 'object') return;
+    if (Number.isFinite(Number(profile.hedgeDelayMs))) {
+      this.hedgeDelayMs = clampNumber(profile.hedgeDelayMs, 40, 2000);
+    }
+    if (Number.isFinite(Number(profile.probeTimeoutMs))) {
+      this.probeTimeoutMs = clampNumber(profile.probeTimeoutMs, 1500, 10000);
+    }
+    if (Number.isFinite(Number(profile.deepTimeoutMs))) {
+      this.deepTimeoutMs = clampNumber(profile.deepTimeoutMs, 2000, 12000);
+    }
+    if (Number.isFinite(Number(profile.probeConcurrency))) {
+      this.probeConcurrency = Math.round(clampNumber(profile.probeConcurrency, 2, 24));
+    }
+    if (Number.isFinite(Number(profile.maxHedge))) {
+      this.maxHedge = Math.round(clampNumber(profile.maxHedge, 1, 4));
+    }
+    const effectiveType = String(profile.effectiveType || '').toLowerCase();
+    this.networkClass = profile.saveData
+      ? 'save'
+      : effectiveType && effectiveType !== '4g'
+        ? 'slow'
+        : profile.isMobile
+          ? 'cellular'
+          : 'fast';
+  }
+
+  _rememberNetBase(base) {
+    if (!isHttpBase(base) || !this.networkClass) return;
+    if (this.netMemory[this.networkClass] === base) return;
+    this.netMemory[this.networkClass] = base;
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage) {
+        localStorage.setItem(PROXY_NET_KEY, JSON.stringify(this.netMemory));
+      }
+    } catch {
+      // storage may be unavailable (private mode / tests)
+    }
   }
 
   /** Candidate proxy bases in preference order (configured, defaults, same-origin, dev). */
@@ -324,8 +425,13 @@ export class Api {
     for (const url of PROXY_URLS) add(url);
     add(PROXY_URL);
     for (const url of this.httpCandidates()) add(url);
+    const netBest = this.netMemory && this.netMemory[this.networkClass];
     return list
-      .map((base, index) => ({ base, index, score: proxyScore(base, this.proxyStats[base], configured, index) }))
+      .map((base, index) => ({
+        base,
+        index,
+        score: proxyScore(base, this.proxyStats[base], configured, index) - (base === netBest ? 160 : 0),
+      }))
       .sort((a, b) => a.score - b.score || a.index - b.index)
       .map((entry) => entry.base);
   }
@@ -404,6 +510,8 @@ export class Api {
     if (kind === 'health') {
       next.healthOk = true;
       next.healthMs = prev.healthMs != null ? Math.round(prev.healthMs * 0.45 + value * 0.55) : Math.round(value);
+    } else if (kind === 'request') {
+      this._rememberNetBase(base);
     }
     this.proxyStats[base] = next;
     this._saveStats();
@@ -563,7 +671,9 @@ export class Api {
         results.push(await probeHealth(bases[index]));
       }
     };
-    await Promise.all(Array.from({ length: Math.min(12, bases.length) }, () => worker()));
+    await Promise.all(
+      Array.from({ length: Math.min(Math.max(2, Number(this.probeConcurrency) || 12), bases.length) }, () => worker())
+    );
     results.sort((a, b) => bases.indexOf(a.base) - bases.indexOf(b.base));
 
     let aliveHealth = results.filter((r) => r.ok).length;
@@ -672,6 +782,7 @@ export class Api {
       }) || '';
     if (winner) {
       this.activeBase = winner;
+      this._rememberNetBase(winner);
     } else if (this.activeBase) {
       const current = byBase.get(this.activeBase);
       if (current && !current.alive) this.activeBase = '';
@@ -717,6 +828,7 @@ export class Api {
       // navigator unavailable
     }
     const s = this.proxySummary;
+    lines.push(`net ${this.networkClass}${this.netMemory && this.netMemory[this.networkClass] ? ' best=' + this.netMemory[this.networkClass].replace(/^https?:\/\//, '') : ''}`);
     if (s) {
       lines.push(
         `sweep tested=${s.tested} alive=${s.alive} health=${s.aliveHealth ?? '-'} deep=${s.deepOk}/${s.deepTested} best=${s.best || '-'} ms=${s.ms}`
@@ -843,6 +955,7 @@ export class Api {
       const winner = await Promise.any(bases.map((base, i) => probe(base, i)));
       done = true;
       this.activeBase = winner.base;
+      this._rememberNetBase(winner.base);
       this._log('health:ok', { base: winner.base, ms: Date.now() - startedAt });
       return winner;
     } catch {
@@ -894,10 +1007,11 @@ export class Api {
     if (this.activeBase) bases.push(this.activeBase);
     for (const b of this.rankedBases()) if (!bases.includes(b)) bases.push(b);
     for (const b of this.candidates()) if (!bases.includes(b)) bases.push(b);
+    const raceBases = diversifyBases(bases);
     const route = String(path).split('?')[0];
-    const canHedge = hedge && (method === 'GET' || method === 'HEAD') && bases.length > 1;
-    const maxActive = canHedge ? Math.min(PROXY_MAX_HEDGE, bases.length) : 1;
-    let attemptTimeout = bases.length > 1 ? Math.min(timeoutMs, 6000) : timeoutMs;
+    const canHedge = hedge && (method === 'GET' || method === 'HEAD') && raceBases.length > 1;
+    const maxActive = canHedge ? Math.min(Math.max(1, Number(this.maxHedge) || PROXY_MAX_HEDGE), raceBases.length) : 1;
+    let attemptTimeout = raceBases.length > 1 ? Math.min(timeoutMs, 6000) : timeoutMs;
     if (attemptTimeoutMs > 0) attemptTimeout = Math.min(timeoutMs, attemptTimeoutMs);
     const globalTimeout = timeoutMs > 0 ? timeoutMs : 0;
     return new Promise((resolve, reject) => {
@@ -944,7 +1058,7 @@ export class Api {
       };
       const scheduleHedge = () => {
         clearHedge();
-        if (!canHedge || settled || nextIndex >= bases.length || active >= maxActive) return;
+        if (!canHedge || settled || nextIndex >= raceBases.length || active >= maxActive) return;
         hedgeTimer = setTimeout(() => {
           hedgeTimer = null;
           launch();
@@ -977,7 +1091,7 @@ export class Api {
             if (settled) return;
             failed++;
             lastError = e;
-            const next = nextIndex < bases.length && e && e.retryable;
+            const next = nextIndex < raceBases.length && e && e.retryable;
             this._log('request:fail', {
               base,
               route,
@@ -991,11 +1105,11 @@ export class Api {
               finishReject(e || new Error('прокси недоступен'));
               return;
             }
-            if (nextIndex < bases.length && active < maxActive) {
+            if (nextIndex < raceBases.length && active < maxActive) {
               launch();
               return;
             }
-            if (nextIndex >= bases.length && active === 0) {
+            if (nextIndex >= raceBases.length && active === 0) {
               finishReject(lastError || new Error('прокси недоступен'));
             }
           }
@@ -1004,17 +1118,17 @@ export class Api {
       const launch = () => {
         if (settled) return;
         if (trackedNeeded()) {
-          const base = bases[nextIndex++];
+          const base = raceBases[nextIndex++];
           startOne(base);
         }
         if (settled) return;
-        if (nextIndex >= bases.length && active === 0) {
+        if (nextIndex >= raceBases.length && active === 0) {
           finishReject(lastError || new Error('прокси недоступен'));
           return;
         }
         scheduleHedge();
       };
-      const trackedNeeded = () => active < maxActive && nextIndex < bases.length;
+      const trackedNeeded = () => active < maxActive && nextIndex < raceBases.length;
       if (globalTimeout > 0) {
         deadlineTimer = setTimeout(() => {
           const err = new Error(`прокси не ответил за ${Math.round(globalTimeout / 1000)} с`);
@@ -1477,15 +1591,15 @@ export class Api {
       }
       throw new Error('YouTube (резерв): недоступен');
     };
-    let last = null;
-    for (const host of YT_ALT_HOSTS) {
-      try {
-        return await fromHost(host);
-      } catch (e) {
-        last = e;
-      }
+    // Race every public mirror at once: mobile carriers block individual
+    // Invidious hostnames, and the first host that returns a playable audio
+    // format wins without waiting out a blackholed one.
+    try {
+      return await Promise.any(YT_ALT_HOSTS.map((host) => fromHost(host)));
+    } catch (agg) {
+      const errors = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
+      throw errors[0] || new Error('YouTube (резерв): недоступен');
     }
-    throw last || new Error('YouTube (резерв): недоступен');
   }
 
   async ymDevice() {

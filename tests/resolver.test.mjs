@@ -308,6 +308,51 @@ assert.equal(YT_THRESHOLD, 0.7);
   assert.ok(partials.length >= 2);
 }
 
+// Identical in-flight searches coalesce (typing or prefetch + tap shares one
+// provider pair) and peek() returns fresh cached results for instant render.
+{
+  let resolveSc;
+  let resolveYt;
+  const calls = [];
+  const { api } = fakeApi({
+    scSearch: () => {
+      calls.push('scSearch');
+      return new Promise((resolve) => {
+        resolveSc = resolve;
+      });
+    },
+    ytSearch: () => {
+      calls.push('ytSearch');
+      return new Promise((resolve) => {
+        resolveYt = resolve;
+      });
+    },
+  });
+  let clock = 5000;
+  const search = createInternetSearch(api, { now: () => clock });
+  const partialsA = [];
+  const partialsB = [];
+  const p1 = search('Shared Query', { onPartial: (p) => partialsA.push(p) });
+  const p2 = search('  shared   query ', { onPartial: (p) => partialsB.push(p) });
+  await Promise.resolve();
+  assert.deepEqual(calls, ['scSearch', 'ytSearch'], 'one pair of provider requests for both callers');
+  resolveSc([{ provider: 'soundcloud', providerId: '1', title: 'S', artist: 'A', durationSec: 100 }]);
+  await new Promise((r) => setTimeout(r, 0));
+  assert.equal(partialsA.length, 1);
+  assert.equal(partialsB.length, 1, 'both callers receive the shared partial');
+  resolveYt([{ provider: 'youtube', providerId: 'dQw4w9WgXcQ', title: 'Y', artist: 'B', durationSec: 100 }]);
+  const [a, b] = await Promise.all([p1, p2]);
+  assert.equal(a.soundcloud.length, 1);
+  assert.equal(b.youtube.length, 1);
+  assert.deepEqual(calls, ['scSearch', 'ytSearch']);
+  const peeked = search.peek('shared query');
+  assert.equal(peeked.cached, true);
+  assert.equal(peeked.soundcloud.length, 1);
+  assert.equal(search.peek('never searched'), null);
+  clock += 120001;
+  assert.equal(search.peek('shared query'), null, 'stale peek expires');
+}
+
 // probeStream: 206 passes, JSON proxy error rejects with the real message
 {
   const urls = [];

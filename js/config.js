@@ -7,8 +7,8 @@
 //
 // Names deliberately mix three families:
 //   - vkmu-proxy-alt*  original Pages/Worker projects (first 21 entries)
-//   - wk01..wk28        Workers on the same account, neutral hostnames
-//   - short Pages names + vkmu-app  neutral hostnames that do not contain
+//   - wk01..wk53        Workers on the same account, neutral hostnames
+//   - short Pages names  neutral hostnames that do not contain
 //                                   "proxy", for carriers filtering by keyword
 export const PROXY_URL = 'https://vkmu-proxy.pages.dev';
 
@@ -36,7 +36,7 @@ const LEGACY = [
   'https://vkmu-proxy-alt12.vkmu-proxy-ru1.workers.dev',
 ];
 
-const WK_WORKERS = Array.from({ length: 28 }, (_, i) => {
+const WK_WORKERS = Array.from({ length: 53 }, (_, i) => {
   const n = String(i + 1).padStart(2, '0');
   return `https://wk${n}.vkmu-proxy-ru1.workers.dev`;
 });
@@ -61,7 +61,9 @@ export const PAGES_NEUTRAL = [
 export const PROXY_URLS = [...LEGACY, ...WK_WORKERS, ...PAGES_NEUTRAL];
 export const PROXY_FLEET = PROXY_URLS.slice();
 export const PROXY_STATS_KEY = 'vkmu_proxy_stats_v1';
+// Per-network-class best origin memory (Wi-Fi vs cellular vs save-data).
+export const PROXY_NET_KEY = 'vkmu_proxy_net_v1';
 // Accounts + cloud library Worker (worker/wrangler.toml, KV binding ACCOUNTS).
 // A future Windows port talks to this same base URL; see docs/ACCOUNT_API.md.
 export const ACCOUNT_URL = 'https://vkmu-accounts.vkmu-proxy-ru1.workers.dev';
-export const APP_VERSION = '0.9.2';
+export const APP_VERSION = '0.9.3';

@@ -161,6 +161,89 @@ try {
     armed.fn();
     assert.equal(errors.length, 0);
   }
+
+  // Mid-playback freeze: once audio reports playing, a lack of currentTime
+  // progress fires MID_STALL so the app can auto-skip the stuck track.
+  {
+    timers.clear();
+    const errors = [];
+    const player = new Player({
+      onError: (e) => errors.push(e),
+      onWaiting: () => {},
+    });
+    player.load(
+      { url: 'https://sc.example/stream/1', protocol: 'http' },
+      { id: 't5', title: 'T', artist: 'A' },
+      { liked: false }
+    );
+    player.audio.paused = false;
+    player.audio.readyState = 4;
+    player.audio.currentTime = 0;
+    player.audio.emit('playing');
+    const mid = [...timers.values()].filter((t) => t.ms === 7000);
+    assert.equal(mid.length, 1, 'mid-stall watchdog armed at the profile/default window');
+    assert.equal(stallTimers().length, 0, 'load watchdog was disarmed by playing');
+    mid[0].fn();
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].code, 'MID_STALL');
+    assert.match(errors[0].message, /завис/);
+  }
+
+  // Progress resets the mid-stall watchdog; configureStall applies per-device
+  // load and mid budgets instead of the hard-coded defaults.
+  {
+    timers.clear();
+    const errors = [];
+    const player = new Player({
+      onError: (e) => errors.push(e),
+      onWaiting: () => {},
+    });
+    player.configureStall({ loadMs: 8000, midMs: 6500 });
+    player.load(
+      { url: 'https://sc.example/stream/2', protocol: 'http' },
+      { id: 't6', title: 'T', artist: 'A' },
+      { liked: false }
+    );
+    assert.equal([...timers.values()].filter((t) => t.ms === 8000).length, 1);
+    player.audio.paused = false;
+    player.audio.readyState = 4;
+    player.audio.emit('playing');
+    const firstMid = [...timers.values()].find((t) => t.ms === 6500);
+    assert.ok(firstMid, 'custom mid-stall budget armed');
+    // Playback progressed before the timer fired: re-arms instead of erroring.
+    player.audio.currentTime = 5;
+    firstMid.fn();
+    assert.equal(errors.length, 0, 'progress must re-arm the watchdog, not skip');
+    const secondMid = [...timers.values()].find((t) => t.ms === 6500);
+    assert.ok(secondMid, 'watchdog re-armed after progress');
+    secondMid.fn();
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].code, 'MID_STALL');
+  }
+
+  // Per-stream midStallMs overrides the device default.
+  {
+    timers.clear();
+    const errors = [];
+    const player = new Player({
+      onError: (e) => errors.push(e),
+      onWaiting: () => {},
+    });
+    player.load(
+      { url: 'https://sc.example/stream/3', protocol: 'http', stallMs: 4200, midStallMs: 5200 },
+      { id: 't7', title: 'T', artist: 'A' },
+      { liked: false }
+    );
+    assert.equal([...timers.values()].filter((t) => t.ms === 4200).length, 1);
+    player.audio.paused = false;
+    player.audio.readyState = 4;
+    player.audio.emit('playing');
+    const timer = [...timers.values()].find((t) => t.ms === 5200);
+    assert.ok(timer);
+    timer.fn();
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].code, 'MID_STALL');
+  }
 } finally {
   globalThis.setTimeout = realSetTimeout;
   globalThis.clearTimeout = realClearTimeout;

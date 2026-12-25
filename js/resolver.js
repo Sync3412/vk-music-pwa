@@ -35,7 +35,12 @@ export function createInternetSearch(
   { now = () => Date.now(), ttlMs = SEARCH_CACHE_TTL_MS, max = 60 } = {}
 ) {
   const cache = new Map();
-  return async function searchInternet(query, { limit = SEARCH_LIMIT, onPartial = null } = {}) {
+  // Coalesce identical in-flight searches: typing "rick" then "rick " (or a
+  // prefetch + tap) shares one pair of provider requests instead of doubling
+  // load on a slow mobile link.
+  const pending = new Map();
+
+  async function searchInternet(query, { limit = SEARCH_LIMIT, onPartial = null } = {}) {
     const q = String(query || '')
       .replace(/\s+/g, ' ')
       .trim();
@@ -47,9 +52,17 @@ export function createInternetSearch(
     if (hit && now() - hit.at < ttlMs) {
       return { ...hit.data, cached: true, ms: 0 };
     }
+    if (pending.has(key)) {
+      const entry = pending.get(key);
+      if (typeof onPartial === 'function') entry.listeners.add(onPartial);
+      const shared = await entry.promise;
+      return shared;
+    }
     const started = now();
     const errors = {};
     const state = { soundcloud: [], youtube: [] };
+    const listeners = new Set();
+    if (typeof onPartial === 'function') listeners.add(onPartial);
     const snapshot = (partial) => ({
       query: q,
       soundcloud: state.soundcloud,
@@ -62,11 +75,12 @@ export function createInternetSearch(
     // Render the first provider that answers instead of blocking the list on
     // the slower one. A throwing UI callback must never break the search.
     const emitPartial = () => {
-      if (typeof onPartial !== 'function') return;
-      try {
-        onPartial(snapshot(true));
-      } catch {
-        // ignored
+      for (const listener of listeners) {
+        try {
+          listener(snapshot(true));
+        } catch {
+          // ignored
+        }
       }
     };
 
@@ -107,22 +121,43 @@ export function createInternetSearch(
         return [];
       }
     );
-    await Promise.all([scDone, ytDone]);
-
-    const result = {
-      query: q,
-      soundcloud: state.soundcloud,
-      youtube: state.youtube,
-      errors,
-      ms: Math.max(0, now() - started),
-      cached: false,
-    };
-    if (result.soundcloud.length || result.youtube.length) {
-      cache.set(key, { data: result, at: now() });
-      if (cache.size > max) cache.delete(cache.keys().next().value);
+    const run = (async () => {
+      await Promise.all([scDone, ytDone]);
+      const result = {
+        query: q,
+        soundcloud: state.soundcloud,
+        youtube: state.youtube,
+        errors,
+        ms: Math.max(0, now() - started),
+        cached: false,
+      };
+      if (result.soundcloud.length || result.youtube.length) {
+        cache.set(key, { data: result, at: now() });
+        if (cache.size > max) cache.delete(cache.keys().next().value);
+      }
+      return result;
+    })();
+    const entry = { promise: run, listeners };
+    pending.set(key, entry);
+    try {
+      return await run;
+    } finally {
+      if (pending.get(key) === entry) pending.delete(key);
     }
-    return result;
+  }
+
+  /** Fresh cached result for a query, or null. Used for instant render-on-type. */
+  searchInternet.peek = (query) => {
+    const key = String(query || '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase();
+    if (key.length < 2) return null;
+    const hit = cache.get(key);
+    if (!hit || now() - hit.at >= ttlMs) return null;
+    return { ...hit.data, cached: true, ms: 0 };
   };
+  return searchInternet;
 }
 
 function errorText(error) {

@@ -1,7 +1,7 @@
 import { Api } from './api.js';
 import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
-import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, MIN_WAVE_DURATION_MS } from './wave.js';
+import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS } from './wave.js';
 import { detectDevice, applyDeviceProfile, watchDeviceProfile } from './device.js';
 import * as Account from './account.js';
 import { buildArtistPlaylists, artistKey } from './artists.js';
@@ -83,6 +83,7 @@ const persist = () => {
 };
 let deviceProfile = detectDevice();
 applyDeviceProfile(deviceProfile);
+api.applyProfile(deviceProfile);
 
 /* ------------------------------------------------------------------ */
 /*  Diagnostics                                                        */
@@ -232,7 +233,7 @@ let streamLoaded = false;
 // mobile tab gets suspended after the current audio ends, so auto-advance
 // must be able to load the next track synchronously from memory instead of
 // resolving YouTube/SoundCloud over the network in the background.
-const PREFETCH_AHEAD = Math.max(2, Number(deviceProfile.prefetchAhead) || 2);
+let prefetchAhead = Math.max(1, Number(deviceProfile.prefetchAhead) || 2);
 const PREFETCH_TTL_MS = 10 * 60 * 1000;
 const prefetch = new Map(); // trackId -> { stream, at }
 const prefetching = new Map(); // trackId -> true while resolution is in flight
@@ -303,6 +304,13 @@ const MAX_PLAY_ERRORS = 10;
 const MAX_SAME_SOURCE_RETRIES = 3;
 const MAX_RESOLVE_ROUNDS = 2;
 const SEARCH_DEBOUNCE_MS = 320;
+// Consecutive failed/stalled tracks are auto-skipped up to this many in a row
+// before playback stops with the error toast (prevents a loop over dead links).
+const AUTO_SKIP_MAX = 4;
+let autoSkipStreak = 0;
+// Lightweight session feedback used by the adaptive wave (not persisted; long
+// term stats live in state.waveStats).
+const sessionWave = { skipStreak: 0, recentSkips: 0, recentCompletions: 0, lastEventAt: 0 };
 
 function isMobileClient() {
   try {
@@ -317,6 +325,7 @@ const IS_MOBILE = isMobileClient();
 const player = new Player({
   onPlay: () => {
     loading = false;
+    autoSkipStreak = 0;
     syncPlayBtn();
     trace('player', 'play', {
       track: currentTrack ? currentTrack.id : '',
@@ -366,6 +375,58 @@ const player = new Player({
   onPrev: () => manualPrev(),
   onLike: () => { if (currentTrack) toggleFavTrack(currentTrack, { silent: true }); },
 });
+
+/** Apply adaptive device/network tuning to the player, prefetch and proxy layers. */
+function applyDeviceTuning(profile) {
+  if (!profile) return;
+  api.applyProfile(profile);
+  if (player && typeof player.configureStall === 'function') {
+    player.configureStall({ loadMs: profile.stallLoadMs, midMs: profile.stallMidMs });
+  }
+  prefetchAhead = Math.max(1, Math.min(4, Number(profile.prefetchAhead) || 2));
+  trace('device', 'profile', { label: profile.label, layout: profile.layout, nav: profile.nav });
+}
+applyDeviceTuning(deviceProfile);
+
+function resetSessionWave() {
+  sessionWave.skipStreak = 0;
+  sessionWave.recentSkips = 0;
+  sessionWave.recentCompletions = 0;
+}
+function noteSkipSignal(id, reason = 'skip') {
+  if (!id) return;
+  const st = state.waveStats[id] || { plays: 0, completions: 0, skips: 0, dislikes: 0, lastPlayedAt: 0 };
+  st.skips = (Number(st.skips) || 0) + 1;
+  st.skipStreak = (Number(st.skipStreak) || 0) + 1;
+  st.lastSkippedAt = Date.now();
+  state.waveStats[id] = st;
+  sessionWave.skipStreak += 1;
+  sessionWave.recentSkips += 1;
+  sessionWave.lastEventAt = Date.now();
+  if (sessionWave.skipStreak >= 3) sessionWave.recentCompletions = 0;
+  if (reason) trace('wave', 'feedback-skip', { id, reason, skipStreak: sessionWave.skipStreak });
+}
+function noteCompletionSignal(id) {
+  if (!id) return;
+  const st = state.waveStats[id] || { plays: 0, completions: 0, skips: 0, dislikes: 0, lastPlayedAt: 0 };
+  st.completions = (Number(st.completions) || 0) + 1;
+  st.lastCompletedAt = Date.now();
+  st.skipStreak = 0;
+  state.waveStats[id] = st;
+  sessionWave.skipStreak = 0;
+  sessionWave.recentCompletions += 1;
+  sessionWave.recentSkips = 0;
+  sessionWave.lastEventAt = Date.now();
+}
+function waveContext() {
+  return {
+    hour: new Date().getHours(),
+    skipStreak: sessionWave.skipStreak,
+    recentSkips: sessionWave.recentSkips,
+    recentCompletions: sessionWave.recentCompletions,
+    device: deviceProfile.device || 'desktop',
+  };
+}
 
 function syncPlayBtn() {
   const html = loading ? ICONS.spinner : player.paused ? ICONS.play : ICONS.pause;
@@ -2094,16 +2155,15 @@ async function getStream(track, { skip = [] } = {}) {
       const altHost = /^https:\/\/(?:[^/]+\.)?(?:y\.com\.sb|invi\.susurrando\.com|yt\.chocolatemoo53\.com)\//i.test(
         streamUrl
       );
-      const out = await probeStream(stream, {
-        // The worker bounds InnerTube/Invidious resolution to ~6.5 s and
-        // returns its JSON 502 as soon as every source rejects; leave room for
-        // one round-trip so the resolver can switch candidates promptly.
-        timeoutMs: /\/yt\/(?:stream|hls)(?:\?|$)/.test(streamUrl)
-          ? 7500
-          : altHost
-            ? 5500
-            : 7000,
-      });
+      // Device profile paces how long a dead candidate may hold the resolver;
+      // fast desktops fail over sooner, low-end mobile links get extra headroom.
+      const baseProbeMs = Math.max(2200, Math.min(9000, Number(deviceProfile.probeTimeoutMs) || 4000));
+      const probeTimeout = /\/yt\/(?:stream|hls)(?:\?|$)/.test(streamUrl)
+        ? Math.min(7500, Math.max(4500, baseProbeMs + 3500))
+        : altHost
+          ? Math.min(5500, Math.max(3000, baseProbeMs + 1500))
+          : Math.min(7000, Math.max(3200, baseProbeMs + 3000));
+      const out = await probeStream(stream, { timeoutMs: probeTimeout });
       trace('probe', 'ok', { ...info, ms: Date.now() - probeStarted });
       return out;
     } catch (e) {
@@ -2173,6 +2233,7 @@ async function getStream(track, { skip = [] } = {}) {
 }
 
 function failPlayback(message) {
+  autoSkipStreak = 0;
   setNet(false);
   loading = false;
   streamLoaded = false;
@@ -2314,6 +2375,29 @@ async function handleResolveFailure(track, token, error) {
   });
 }
 
+function autoSkipStalled(track, err) {
+  if (!track || !track.id) return;
+  const code = err && err.code === 'MID_STALL' ? 'MID_STALL' : 'STALL';
+  if (autoSkipStreak >= AUTO_SKIP_MAX) {
+    autoSkipStreak = 0;
+    failPlayback(`пропущено ${AUTO_SKIP_MAX} трека подряд — ${err && err.message ? err.message : 'поток не отвечает'}`);
+    return;
+  }
+  autoSkipStreak++;
+  noteSkipSignal(track.id, code === 'MID_STALL' ? 'mid-stall' : 'load-stall');
+  persist();
+  trace('playback', 'auto-skip', {
+    track: track.id,
+    title: track.title || '',
+    code,
+    streak: autoSkipStreak,
+    max: AUTO_SKIP_MAX,
+    message: err && err.message ? err.message : '',
+  });
+  toast(`Трек не грузится — пропускаю (${autoSkipStreak}/${AUTO_SKIP_MAX})`, 1600);
+  advance(1);
+}
+
 function handlePlaybackError(err) {
   if (err && err.name === 'NotAllowedError') {
     loading = false;
@@ -2323,7 +2407,15 @@ function handlePlaybackError(err) {
     return;
   }
   const track = currentTrack;
-  if (!track || playbackRetry.token !== playToken || playbackRetry.active) return;
+  if (!track || playbackRetry.token !== playToken) return;
+  // A stream that never produced metadata (STALL) or froze mid-play (MID_STALL)
+  // is not worth replaying on the same network path: count it as a skip and
+  // advance immediately, bounded so a dead queue cannot loop forever.
+  if (err && (err.code === 'STALL' || err.code === 'MID_STALL')) {
+    autoSkipStalled(track, err);
+    return;
+  }
+  if (playbackRetry.active) return;
   const errMsg = err && err.message ? err.message : String(err || 'ошибка потока');
   trace('playback', 'error', {
     track: track.id,
@@ -2469,7 +2561,7 @@ function prefetchDrop(trackId) {
 function prefetchUpcoming() {
   if (queue.index < 0) return [];
   const out = [];
-  for (let offset = 1; offset <= PREFETCH_AHEAD; offset++) {
+  for (let offset = 1; offset <= prefetchAhead; offset++) {
     const t = queue.tracks[queue.index + offset];
     if (!t || !t.id) continue;
     if (currentTrack && t.id === currentTrack.id) continue;
@@ -2531,6 +2623,7 @@ function prefetchNext() {
 
 async function playQueue(index, { userGesture = false } = {}) {
   if (index < 0 || index >= queue.tracks.length) return;
+  if (userGesture) autoSkipStreak = 0;
   const token = ++playToken;
   queue.index = index;
   const track = queue.tracks[index];
@@ -2636,14 +2729,14 @@ function markSkipIfEarly() {
   const pos = Number(player.currentTime) || 0;
   const threshold = Math.min(30, Math.max(10, dur * 0.4));
   if (pos > 0.5 && pos < threshold) {
-    Store.bumpStats(state, currentTrack.id, 'skips');
+    noteSkipSignal(currentTrack.id, 'early-skip');
     persist();
   }
 }
 
 async function onTrackEnded() {
   if (currentTrack) {
-    Store.bumpStats(state, currentTrack.id, 'completions');
+    noteCompletionSignal(currentTrack.id);
     persist();
   }
   if (repeatMode() === 'one' && currentTrack) {
@@ -2837,6 +2930,7 @@ function waveBuildOptions(count, excludeIds = [], avoid = null) {
     diversity: mode.novelty,
     dislikes: [...disliked],
     filters: waveFilters(),
+    context: waveContext(),
     // Never dead-end on an impossible filter combo: strict matches first, then
     // progressively softened tiers fill the queue while chips stay selected.
     fallback: true,
@@ -3066,7 +3160,20 @@ async function discoverForWave(excludeTracks = [], { limit = null } = {}) {
   const data = waveData();
   const mode = waveModeConfig();
   const filters = waveEffectiveFilter().effective;
-  const wanted = limit !== null ? limit : Math.max(2, Math.min(6, 2 + Math.round(mode.novelty * 4)));
+  const ctx = waveContext();
+  const baseWanted = limit !== null ? limit : Math.max(2, Math.min(6, 2 + Math.round(mode.novelty * 4)));
+  // After a run of skips, surface fewer unfamiliar candidates so the wave can
+  // settle on familiar ground; after completions, discovery opens back up.
+  const wanted = Math.max(1, baseWanted - (ctx.skipStreak >= 3 ? 1 : 0));
+  const ctxMood = moodForHour(ctx.hour);
+  const skipDamp = ctx.skipStreak >= 2 ? Math.max(0.68, 1 - ctx.skipStreak * 0.07) : 1;
+  const compBoost = ctx.recentCompletions >= 2 ? 1.08 : 1;
+  const tuneDiscovery = (t) => {
+    let w = Number(t._waveWeight) || 1;
+    if (ctxMood && trackMoods(t).includes(ctxMood)) w *= 1.08;
+    t._waveWeight = w * skipDamp * compBoost;
+    return t;
+  };
   const seeds = pickDiscoverySeeds(data, { count: 4, filters });
   if (!seeds.length) return [];
   const known = waveKnownIds((excludeTracks || []).map((t) => t && t.id));
@@ -3175,9 +3282,9 @@ async function discoverForWave(excludeTracks = [], { limit = null } = {}) {
     }
   }
 
-  const merged = [...artistCandidates, ...relatedCandidates].sort(
-    (a, b) => (b._waveWeight || 0) - (a._waveWeight || 0)
-  );
+  const merged = [...artistCandidates, ...relatedCandidates]
+    .map(tuneDiscovery)
+    .sort((a, b) => (b._waveWeight || 0) - (a._waveWeight || 0));
   const picked = [];
   const seenIds = new Set();
   const seenNames = new Set();
@@ -3818,10 +3925,16 @@ function onSearchInput() {
   }
   // Already showing this query or it is still in flight — don't fire a duplicate request.
   if (q.toLowerCase() === lastSearchQuery && ($('searchBtn').disabled || searchResults.length)) return;
+  // Fresh cache hit renders instantly without waiting out the debounce window.
+  if (typeof searchInternet.peek === 'function' && searchInternet.peek(q)) {
+    runSearch(q);
+    return;
+  }
+  const debounceMs = Math.max(80, Math.min(600, Number(deviceProfile.searchDebounceMs) || SEARCH_DEBOUNCE_MS));
   searchDebounce = setTimeout(() => {
     searchDebounce = null;
     runSearch(q);
-  }, SEARCH_DEBOUNCE_MS);
+  }, debounceMs);
 }
 
 function playFromSearch(idx) {
@@ -5824,6 +5937,7 @@ function init() {
   watchDeviceProfile((next) => {
     deviceProfile = next;
     applyDeviceProfile(next);
+    applyDeviceTuning(next);
   });
   $('versionLabel').textContent = `VK Music Uncensored PWA v${APP_VERSION} · поиск SoundCloud + YouTube, воспроизведение как в Windows-приложении`;
   $('proxyInput').value = state.config.proxy || '';

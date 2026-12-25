@@ -7,6 +7,9 @@ const SILENT_WAV =
 // in iOS AVPlayer). Surface it as an error so the resolver advances to the
 // next candidate instead of spinning forever.
 const STALL_TIMEOUT_MS = 9000;
+// Once audio is playing, a frozen stream (no currentTime progress while
+// unpaused) is surfaced after this window so the app can auto-skip the track.
+const MID_STALL_TIMEOUT_MS = 7000;
 
 export class Player {
   constructor(handlers = {}) {
@@ -37,6 +40,11 @@ export class Player {
     this._loadSeq = 0;
     this._stallTimer = null;
     this._stallMs = STALL_TIMEOUT_MS;
+    this._stallDefaultMs = STALL_TIMEOUT_MS;
+    this._midStallTimer = null;
+    this._midStallMs = MID_STALL_TIMEOUT_MS;
+    this._midStallDefaultMs = MID_STALL_TIMEOUT_MS;
+    this._lastProgressTime = 0;
     this._unlocked = false;
     this._unlocking = false;
     this._unlockSeq = 0;
@@ -85,15 +93,27 @@ export class Player {
     });
     this.audio.addEventListener('pause', () => {
       if (this._unlocking) return;
+      this._clearMidStall();
       this._setPlaybackState('paused');
       emit('onPause');
     });
     this.audio.addEventListener('waiting', () => {
-      if (!this._unlocking) emit('onWaiting', true);
+      if (this._unlocking) return;
+      emit('onWaiting', true);
+      // Rebuffer / mid-stream stall: once the initial load has completed the
+      // load watchdog is disarmed, so arm the progress watchdog here.
+      if (this._wantPlay && !this._stallTimer) this._armMidStall(this._loadSeq);
+    });
+    this.audio.addEventListener('stalled', () => {
+      if (this._unlocking) return;
+      emit('onWaiting', true);
+      if (this._wantPlay && !this._stallTimer) this._armMidStall(this._loadSeq);
     });
     this.audio.addEventListener('playing', () => {
       if (this._unlocking) return;
-      this._clearStall();
+      this._clearLoadStall();
+      this._lastProgressTime = Number(this.audio.currentTime) || 0;
+      this._armMidStall(this._loadSeq);
       emit('onWaiting', false);
       // iOS only swaps the ±10s lock-screen skip buttons for previous/next
       // when those handlers are (re)registered after the element is "Now Playing".
@@ -101,7 +121,7 @@ export class Player {
     });
     this.audio.addEventListener('canplay', () => {
       if (!this._unlocking) {
-        this._clearStall();
+        this._clearLoadStall();
         emit('onWaiting', false);
       }
     });
@@ -123,12 +143,23 @@ export class Player {
         this._lastPositionAt = now;
         this.updatePositionState();
       }
+      const t = Number(this.audio.currentTime) || 0;
+      if (t > this._lastProgressTime + 0.05) {
+        this._lastProgressTime = t;
+        if (this._wantPlay && !this.audio.paused && !this._stallTimer) this._armMidStall(this._loadSeq);
+      }
     });
     this.audio.addEventListener('seeked', () => {
-      if (!this._unlocking) this.updatePositionState();
+      if (!this._unlocking) {
+        this._lastProgressTime = Number(this.audio.currentTime) || 0;
+        this.updatePositionState();
+      }
     });
     this.audio.addEventListener('ended', () => {
-      if (!this._unlocking) emit('onEnded');
+      if (!this._unlocking) {
+        this._clearStall();
+        emit('onEnded');
+      }
     });
     this.audio.addEventListener('error', () => {
       if (this._unlocking) return;
@@ -149,15 +180,35 @@ export class Player {
      stream is resolved client-side through the official embed player, which
      uses the listener's own IP. Audio control still goes through this class. */
 
-  _clearStall() {
+  _clearLoadStall() {
     if (this._stallTimer) {
       clearTimeout(this._stallTimer);
       this._stallTimer = null;
     }
   }
 
+  _clearMidStall() {
+    if (this._midStallTimer) {
+      clearTimeout(this._midStallTimer);
+      this._midStallTimer = null;
+    }
+  }
+
+  _clearStall() {
+    this._clearLoadStall();
+    this._clearMidStall();
+  }
+
+  /** Apply device-profile stall budgets (load = no metadata yet, mid = frozen playback). */
+  configureStall({ loadMs, midMs } = {}) {
+    const load = Number(loadMs);
+    if (Number.isFinite(load) && load >= 1500) this._stallDefaultMs = load;
+    const mid = Number(midMs);
+    if (Number.isFinite(mid) && mid >= 1500) this._midStallDefaultMs = mid;
+  }
+
   _armStall(seq) {
-    this._clearStall();
+    this._clearLoadStall();
     this._stallTimer = setTimeout(() => {
       this._stallTimer = null;
       if (seq !== this._loadSeq) return;
@@ -168,7 +219,29 @@ export class Player {
         url: this._currentUrl,
       });
       if (this.handlers.onError) this.handlers.onError(err);
-    }, Math.max(1500, Number(this._stallMs) || STALL_TIMEOUT_MS));
+    }, Math.max(1500, Number(this._stallMs) || this._stallDefaultMs));
+  }
+
+  _armMidStall(seq) {
+    this._clearMidStall();
+    if (!this._wantPlay || this._mode !== 'audio') return;
+    this._midStallTimer = setTimeout(() => {
+      this._midStallTimer = null;
+      if (seq !== this._loadSeq) return;
+      if (this._mode !== 'audio' || !this._wantPlay) return;
+      if (this.audio.paused || this.audio.ended) return;
+      const t = Number(this.audio.currentTime) || 0;
+      if (t > this._lastProgressTime + 0.05) {
+        this._lastProgressTime = t;
+        this._armMidStall(seq);
+        return;
+      }
+      const err = Object.assign(new Error('поток завис — пропускаю'), {
+        code: 'MID_STALL',
+        url: this._currentUrl,
+      });
+      if (this.handlers.onError) this.handlers.onError(err);
+    }, Math.max(1500, Number(this._midStallMs) || this._midStallDefaultMs));
   }
 
   _emit(name, ...args) {
@@ -841,7 +914,10 @@ export class Player {
     this._currentUrl = url;
     this._wantPlay = autoplay;
     this._stallMs =
-      stream && Number(stream.stallMs) > 0 ? Number(stream.stallMs) : STALL_TIMEOUT_MS;
+      stream && Number(stream.stallMs) > 0 ? Number(stream.stallMs) : this._stallDefaultMs;
+    this._midStallMs =
+      stream && Number(stream.midStallMs) > 0 ? Number(stream.midStallMs) : this._midStallDefaultMs;
+    this._lastProgressTime = 0;
     this.setMediaSession(track, liked);
 
     if (!url) {

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { Api } from '../js/api.js';
-import { PROXY_URL, PROXY_URLS, PROXY_FLEET, PROXY_STATS_KEY } from '../js/config.js';
+import { PROXY_URL, PROXY_URLS, PROXY_FLEET, PROXY_STATS_KEY, PROXY_NET_KEY } from '../js/config.js';
 
 const jsonResponse = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
@@ -51,9 +51,11 @@ function installMemoryStorage() {
   assert.ok(PROXY_FLEET.includes('https://wk01.vkmu-proxy-ru1.workers.dev'));
   assert.ok(PROXY_FLEET.includes('https://wk20.vkmu-proxy-ru1.workers.dev'));
   assert.ok(PROXY_FLEET.includes('https://wk28.vkmu-proxy-ru1.workers.dev'));
+  assert.ok(PROXY_FLEET.includes('https://wk30.vkmu-proxy-ru1.workers.dev'));
+  assert.ok(PROXY_FLEET.includes('https://wk53.vkmu-proxy-ru1.workers.dev'));
   assert.ok(PROXY_FLEET.includes('https://m1x7q.pages.dev'));
   assert.ok(PROXY_FLEET.includes('https://n6x4k.pages.dev'));
-  assert.equal(PROXY_FLEET.length, 61);
+  assert.equal(PROXY_FLEET.length, 86);
   const neutral = PROXY_FLEET.filter((b) => !/proxy/i.test(b));
   assert.ok(neutral.length >= 12, 'at least 12 fleet hosts avoid the word proxy');
 }
@@ -274,6 +276,61 @@ function installMemoryStorage() {
     assert.match(report, /\[timeout/);
   } finally {
     globalThis.fetch = originalFetch;
+    restoreStorage();
+  }
+}
+
+// Device profile tuning drives probe concurrency/hedging and per-network-class
+// origin memory: the best origin on cellular does not override Wi-Fi ranking.
+{
+  const restoreStorage = installMemoryStorage();
+  try {
+    const api = new Api(() => '');
+    api.applyProfile({
+      effectiveType: '4g',
+      saveData: false,
+      isMobile: true,
+      hedgeDelayMs: 280,
+      probeTimeoutMs: 4000,
+      deepTimeoutMs: 6000,
+      probeConcurrency: 10,
+      maxHedge: 3,
+    });
+    assert.equal(api.networkClass, 'cellular');
+    assert.equal(api.hedgeDelayMs, 280);
+    assert.equal(api.probeTimeoutMs, 4000);
+    assert.equal(api.deepTimeoutMs, 6000);
+    assert.equal(api.probeConcurrency, 10);
+    assert.equal(api.maxHedge, 3);
+
+    const cellularBest = PROXY_URLS.find((b) => b.includes('wk01'));
+    assert.ok(cellularBest);
+    api._rememberNetBase(cellularBest);
+    const stored = JSON.parse(globalThis.localStorage.getItem(PROXY_NET_KEY));
+    assert.equal(stored.cellular, cellularBest);
+
+    const restored = new Api(() => '');
+    restored.applyProfile({ effectiveType: '4g', saveData: false, isMobile: true });
+    assert.equal(restored.rankedBases()[0], cellularBest, 'remembered cellular origin ranks first');
+
+    restored.applyProfile({ effectiveType: '4g', saveData: false, isMobile: false });
+    assert.equal(restored.networkClass, 'fast');
+    assert.equal(restored.rankedBases()[0], PROXY_URL, 'another network class keeps its own ranking');
+
+    restored.applyProfile({ saveData: true, effectiveType: '4g', isMobile: true });
+    assert.equal(restored.networkClass, 'save');
+    restored.applyProfile({ saveData: false, effectiveType: '3g', isMobile: false });
+    assert.equal(restored.networkClass, 'slow');
+    restored.applyProfile({
+      effectiveType: '2g',
+      saveData: false,
+      isMobile: false,
+      probeConcurrency: 200,
+      maxHedge: 99,
+    });
+    assert.equal(restored.probeConcurrency, 24);
+    assert.equal(restored.maxHedge, 4);
+  } finally {
     restoreStorage();
   }
 }

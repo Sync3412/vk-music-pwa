@@ -164,6 +164,35 @@ export function detectDevice(input = {}) {
   const deepTimeoutMs = lowEnd ? 5000 : 6000;
   const hedgeDelayMs = lowEnd || slowNetwork ? 450 : device === 'desktop' ? 180 : 280;
 
+  // Explicit layout mode per device family: a wide desktop gets a left side
+  // navigation column, tablet stays a centered wide column with bottom tabs,
+  // phone keeps the bottom tab bar. Layout is driven by the physical device
+  // (not only viewport width) so an iPad in split view still lays out as tablet.
+  const wide = width >= 1024;
+  const navMode = device === 'desktop' && wide ? 'side' : 'bottom';
+  const layout =
+    device === 'desktop'
+      ? navMode === 'side'
+        ? 'desktop-side'
+        : 'desktop'
+      : device === 'tablet'
+        ? orientation === 'landscape'
+          ? 'tablet-landscape'
+          : 'tablet'
+        : orientation === 'landscape'
+          ? 'phone-landscape'
+          : 'phone';
+  const contentMaxWidth =
+    device === 'desktop' ? (navMode === 'side' ? 1240 : 960) : device === 'tablet' ? 900 : 600;
+  const touchTarget = device === 'phone' ? (isIOS ? 44 : isAndroid ? 48 : 44) : device === 'tablet' ? 44 : 36;
+  const searchDebounceMs = lowEnd ? 280 : device === 'desktop' ? 140 : device === 'tablet' ? 180 : 220;
+  // Slow-load / mid-playback stall budgets. iOS AVPlayer and slow mobile radio
+  // windows get a little more patience; a stuck stream is skipped after this.
+  const stallLoadMs = lowEnd ? 11000 : device === 'desktop' ? 8000 : 9000;
+  const stallMidMs = lowEnd ? 9000 : device === 'desktop' ? 6500 : 7000;
+  const loadTimeoutMs = lowEnd ? 14000 : device === 'desktop' ? 9000 : device === 'tablet' ? 10500 : 11500;
+  const maxHedge = lowEnd || slowNetwork ? 2 : 3;
+
   const profile = {
     userAgent: ua,
     platform,
@@ -188,6 +217,11 @@ export function detectDevice(input = {}) {
     displayMode: standalone ? 'standalone' : 'browser',
     nativeHls,
     viewport: { width, height, screenWidth, screenHeight, dpr, orientation, size },
+    layout,
+    nav: navMode,
+    wide,
+    contentMaxWidth,
+    touchTarget,
     reducedMotion,
     saveData,
     effectiveType,
@@ -201,6 +235,11 @@ export function detectDevice(input = {}) {
     probeTimeoutMs,
     deepTimeoutMs,
     hedgeDelayMs,
+    maxHedge,
+    searchDebounceMs,
+    stallLoadMs,
+    stallMidMs,
+    loadTimeoutMs,
   };
   const version = osVersion ? ` ${osVersion}` : '';
   profile.label = `${platform}${version} · ${device} · ${browser}${browserVersion ? ' ' + browserVersion : ''} · ${width}×${height}@${dpr}${standalone ? ' · pwa' : ''}`;
@@ -216,6 +255,10 @@ export function detectDevice(input = {}) {
     standalone,
     nativeHls,
     viewport: profile.viewport,
+    layout,
+    nav: navMode,
+    contentMaxWidth,
+    touchTarget,
     reducedMotion,
     saveData,
     effectiveType: effectiveType || 'unknown',
@@ -223,7 +266,13 @@ export function detectDevice(input = {}) {
     prefetchAhead,
     probeConcurrency,
     probeTimeoutMs,
+    deepTimeoutMs,
     hedgeDelayMs,
+    maxHedge,
+    searchDebounceMs,
+    stallLoadMs,
+    stallMidMs,
+    loadTimeoutMs,
   };
   return profile;
 }
@@ -236,6 +285,7 @@ export function applyDeviceProfile(profile, root = null) {
   dataset.device = profile.device;
   dataset.platform = profile.platform;
   dataset.browser = profile.browser;
+  dataset.engine = profile.engine || '';
   dataset.pointer = profile.pointer;
   dataset.touch = profile.touch ? 'true' : 'false';
   dataset.standalone = profile.standalone ? 'true' : 'false';
@@ -245,9 +295,14 @@ export function applyDeviceProfile(profile, root = null) {
   dataset.orientation = profile.viewport ? profile.viewport.orientation : 'portrait';
   dataset.viewport = profile.viewport ? profile.viewport.size : 'sm';
   dataset.network = profile.effectiveType || 'unknown';
+  dataset.layout = profile.layout || (profile.device === 'desktop' ? 'desktop' : profile.device === 'tablet' ? 'tablet' : 'phone');
+  dataset.nav = profile.nav || 'bottom';
+  dataset.landscape = profile.viewport && profile.viewport.orientation === 'landscape' ? 'true' : 'false';
   if (target.style && typeof target.style.setProperty === 'function' && profile.viewport) {
     target.style.setProperty('--app-vh', `${profile.viewport.height}px`);
     target.style.setProperty('--app-dpr', String(profile.viewport.dpr || 1));
+    if (profile.contentMaxWidth) target.style.setProperty('--app-maxw', `${profile.contentMaxWidth}px`);
+    if (profile.touchTarget) target.style.setProperty('--touch-target', `${profile.touchTarget}px`);
   }
   return target;
 }
@@ -265,16 +320,30 @@ export function watchDeviceProfile(onChange) {
       } catch {
         // profile refresh must never break the app
       }
-    }, 180);
+    }, 120);
   };
   window.addEventListener('resize', handler, { passive: true });
   window.addEventListener('orientationchange', handler, { passive: true });
+  window.addEventListener('pageshow', handler, { passive: true });
+  if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
+    try {
+      window.visualViewport.addEventListener('resize', handler, { passive: true });
+    } catch {
+      // visualViewport unavailable
+    }
+  }
   if (typeof matchMedia === 'function') {
     try {
       const mq = matchMedia('(prefers-reduced-motion: reduce)');
       if (mq && typeof mq.addEventListener === 'function') mq.addEventListener('change', handler);
     } catch {
       // older Safari lacks MediaQueryList events
+    }
+    try {
+      const displayMq = matchMedia('(display-mode: standalone)');
+      if (displayMq && typeof displayMq.addEventListener === 'function') displayMq.addEventListener('change', handler);
+    } catch {
+      // display-mode media query unavailable
     }
   }
   try {
@@ -287,5 +356,13 @@ export function watchDeviceProfile(onChange) {
     if (timer) clearTimeout(timer);
     window.removeEventListener('resize', handler);
     window.removeEventListener('orientationchange', handler);
+    window.removeEventListener('pageshow', handler);
+    if (window.visualViewport && typeof window.visualViewport.removeEventListener === 'function') {
+      try {
+        window.visualViewport.removeEventListener('resize', handler);
+      } catch {
+        // ignore
+      }
+    }
   };
 }

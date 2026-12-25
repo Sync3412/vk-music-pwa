@@ -2562,14 +2562,131 @@ body.has-track .player-bar {
 
 /* ------------------------------------------------------------------ */
 /*  Device profile adaptation (html[data-*] set by js/device.js)       */
+/*  Three explicit layouts: desktop (side nav on wide screens),        */
+/*  tablet (centered wide column), phone (iOS/Android touch layout).   */
 /* ------------------------------------------------------------------ */
-html[data-device="desktop"] #app,
-html[data-device="desktop"] .tabbar,
-html[data-device="desktop"] .queue-panel {
-  max-width: 720px;
+
+/* --- Global touch ergonomics ---------------------------------------- */
+html[data-pointer="coarse"] button,
+html[data-pointer="coarse"] .row-item,
+html[data-pointer="coarse"] .tab-btn {
+  -webkit-touch-callout: none;
+  touch-action: manipulation;
+}
+
+html[data-pointer="coarse"] .icon-btn {
+  min-width: var(--touch-target, 44px);
+  min-height: var(--touch-target, 44px);
+}
+
+html[data-pointer="coarse"] .btn {
+  min-height: var(--touch-target, 44px);
+}
+
+/* --- Desktop: side navigation on wide screens ----------------------- */
+html[data-device="desktop"] #app {
+  max-width: var(--app-maxw, 960px);
+}
+
+html[data-device="desktop"][data-nav="side"] #app {
+  max-width: var(--app-maxw, 1240px);
+  display: grid;
+  grid-template-columns: 224px minmax(0, 1fr);
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    "nav topbar"
+    "nav view"
+    "nav player";
+  min-height: 100vh;
+  min-height: 100dvh;
+}
+
+html[data-device="desktop"][data-nav="side"] .topbar {
+  grid-area: topbar;
+  padding-left: 28px;
+  padding-right: 28px;
+}
+
+html[data-device="desktop"][data-nav="side"] #view {
+  grid-area: view;
+  padding: 10px 28px 28px;
+}
+
+html[data-device="desktop"][data-nav="side"] .tabbar {
+  grid-area: nav;
+  position: sticky;
+  top: 0;
+  left: auto;
+  bottom: auto;
+  transform: none;
+  align-self: start;
+  width: auto;
+  max-width: none;
+  height: 100vh;
+  padding: 18px 12px calc(env(safe-area-inset-bottom, 0px) + 14px);
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: flex-start;
+  gap: 4px;
+  border-top: none;
+  border-right: 1px solid var(--line);
+  background: rgba(11, 12, 16, 0.72);
+}
+
+html[data-device="desktop"][data-nav="side"] .tabbar::before {
+  content: "VK Music";
+  display: block;
+  padding: 6px 14px 16px;
+  font-size: 15px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+  color: var(--text);
+}
+
+html[data-device="desktop"][data-nav="side"] .tab-btn {
+  flex-direction: row;
+  justify-content: flex-start;
+  gap: 12px;
+  min-height: 44px;
+  padding: 0 14px;
+  border-radius: 12px;
+  font-size: 13.5px;
+  font-weight: 600;
+  text-align: left;
+}
+
+html[data-device="desktop"][data-nav="side"] .tab-btn svg {
+  width: 21px;
+  height: 21px;
+  flex: none;
+}
+
+html[data-device="desktop"][data-nav="side"] .tab-btn.active {
+  background: var(--accent-soft);
+  color: #fff;
+}
+
+html[data-device="desktop"][data-nav="side"] .player-bar {
+  grid-area: player;
+  position: sticky;
+  left: auto;
+  bottom: 14px;
+  transform: none;
+  width: auto;
+  max-width: none;
+  margin: 0 24px 16px;
+}
+
+html[data-device="desktop"][data-nav="side"] .toast {
+  bottom: 110px;
 }
 
 html[data-device="desktop"] .playlist-grid {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+html[data-device="desktop"][data-nav="bottom"] .playlist-grid {
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
@@ -2581,20 +2698,53 @@ html[data-device="desktop"] .artist-card {
   width: 140px;
 }
 
-html[data-device="tablet"] #app,
-html[data-device="tablet"] .tabbar,
-html[data-device="tablet"] .queue-panel {
+html[data-device="desktop"] .tabbar,
+html[data-device="desktop"][data-nav="bottom"] .player-bar {
+  max-width: 720px;
+}
+
+html[data-device="desktop"] .screen-title {
+  font-size: 30px;
+}
+
+/* Desktop side layout: wider two-column settings / queue sheet */
+html[data-device="desktop"][data-nav="side"] .np-panel {
+  max-width: 520px;
+}
+
+html[data-device="desktop"][data-nav="side"] .queue-panel {
   max-width: 680px;
 }
 
-@media (min-width: 700px) {
-  html[data-device="tablet"] .playlist-grid {
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-  }
+/* --- Tablet: centered wide column, 4-column grids ------------------- */
+html[data-device="tablet"] #app,
+html[data-device="tablet"] .tabbar,
+html[data-device="tablet"] .queue-panel {
+  max-width: var(--app-maxw, 900px);
+}
 
-  html[data-device="tablet"] .artist-card {
-    width: 136px;
-  }
+html[data-device="tablet"] .player-bar {
+  width: min(calc(100% - 40px), 700px);
+}
+
+html[data-device="tablet"] .playlist-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+html[data-device="tablet"] .artist-card {
+  width: 136px;
+}
+
+html[data-device="tablet"][data-orientation="landscape"][data-standalone="true"] #view {
+  padding-left: max(22px, env(safe-area-inset-left, 0px));
+  padding-right: max(22px, env(safe-area-inset-right, 0px));
+}
+
+/* --- Phone: touch-first layout (iOS / Android explicit rules) ------- */
+html[data-device="phone"] #app,
+html[data-device="phone"] .tabbar,
+html[data-device="phone"] .queue-panel {
+  max-width: var(--app-maxw, 600px);
 }
 
 html[data-device="phone"] .artist-card {
@@ -2603,6 +2753,112 @@ html[data-device="phone"] .artist-card {
 
 html[data-device="phone"] .section-title {
   font-size: 20px;
+}
+
+html[data-device="phone"] #view {
+  padding-left: max(14px, env(safe-area-inset-left, 0px));
+  padding-right: max(14px, env(safe-area-inset-right, 0px));
+}
+
+html[data-device="phone"] .tab-btn {
+  min-height: 48px;
+}
+
+html[data-device="phone"] .search-form input {
+  font-size: 16px; /* prevents iOS focus zoom */
+}
+
+html[data-device="phone"] .toast {
+  bottom: calc(var(--tab-h) + env(safe-area-inset-bottom, 0px) + 92px);
+}
+
+/* iOS: safe areas, no callout, standalone status bar spacing, no overscroll glow */
+html[data-device="phone"][data-platform="ios"] {
+  --tab-h: 60px;
+}
+
+html[data-device="phone"][data-platform="ios"] #app {
+  min-height: 100vh;
+  min-height: -webkit-fill-available;
+  min-height: var(--app-vh, 100dvh);
+}
+
+html[data-device="phone"][data-platform="ios"] #view {
+  padding-top: 4px;
+  -webkit-overflow-scrolling: touch;
+}
+
+html[data-device="phone"][data-platform="ios"] input,
+html[data-device="phone"][data-platform="ios"] select,
+html[data-device="phone"][data-platform="ios"] textarea {
+  font-size: 16px;
+}
+
+html[data-device="phone"][data-platform="ios"] .player-bar {
+  bottom: calc(var(--tab-h) + env(safe-area-inset-bottom, 0px) + 10px);
+  width: min(calc(100% - 16px), 584px);
+}
+
+html[data-device="phone"][data-platform="ios"][data-standalone="true"] .topbar {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 6px);
+}
+
+html[data-device="phone"][data-platform="ios"] .np-panel {
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
+}
+
+html[data-device="phone"][data-platform="ios"] .queue-panel {
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 12px);
+}
+
+/* Android: Material-sized 48 px targets, flat surfaces when low-end, edge-safe padding */
+html[data-device="phone"][data-platform="android"] {
+  --tab-h: 62px;
+}
+
+html[data-device="phone"][data-platform="android"] .icon-btn {
+  min-width: var(--touch-target, 48px);
+  min-height: var(--touch-target, 48px);
+}
+
+html[data-device="phone"][data-platform="android"] .btn {
+  min-height: 48px;
+  border-radius: 14px;
+}
+
+html[data-device="phone"][data-platform="android"] .row-item {
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
+html[data-device="phone"][data-platform="android"][data-standalone="true"] .topbar {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 8px);
+}
+
+/* Phone landscape: compact chrome, smaller now-playing art, side-safe insets */
+html[data-device="phone"][data-orientation="landscape"] .topbar {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 6px);
+  padding-bottom: 6px;
+}
+
+html[data-device="phone"][data-orientation="landscape"] .np-art-wrap {
+  min-height: 0;
+  padding: 4px 0 8px;
+}
+
+html[data-device="phone"][data-orientation="landscape"] .np-cover {
+  width: min(34vh, 190px);
+  height: min(34vh, 190px);
+}
+
+html[data-device="phone"][data-orientation="landscape"] .wave-hero {
+  padding-top: 14px;
+  padding-bottom: 12px;
+}
+
+html[data-device="phone"][data-orientation="landscape"] .screen-title {
+  font-size: 24px;
+  margin-bottom: 8px;
 }
 
 @media (max-width: 360px) {
@@ -2615,11 +2871,6 @@ html[data-device="phone"] .section-title {
   }
 }
 
-html[data-device="phone"][data-orientation="landscape"] .topbar {
-  padding-top: calc(env(safe-area-inset-top, 0px) + 6px);
-  padding-bottom: 6px;
-}
-
 @media (hover: hover) {
   html[data-pointer="fine"] .row-item:hover {
     background: rgba(255, 255, 255, 0.055);
@@ -2628,6 +2879,11 @@ html[data-device="phone"][data-orientation="landscape"] .topbar {
   html[data-pointer="fine"] .artist-card:hover .artist-cover-wrap,
   html[data-pointer="fine"] .playlist-card:hover .playlist-cover-wrap {
     transform: translateY(-2px);
+  }
+
+  html[data-device="desktop"][data-nav="side"] .tab-btn:hover {
+    background: rgba(255, 255, 255, 0.06);
+    color: var(--text);
   }
 }
 

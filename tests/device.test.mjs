@@ -19,6 +19,16 @@ import { detectBrowser, detectDevice, applyDeviceProfile, watchDeviceProfile } f
   assert.equal(p.viewport.size, 'sm');
   assert.equal(p.prefetchAhead, 2);
   assert.equal(p.probeTimeoutMs, 4000);
+  assert.equal(p.probeConcurrency, 10);
+  assert.equal(p.layout, 'phone');
+  assert.equal(p.nav, 'bottom');
+  assert.equal(p.wide, false);
+  assert.equal(p.contentMaxWidth, 600);
+  assert.equal(p.touchTarget, 44);
+  assert.equal(p.searchDebounceMs, 220);
+  assert.equal(p.stallLoadMs, 9000);
+  assert.equal(p.stallMidMs, 7000);
+  assert.equal(p.maxHedge, 3);
 }
 
 // Android Chrome phone: version parsed from Android UA, mobile flag from UA.
@@ -45,6 +55,18 @@ import { detectBrowser, detectDevice, applyDeviceProfile, watchDeviceProfile } f
   assert.equal(p.isTablet, true);
   assert.equal(p.isIOS, true);
   assert.equal(p.browser, 'safari');
+  assert.equal(p.layout, 'tablet');
+  assert.equal(p.nav, 'bottom');
+  assert.equal(p.contentMaxWidth, 900);
+  assert.equal(p.touchTarget, 44);
+  assert.equal(p.prefetchAhead, 2);
+  assert.equal(p.probeConcurrency, 12);
+  assert.equal(p.probeTimeoutMs, 4000);
+  assert.equal(p.hedgeDelayMs, 280);
+  assert.equal(p.searchDebounceMs, 180);
+  assert.equal(p.stallLoadMs, 9000);
+  assert.equal(p.stallMidMs, 7000);
+  assert.equal(p.maxHedge, 3);
 }
 
 // Android tablet: no Mobile token and no phone-size viewport.
@@ -83,6 +105,16 @@ import { detectBrowser, detectDevice, applyDeviceProfile, watchDeviceProfile } f
   assert.equal(p.prefetchAhead, 3);
   assert.equal(p.probeConcurrency, 16);
   assert.equal(p.hedgeDelayMs, 180);
+  assert.equal(p.layout, 'desktop-side');
+  assert.equal(p.nav, 'side');
+  assert.equal(p.wide, true);
+  assert.equal(p.contentMaxWidth, 1240);
+  assert.equal(p.touchTarget, 36);
+  assert.equal(p.searchDebounceMs, 140);
+  assert.equal(p.stallLoadMs, 8000);
+  assert.equal(p.stallMidMs, 6500);
+  assert.equal(p.loadTimeoutMs, 9000);
+  assert.equal(p.maxHedge, 3);
 }
 
 // Browsers: Yandex, Edge, Firefox, Opera, Samsung, VK.
@@ -118,6 +150,15 @@ assert.equal(detectBrowser('Mozilla/5.0 VKAndroidApp/8.20-12345 (Android 14)').b
   assert.equal(p.probeTimeoutMs, 3500);
   assert.equal(p.deepTimeoutMs, 5000);
   assert.equal(p.hedgeDelayMs, 450);
+  assert.equal(p.probeConcurrency, 6);
+  assert.equal(p.maxHedge, 2);
+  assert.equal(p.layout, 'phone');
+  assert.equal(p.nav, 'bottom');
+  assert.equal(p.touchTarget, 48);
+  assert.equal(p.searchDebounceMs, 280);
+  assert.equal(p.stallLoadMs, 11000);
+  assert.equal(p.stallMidMs, 9000);
+  assert.equal(p.loadTimeoutMs, 14000);
   assert.ok(p.label.includes('android 12'));
   assert.ok(p.label.includes('pwa'));
 }
@@ -148,11 +189,37 @@ assert.equal(detectBrowser('Mozilla/5.0 VKAndroidApp/8.20-12345 (Android 14)').b
   assert.equal(root.dataset.saveData, 'false');
   assert.equal(root.dataset.orientation, 'portrait');
   assert.equal(root.dataset.viewport, 'sm');
+  assert.equal(root.dataset.layout, 'phone');
+  assert.equal(root.dataset.nav, 'bottom');
+  assert.equal(root.dataset.landscape, 'false');
   assert.equal(values['--app-vh'], '844px');
   assert.equal(values['--app-dpr'], '3');
+  assert.equal(values['--app-maxw'], '600px');
+  assert.equal(values['--touch-target'], '44px');
   assert.equal(applyDeviceProfile(null, root), null);
   assert.equal(applyDeviceProfile(p, null), null);
   assert.equal(typeof watchDeviceProfile(() => {}), 'function');
+
+  const dvalues = {};
+  const droot = { dataset: {}, style: { setProperty: (k, v) => { dvalues[k] = v; } } };
+  const uaDesktop =
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+  const desktop = detectDevice({
+    userAgent: uaDesktop,
+    platform: 'Win32',
+    innerWidth: 1440,
+    innerHeight: 900,
+    devicePixelRatio: 1,
+    maxTouchPoints: 0,
+    saveData: false,
+    reducedMotion: false,
+  });
+  applyDeviceProfile(desktop, droot);
+  assert.equal(droot.dataset.layout, 'desktop-side');
+  assert.equal(droot.dataset.nav, 'side');
+  assert.equal(droot.dataset.landscape, 'true');
+  assert.equal(dvalues['--app-maxw'], '1240px');
+  assert.equal(dvalues['--touch-target'], '36px');
 }
 
 // Node default environment stays safe and complete.

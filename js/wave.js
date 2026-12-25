@@ -439,13 +439,14 @@ function collectDislikes(data) {
  * Returns { artist, genre, cooccurrence } where values are already scaled
  * bonuses for a single track.
  */
-function buildAffinity(data) {
+function buildAffinity(data, nowMs = Date.now()) {
   const tracks = (data && data.tracks) || {};
   const playlists = (data && data.playlists) || [];
   const favorites = new Set((data && data.favorites) || []);
   const wavePool = (data && data.wavePool) || {};
   const stats = (data && data.waveStats) || {};
   const disliked = collectDislikes(data);
+  const now = Number(nowMs) || Date.now();
 
   const artistRaw = new Map();
   const genreRaw = new Map();
@@ -474,11 +475,35 @@ function buildAffinity(data) {
       }
     }
     if (m.chartPosition) seed += clamp(1 - (Number(m.chartPosition) || 100) / 100, 0, 1) * 1.2;
-    if (st.completions) seed += Math.min(2, Math.log2(1 + st.completions) * 0.8);
-    if (st.plays) seed += Math.min(1, Math.log2(1 + st.plays) * 0.35);
+    const plays = Number(st.plays) || 0;
+    const completions = Number(st.completions) || 0;
+    const skips = Number(st.skips) || 0;
+    if (completions) seed += Math.min(2, Math.log2(1 + completions) * 0.8);
+    if (plays) seed += Math.min(1, Math.log2(1 + plays) * 0.35);
+    // Finished-vs-started ratio is a stronger taste signal than raw plays:
+    // an artist the listener completes lifts its neighbours, one that gets
+    // skipped halfway drops them.
+    if (plays >= 2) {
+      const ratio = clamp(completions / plays, 0, 1);
+      seed += (ratio - 0.5) * 1.8;
+      seed -= clamp(skips / plays, 0, 1) * 1.2;
+    }
     if (wavePool[id]) seed += 0.4;
     // Skips say the artist is not a good fit; keep the contribution negative so it can reduce affinity.
-    if (st.skips) seed -= Math.min(2, st.skips * 0.9);
+    if (skips) seed -= Math.min(2, skips * 0.9);
+    const lastSkippedAt = Number(st.lastSkippedAt) || 0;
+    if (lastSkippedAt) {
+      const days = (now - lastSkippedAt) / 86_400_000;
+      if (days >= 0 && days < 1) seed -= 1.6;
+      else if (days < 3) seed -= 0.8;
+      else if (days < 7) seed -= 0.35;
+    }
+    const lastCompletedAt = Number(st.lastCompletedAt) || 0;
+    if (lastCompletedAt) {
+      const days = (now - lastCompletedAt) / 86_400_000;
+      if (days >= 0 && days < 3) seed += 0.8;
+      else if (days < 10) seed += 0.35;
+    }
     const dislikeCount = (disliked.has(id) ? 1 : 0) + Math.max(0, Number(st.dislikes) || 0);
     if (dislikeCount) seed -= Math.min(7, dislikeCount * 3.5);
     add(artistRaw, a, seed);
@@ -509,7 +534,19 @@ function buildAffinity(data) {
   return { artist, genre, cooccurrence };
 }
 
-function trackWeight(track, data, affinity, nowMs) {
+/** Mood that fits the hour of the day for gentle time-of-day blending. */
+export function moodForHour(hour) {
+  const h = Number(hour);
+  if (!Number.isFinite(h)) return '';
+  const hh = ((Math.floor(h) % 24) + 24) % 24;
+  if (hh >= 22 || hh < 6) return 'night';
+  if (hh >= 6 && hh < 11) return 'energetic';
+  if (hh >= 11 && hh < 17) return 'happy';
+  if (hh >= 17 && hh < 20) return 'calm';
+  return 'romantic';
+}
+
+function trackWeight(track, data, affinity, nowMs, context = null) {
   if (!track) return 0;
   const id = track.id;
   const m = track.metrics || {};
@@ -545,10 +582,47 @@ function trackWeight(track, data, affinity, nowMs) {
   w += affinity.genre.get(genreKey(track)) || 0;
   w += affinity.cooccurrence.get(id) || 0;
 
-  if (st.plays) w += Math.min(1.5, Math.log2(1 + st.plays) * 0.35);
-  if (st.completions) w += Math.min(2, Math.log2(1 + st.completions) * 0.7);
-  if (st.skips) w -= Math.min(3, st.skips * 1.2);
+  const plays = Number(st.plays) || 0;
+  const completions = Number(st.completions) || 0;
+  const skips = Number(st.skips) || 0;
+  if (plays) w += Math.min(1.5, Math.log2(1 + plays) * 0.35);
+  if (completions) w += Math.min(2, Math.log2(1 + completions) * 0.7);
+  if (skips) w -= Math.min(3, skips * 1.2);
   if (st.dislikes) w -= Math.min(4, Number(st.dislikes) * 2.5);
+  // Completion ratio and skip rate: a track finished 3/3 times climbs, one
+  // skipped after 5 seconds drops even if it was started often.
+  if (plays >= 2) {
+    const ratio = clamp(completions / plays, 0, 1);
+    w += (ratio - 0.5) * 2.2;
+    w -= clamp(skips / plays, 0, 1) * 1.6;
+  }
+  // Recent explicit feedback decay: a fresh skip fades the track for a few
+  // days, a fresh completion gives a short boost.
+  const lastSkippedAt = Number(st.lastSkippedAt) || 0;
+  if (lastSkippedAt) {
+    const hours = (nowMs - lastSkippedAt) / 3600_000;
+    if (hours >= 0 && hours < 6) w *= 0.42;
+    else if (hours < 24) w *= 0.66;
+    else if (hours < 72) w *= 0.82;
+  }
+  const lastCompletedAt = Number(st.lastCompletedAt) || 0;
+  if (lastCompletedAt) {
+    const hours = (nowMs - lastCompletedAt) / 3600_000;
+    if (hours >= 0 && hours < 12) w *= 1.18;
+    else if (hours < 48) w *= 1.08;
+  }
+  // Context-aware adaptation: hour-of-day mood alignment plus session skip
+  // streak damping of unfamiliar tracks (after a few skips lean familiar).
+  if (context && typeof context === 'object') {
+    const mood = moodForHour(context.hour);
+    if (mood && trackMoods(track).includes(mood)) w *= 1.1;
+    const skipStreak = Math.max(0, Number(context.skipStreak) || 0);
+    if (skipStreak >= 2 && !plays && !favorites.has(id) && !m.sourceLiked && !m.vkLike) {
+      w *= Math.max(0.65, 1 - skipStreak * 0.08);
+    }
+    const recentCompletions = Math.max(0, Number(context.recentCompletions) || 0);
+    if (recentCompletions >= 2 && !plays && !favorites.has(id)) w *= 1.08;
+  }
 
   if (st.lastPlayedAt) {
     const hours = (nowMs - st.lastPlayedAt) / 3600_000;
@@ -561,12 +635,12 @@ function trackWeight(track, data, affinity, nowMs) {
 }
 
 /** Score every catalog track; exported for tests and debugging. */
-export function scoreTracks(data, { now = Date.now() } = {}) {
+export function scoreTracks(data, { now = Date.now(), context = null } = {}) {
   const tracks = (data && data.tracks) || {};
-  const affinity = buildAffinity(data || {});
+  const affinity = buildAffinity(data || {}, now);
   const scores = {};
   for (const [id, t] of Object.entries(tracks)) {
-    if (t) scores[id] = trackWeight({ ...t, id: t.id || id }, data, affinity, now);
+    if (t) scores[id] = trackWeight({ ...t, id: t.id || id }, data, affinity, now, context);
   }
   return scores;
 }
@@ -590,6 +664,7 @@ export function buildWave(data, {
   dislikes = null,
   filters = null,
   fallback = false,
+  context = null,
 } = {}) {
   const tracks = (data && data.tracks) || {};
   const stats = (data && data.waveStats) || {};
@@ -647,10 +722,11 @@ export function buildWave(data, {
 
   const nov = clamp(Number.isFinite(Number(novelty)) ? Number(novelty) : 0.5, 0, 1);
   const div = clamp(Number.isFinite(Number(diversity)) ? Number(diversity) : nov, 0, 1);
-  const affinity = buildAffinity(data || {});
+  const ctx = context && typeof context === 'object' ? context : null;
+  const affinity = buildAffinity(data || {}, now);
   const weighted = candidates
     .map((t) => {
-      let weight = trackWeight(t, data || {}, affinity, now);
+      let weight = trackWeight(t, data || {}, affinity, now, ctx);
       const st = stats[t.id] || {};
       const m = t.metrics || {};
       // Never-played tracks get an exploration boost; Знакомое keeps it low,
@@ -719,7 +795,9 @@ export function buildWave(data, {
   const restWeighted = weighted.filter((c) => !poolIds.has(c.id));
 
   if (discoveryShare > 0 && poolWeighted.length && restWeighted.length) {
-    const poolQuota = Math.min(poolWeighted.length, Math.max(1, Math.round(count * clamp(discoveryShare, 0, 1))));
+    const streak = ctx ? Math.max(0, Number(ctx.skipStreak) || 0) : 0;
+    const share = Math.max(0.15, Math.min(1, clamp(discoveryShare, 0, 1) - Math.min(0.25, streak * 0.06)));
+    const poolQuota = Math.min(poolWeighted.length, Math.max(1, Math.round(count * share)));
     const poolPicks = sampleInto(poolWeighted, poolQuota);
     const restPicks = sampleInto(restWeighted, count - poolPicks.length);
     picked.push(...poolPicks, ...restPicks);
@@ -757,8 +835,8 @@ export function pickDiscoverySeeds(data, {
   const favorites = new Set((data && data.favorites) || []);
   const disliked = collectDislikes(data);
   const excluded = new Set((excludeArtists || []).map((a) => String(a || '').trim().toLowerCase()));
-  const affinity = buildAffinity(data || {});
   const nowMs = Number(now) || Date.now();
+  const affinity = buildAffinity(data || {}, nowMs);
   const filter = normalizeWaveFilters(filters);
 
   const bestByArtist = new Map();
@@ -780,6 +858,22 @@ export function pickDiscoverySeeds(data, {
     if (st.plays) score += Math.min(1.2, Math.log2(1 + st.plays) * 0.35);
     if (st.completions) score += Math.min(2.5, Math.log2(1 + st.completions) * 0.9);
     if (st.skips) score -= Math.min(3, st.skips * 1.5);
+    const plays = Number(st.plays) || 0;
+    if (plays >= 2) {
+      score += (clamp((Number(st.completions) || 0) / plays, 0, 1) - 0.5) * 2;
+      score -= clamp((Number(st.skips) || 0) / plays, 0, 1) * 1.4;
+    }
+    const lastSkippedAt = Number(st.lastSkippedAt) || 0;
+    if (lastSkippedAt) {
+      const hours = (nowMs - lastSkippedAt) / 3600_000;
+      if (hours >= 0 && hours < 12) continue;
+      if (hours < 48) score *= 0.7;
+    }
+    const lastCompletedAt = Number(st.lastCompletedAt) || 0;
+    if (lastCompletedAt) {
+      const hours = (nowMs - lastCompletedAt) / 3600_000;
+      if (hours >= 0 && hours < 24) score += 0.8;
+    }
     if (affinity.artist.get(a)) score += Math.max(0, affinity.artist.get(a)) * 0.6;
     if (st.lastPlayedAt) {
       const hours = (nowMs - st.lastPlayedAt) / 3600_000;

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { buildWave, pickDiscoverySeeds, scoreTracks } from '../js/wave.js';
+import { buildWave, pickDiscoverySeeds, scoreTracks, moodForHour } from '../js/wave.js';
 
 const data = {
   tracks: {
@@ -99,5 +99,110 @@ assert.ok(!seeds.some((t) => t.id === 'banned'), 'disliked tracks never seed dis
 assert.ok(!seeds.some((t) => t.id === 'skipped'), 'heavily skipped tracks drop out');
 const limited = pickDiscoverySeeds(seedData, { count: 3, random: () => 0.01, excludeArtists: ['Favorite Artist'] });
 assert.ok(!limited.some((t) => t.artist === 'Favorite Artist'));
+
+// Adaptive scoring signals: completion ratio, recent skip decay, hour mood,
+// session skip streak and recent completions.
+{
+  const NOW = 1_800_000_000_000;
+  const tracks = {
+    done: { id: 'done', title: 'Done', artist: 'A1' },
+    skip: { id: 'skip', title: 'Skip', artist: 'A2' },
+    fresh: { id: 'fresh', title: 'Fresh', artist: 'A3' },
+    night: { id: 'night', title: 'Night Drive', artist: 'A4' },
+    plain: { id: 'plain', title: 'Ordinary', artist: 'A5' },
+  };
+  const adaptive = scoreTracks(
+    {
+      tracks,
+      waveStats: {
+        done: { plays: 4, completions: 4, lastCompletedAt: NOW - 3600_000 },
+        skip: { plays: 4, completions: 0, skips: 4, lastSkippedAt: NOW - 3600_000 },
+      },
+    },
+    { now: NOW }
+  );
+  assert.ok(adaptive.done > adaptive.skip * 2, 'completed track outranks recently skipped track');
+
+  const oneTrack = { tracks: { done: tracks.done } };
+  const freshSkip = scoreTracks(
+    {
+      ...oneTrack,
+      waveStats: { done: { plays: 8, completions: 6, skips: 1, lastSkippedAt: NOW - 3600_000 } },
+    },
+    { now: NOW }
+  ).done;
+  const oldSkip = scoreTracks(
+    {
+      ...oneTrack,
+      waveStats: { done: { plays: 8, completions: 6, skips: 1, lastSkippedAt: NOW - 30 * 86_400_000 } },
+    },
+    { now: NOW }
+  ).done;
+  assert.ok(freshSkip < oldSkip, 'a fresh skip decays harder than one from a month ago');
+
+  assert.equal(moodForHour(23), 'night');
+  assert.equal(moodForHour(8), 'energetic');
+  assert.equal(moodForHour(13), 'happy');
+  assert.equal(moodForHour(18), 'calm');
+  assert.equal(moodForHour(21), 'romantic');
+
+  const moodTracks = { tracks: { night: tracks.night, plain: tracks.plain } };
+  const noCtx = scoreTracks(moodTracks, { now: NOW });
+  const nightCtx = scoreTracks(moodTracks, { now: NOW, context: { hour: 23 } });
+  const hourCtx = scoreTracks(moodTracks, { now: NOW, context: { hour: 13 } });
+  assert.ok(nightCtx.night > noCtx.night, 'night hour boosts a night-mood track');
+  assert.equal(hourCtx.night, noCtx.night);
+  assert.equal(nightCtx.plain, noCtx.plain);
+
+  const plainScores = scoreTracks({ tracks }, { now: NOW });
+  const streakScores = scoreTracks({ tracks }, { now: NOW, context: { skipStreak: 5 } });
+  assert.ok(streakScores.fresh < plainScores.fresh, 'skip streak damps unfamiliar tracks');
+  const favoriteCtx = scoreTracks({ tracks, favorites: ['done'] }, { now: NOW, context: { skipStreak: 5 } }).done;
+  assert.equal(favoriteCtx, scoreTracks({ tracks, favorites: ['done'] }, { now: NOW }).done, 'skip streak leaves favorites alone');
+  const completionCtx = scoreTracks({ tracks }, { now: NOW, context: { recentCompletions: 3 } });
+  assert.ok(completionCtx.fresh > plainScores.fresh, 'recent completions lift unfamiliar tracks');
+
+  // Discovery pool share shrinks during a skip streak.
+  const poolTracks = {};
+  const wavePool = {};
+  for (let i = 0; i < 6; i++) {
+    poolTracks[`p${i}`] = { id: `p${i}`, title: `P${i}`, artist: `PA${i}` };
+    wavePool[`p${i}`] = { source: 'vk', addedAt: NOW };
+    poolTracks[`r${i}`] = { id: `r${i}`, title: `R${i}`, artist: `RA${i}` };
+  }
+  const poolData = { tracks: poolTracks, wavePool };
+  const qPool = buildWave(poolData, { count: 10, random: rng, discoveryShare: 0.6, now: NOW });
+  const qPoolSkip = buildWave(poolData, {
+    count: 10,
+    random: rng,
+    discoveryShare: 0.6,
+    now: NOW,
+    context: { skipStreak: 10 },
+  });
+  assert.equal(qPool.filter((id) => id.startsWith('p')).length, 6);
+  assert.equal(qPoolSkip.filter((id) => id.startsWith('p')).length, 4);
+}
+
+// Discovery seeds drop tracks skipped in the last 12 hours and lead with a
+// recently completed artist.
+{
+  const NOW = 1_800_000_000_000;
+  const seedData = {
+    tracks: {
+      freshSkip: { id: 'freshSkip', title: 'S1', artist: 'A1', metrics: { sourceLiked: true } },
+      done: { id: 'done', title: 'D1', artist: 'A2', metrics: { sourceLiked: true } },
+      other: { id: 'other', title: 'O1', artist: 'A3', metrics: { sourceLiked: true } },
+    },
+    waveStats: {
+      freshSkip: { plays: 2, skips: 1, lastSkippedAt: NOW - 3600_000 },
+      done: { plays: 2, completions: 2, lastCompletedAt: NOW - 3600_000 },
+    },
+  };
+  const picked = pickDiscoverySeeds(seedData, { count: 2, now: NOW, random: () => 0.01 });
+  assert.ok(!picked.some((t) => t.id === 'freshSkip'), 'recently skipped track is not a seed');
+  assert.ok(picked.some((t) => t.id === 'done'), 'recently completed track seeds discovery');
+  const top = pickDiscoverySeeds(seedData, { count: 1, now: NOW, random: () => 0.01 });
+  assert.equal(top[0].id, 'done');
+}
 
 console.log('wave.test.mjs: PASS');

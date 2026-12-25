@@ -37,7 +37,7 @@ function fakeApi(overrides = {}) {
   const stream = api.ytAltDirect('kJQP7kiw5Fk');
   assert.equal(
     stream.url,
-    'https://y.com.sb/latest_version?id=kJQP7kiw5Fk&itag=140&local=true'
+    'https://invi.susurrando.com/latest_version?id=kJQP7kiw5Fk&itag=140&local=true'
   );
   assert.equal(stream.protocol, 'http');
   assert.equal(stream.mimeType, 'audio/mp4; codecs="mp4a.40.2"');
@@ -46,8 +46,9 @@ function fakeApi(overrides = {}) {
   assert.throws(() => api.ytAltDirect('bad id!'), /YouTube id/);
 }
 
-// Api.ytAltStream retries once when the Invidious API fails fast (a 500 or an
-// empty formats list is common on the public instance) and succeeds next try.
+// Api.ytAltStream races the public mirrors and retries a mirror that fails
+// fast (a 500 or an empty formats list is common) so the first healthy answer
+// wins without waiting on a blocked host.
 {
   const api = new Api(() => 'https://proxy.test');
   const original = globalThis.fetch;
@@ -64,7 +65,7 @@ function fakeApi(overrides = {}) {
   try {
     const stream = await api.ytAltStream('kJQP7kiw5Fk');
     assert.equal(stream.url, 'https://yt.example/videoplayback?itag=140');
-    assert.equal(calls, 2);
+    assert.ok(calls >= 2, 'the failed mirror is retried / other mirrors are raced');
   } finally {
     globalThis.fetch = original;
   }
