@@ -85,3 +85,126 @@ export function batchSummary({ ok = 0, failed = 0, skipped = 0, cancelled = fals
   if (failed) parts.push(`ошибок ${failed}`);
   return parts.join(', ');
 }
+
+function parseByteRangeSpec(value) {
+  const m = String(value || '')
+    .trim()
+    .match(/^(\d+)(?:@(\d+))?$/);
+  if (!m) return null;
+  return { length: Number(m[1]), offset: m[2] !== undefined ? Number(m[2]) : null };
+}
+
+function resolvePlaylistUri(uri, baseUrl) {
+  const raw = String(uri || '').trim();
+  if (!raw) return '';
+  if (!baseUrl) return raw;
+  try {
+    return new URL(raw, baseUrl).href;
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Parses an HLS media playlist (the Worker rewrites every URI to /sc/seg).
+ * Returns init segments from EXT-X-MAP (fMP4), media segments with optional
+ * byte ranges, and whether the stream is encrypted or actually a master
+ * playlist. SoundCloud serves VOD playlists, so EXT-X-MEDIA-SEQUENCE is unused.
+ */
+export function parseHlsMediaPlaylist(text, baseUrl = '') {
+  const lines = String(text || '').split(/\r?\n/);
+  const init = [];
+  const segments = [];
+  const ends = new Map();
+  let pendingRange = null;
+  let encrypted = false;
+  let master = false;
+  let durationSec = 0;
+  for (const raw of lines) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (line.startsWith('#')) {
+      if (line.startsWith('#EXT-X-STREAM-INF')) {
+        master = true;
+        continue;
+      }
+      if (line.startsWith('#EXT-X-KEY:')) {
+        const method = (line.match(/METHOD=([^,\s]+)/i) || [])[1] || '';
+        if (method && method.toUpperCase() !== 'NONE') encrypted = true;
+        continue;
+      }
+      if (line.startsWith('#EXT-X-MAP:')) {
+        const uri = (line.match(/URI="([^"]+)"/) || [])[1];
+        if (uri) {
+          const url = resolvePlaylistUri(uri, baseUrl);
+          const spec = parseByteRangeSpec((line.match(/BYTERANGE="([^"]+)"/) || [])[1] || '');
+          const entry = { url };
+          if (spec) {
+            const start = spec.offset != null ? spec.offset : 0;
+            entry.range = { start, end: start + spec.length - 1 };
+          }
+          init.push(entry);
+        }
+        continue;
+      }
+      if (line.startsWith('#EXT-X-BYTERANGE:')) {
+        const spec = parseByteRangeSpec(line.slice(line.indexOf(':') + 1));
+        if (spec) pendingRange = spec;
+        continue;
+      }
+      if (line.startsWith('#EXTINF:')) {
+        const n = parseFloat(line.slice(line.indexOf(':') + 1));
+        if (Number.isFinite(n) && n > 0) durationSec += n;
+      }
+      continue;
+    }
+    if (master) continue;
+    const url = resolvePlaylistUri(line, baseUrl);
+    if (!url) continue;
+    const entry = { url };
+    if (pendingRange) {
+      const start = pendingRange.offset != null ? pendingRange.offset : ends.get(url) || 0;
+      entry.range = { start, end: start + pendingRange.length - 1 };
+      ends.set(url, start + pendingRange.length);
+      pendingRange = null;
+    }
+    segments.push(entry);
+  }
+  return { init, segments, encrypted, master, durationSec };
+}
+
+/**
+ * Picks the container a concatenated HLS download should be stored as.
+ * fMP4 (EXT-X-MAP or styp/moof boxes) needs init + fragments concatenated and
+ * plays as .m4a; MP3 and raw ADTS AAC segments concatenate directly; MPEG-TS
+ * segments stay .ts.
+ */
+export function hlsOutputFormat({ hasMap = false, init = null, firstSegment = null, contentType = '' } = {}) {
+  const ctype = String(contentType || '')
+    .toLowerCase()
+    .split(';')[0]
+    .trim();
+  const initBytes = init instanceof Uint8Array ? init : null;
+  const first = firstSegment instanceof Uint8Array ? firstSegment : null;
+  const atomAt4 = (bytes) =>
+    bytes && bytes.length >= 8 ? String.fromCharCode(bytes[4], bytes[5], bytes[6], bytes[7]) : '';
+  if (hasMap) return { mime: 'audio/mp4', ext: 'm4a' };
+  const atom = atomAt4(first) || atomAt4(initBytes);
+  if (atom === 'ftyp' || atom === 'styp' || atom === 'moof' || atom === 'moov') {
+    return { mime: 'audio/mp4', ext: 'm4a' };
+  }
+  if (first && first.length >= 3 && first[0] === 0x49 && first[1] === 0x44 && first[2] === 0x33) {
+    return { mime: 'audio/mpeg', ext: 'mp3' };
+  }
+  if (first && first.length >= 2 && first[0] === 0xff && (first[1] & 0xe0) === 0xe0) {
+    const adts = (first[1] & 0x06) === 0;
+    return adts ? { mime: 'audio/aac', ext: 'aac' } : { mime: 'audio/mpeg', ext: 'mp3' };
+  }
+  if (first && first.length > 188 && first[0] === 0x47 && first[188] === 0x47) {
+    return { mime: 'video/mp2t', ext: 'ts' };
+  }
+  if (ctype === 'audio/mp4' || ctype === 'audio/x-m4a') return { mime: 'audio/mp4', ext: 'm4a' };
+  if (ctype === 'video/mp2t' || ctype === 'audio/mp2t') return { mime: 'video/mp2t', ext: 'ts' };
+  if (ctype === 'audio/aac') return { mime: 'audio/aac', ext: 'aac' };
+  return { mime: 'audio/mpeg', ext: 'mp3' };
+}

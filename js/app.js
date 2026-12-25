@@ -14,6 +14,8 @@ import {
   buildFilename,
   extensionForMime,
   formatBytes,
+  hlsOutputFormat,
+  parseHlsMediaPlaylist,
   partitionDownloads,
   progressLabel,
 } from './download.js';
@@ -679,7 +681,9 @@ function renderDownloadButton() {
   btn.setAttribute('aria-busy', 'true');
   btn.title = 'Нажми, чтобы отменить';
   if (job.phase === 'resolve') btn.textContent = '\u23F3 Поиск потока…';
-  else if (job.phase === 'fetch') btn.textContent = `\u23F3 ${progressLabel(job.loaded, job.total)}`;
+  else if (job.phase === 'fetch' && job.segTotal > 0) {
+    btn.textContent = `\u23F3 ${job.segDone}/${job.segTotal} · ${formatBytes(job.loaded)}`;
+  } else if (job.phase === 'fetch') btn.textContent = `\u23F3 ${progressLabel(job.loaded, job.total)}`;
   else btn.textContent = '\u23F3 Сохранение…';
 }
 
@@ -695,10 +699,12 @@ function cancelDownloadJob(job, { silent = false } = {}) {
 }
 
 /**
- * Picks a single progressive file the browser can fetch into a Blob:
- * SoundCloud through the Worker's progressive transcode, YouTube through the
- * Worker's /yt/stream audio proxy. HLS playlists and embed iframes are not
- * downloadable as one file, so those are rejected with a readable error.
+ * Picks a download source: SoundCloud prefers the progressive transcode, but
+ * when the track is HLS-only (fMP4 / MP3 segments) the playlist URL is returned
+ * with hls:true and the client assembles segments into one file. Newer Workers
+ * answer 404 to the progressive request for such tracks, older ones ignore the
+ * flag and return HLS — both paths fall back to the normal stream request.
+ * YouTube uses the Worker's /yt/stream audio proxy.
  */
 async function resolveDownloadTarget(track) {
   let provider = '';
@@ -715,15 +721,119 @@ async function resolveDownloadTarget(track) {
     providerId = String(stream.providerId || '');
   }
   if (provider === 'soundcloud' && /^\d+$/.test(providerId)) {
-    const info = await api.scStream(providerId, { progressive: true });
+    let info = null;
+    try {
+      info = await api.scStream(providerId, { progressive: true });
+    } catch {
+      info = null;
+    }
+    if (!info || !info.url) {
+      info = await api.scStream(providerId);
+    }
     if (!info || !info.url) throw new Error('SoundCloud не вернул URL файла');
-    if (info.protocol === 'hls') throw new Error('SoundCloud отдаёт только HLS, файл не собрать');
-    return { url: info.url, provider: 'soundcloud' };
+    if (info.protocol === 'hls') {
+      return { url: info.url, hls: true, provider: 'soundcloud', providerId };
+    }
+    return { url: info.url, provider: 'soundcloud', providerId };
   }
   if (provider === 'youtube' && /^[A-Za-z0-9_-]{11}$/.test(providerId)) {
-    return { url: api.ytStream(providerId).url, provider: 'youtube' };
+    return { url: api.ytStream(providerId).url, provider: 'youtube', providerId };
   }
   throw new Error('источник трека не определён');
+}
+
+async function fetchHlsEntry(entry, signal) {
+  let lastError = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const headers = {};
+    if (entry.range) headers.range = `bytes=${entry.range.start}-${entry.range.end}`;
+    let res = null;
+    try {
+      res = await fetch(entry.url, { cache: 'no-store', headers, signal });
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      lastError = e;
+      if (attempt === 1) throw lastError;
+      continue;
+    }
+    if (res.ok || res.status === 206) {
+      const buf = await res.arrayBuffer();
+      if (!buf.byteLength) throw new Error('пустой HLS-сегмент SoundCloud');
+      return new Uint8Array(buf);
+    }
+    let detail = '';
+    try {
+      detail = (await res.text()).trim().slice(0, 160);
+    } catch {
+      detail = '';
+    }
+    lastError = new Error(detail || `HTTP ${res.status}`);
+    const retryable = res.status === 429 || res.status >= 500;
+    if (!retryable || attempt === 1) throw lastError;
+  }
+  throw lastError || new Error('HLS-сегмент SoundCloud не получен');
+}
+
+/**
+ * Downloads an HLS-only SoundCloud track by fetching the Worker-rewritten
+ * media playlist and every segment, then concatenating in order. fMP4 needs
+ * the EXT-X-MAP init segment prefixed before media fragments; MP3 segments
+ * concatenate as-is. Segments are fetched three at a time and progress is
+ * reported through job.segDone / job.segTotal / job.loaded.
+ */
+async function downloadHlsAudio(playlistUrl, job, notify) {
+  const signal = job.controller ? job.controller.signal : undefined;
+  const res = await fetch(playlistUrl, { cache: 'no-store', signal });
+  if (!res.ok) {
+    let detail = '';
+    try {
+      detail = (await res.text()).trim().slice(0, 160);
+    } catch {
+      detail = '';
+    }
+    throw new Error(detail || `HTTP ${res.status}`);
+  }
+  const contentType = res.headers.get('content-type') || '';
+  const plan = parseHlsMediaPlaylist(await res.text(), playlistUrl);
+  if (plan.master || !plan.segments.length) throw new Error('SoundCloud вернул HLS-плейлист без сегментов');
+  if (plan.encrypted) throw new Error('HLS-поток SoundCloud зашифрован');
+  job.total = 0;
+  job.segTotal = plan.segments.length;
+  job.segDone = 0;
+  notify();
+  const initParts = [];
+  for (const entry of plan.init) {
+    if (job.cancelled) throw makeAbortError();
+    const bytes = await fetchHlsEntry(entry, signal);
+    initParts.push(bytes);
+    job.loaded += bytes.byteLength;
+    notify();
+  }
+  const parts = new Array(plan.segments.length);
+  let next = 0;
+  const worker = async () => {
+    for (;;) {
+      if (job.cancelled) throw makeAbortError();
+      const i = next++;
+      if (i >= plan.segments.length) return;
+      const bytes = await fetchHlsEntry(plan.segments[i], signal);
+      parts[i] = bytes;
+      job.segDone++;
+      job.loaded += bytes.byteLength;
+      notify();
+    }
+  };
+  const parallel = Math.min(3, plan.segments.length);
+  await Promise.all(Array.from({ length: parallel }, () => worker()));
+  if (job.cancelled) throw makeAbortError();
+  const format = hlsOutputFormat({
+    hasMap: plan.init.length > 0,
+    init: initParts[0] || null,
+    firstSegment: parts[0] || null,
+    contentType,
+  });
+  const blob = new Blob([...initParts, ...parts], { type: format.mime });
+  return { blob, mime: format.mime, ext: format.ext };
 }
 
 async function saveBlobFile(blob, filename, title) {
@@ -783,50 +893,59 @@ async function runTrackDownload(track, job, { fallbackToFile = false, onProgress
     if (job.cancelled) throw makeAbortError();
     job.phase = 'fetch';
     notify();
-    const res = await fetch(target.url, {
-      cache: 'no-store',
-      signal: job.controller ? job.controller.signal : undefined,
-    });
-    if (!res.ok) {
-      let detail = '';
-      try {
-        detail = (await res.text()).trim().slice(0, 160);
-      } catch {
-        detail = '';
-      }
-      throw new Error(detail || `HTTP ${res.status}`);
-    }
-    const mime = res.headers.get('content-type') || '';
-    job.total = Number(res.headers.get('content-length')) || 0;
-    const chunks = [];
-    if (res.body && typeof res.body.getReader === 'function') {
-      const reader = res.body.getReader();
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (job.cancelled) {
-          try {
-            await reader.cancel();
-          } catch {
-            // ignore
-          }
-          throw makeAbortError();
-        }
-        if (value) {
-          chunks.push(value);
-          job.loaded += value.byteLength || 0;
-          notify();
-        }
-      }
+    let blob;
+    let ext;
+    if (target.hls) {
+      const hls = await downloadHlsAudio(target.url, job, notify);
+      blob = hls.blob;
+      ext = hls.ext;
     } else {
-      const buf = await res.arrayBuffer();
-      chunks.push(new Uint8Array(buf));
-      job.loaded = buf.byteLength;
-      notify();
+      const res = await fetch(target.url, {
+        cache: 'no-store',
+        signal: job.controller ? job.controller.signal : undefined,
+      });
+      if (!res.ok) {
+        let detail = '';
+        try {
+          detail = (await res.text()).trim().slice(0, 160);
+        } catch {
+          detail = '';
+        }
+        throw new Error(detail || `HTTP ${res.status}`);
+      }
+      const mime = res.headers.get('content-type') || '';
+      job.total = Number(res.headers.get('content-length')) || 0;
+      const chunks = [];
+      if (res.body && typeof res.body.getReader === 'function') {
+        const reader = res.body.getReader();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (job.cancelled) {
+            try {
+              await reader.cancel();
+            } catch {
+              // ignore
+            }
+            throw makeAbortError();
+          }
+          if (value) {
+            chunks.push(value);
+            job.loaded += value.byteLength || 0;
+            notify();
+          }
+        }
+      } else {
+        const buf = await res.arrayBuffer();
+        chunks.push(new Uint8Array(buf));
+        job.loaded = buf.byteLength;
+        notify();
+      }
+      if (job.cancelled) throw makeAbortError();
+      blob = new Blob(chunks, { type: mime.split(';')[0].trim() || 'application/octet-stream' });
+      ext = extensionForMime(mime, target.provider);
     }
     if (job.cancelled) throw makeAbortError();
-    const blob = new Blob(chunks, { type: mime.split(';')[0].trim() || 'application/octet-stream' });
-    const ext = extensionForMime(mime, target.provider);
     const filename = buildFilename(track, ext);
     job.phase = 'save';
     notify();
@@ -901,7 +1020,16 @@ async function downloadCurrentTrack() {
     cancelDownloadJob(previous, { silent: true });
   }
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const job = { trackId: track.id, controller, phase: 'resolve', loaded: 0, total: 0, cancelled: false };
+  const job = {
+    trackId: track.id,
+    controller,
+    phase: 'resolve',
+    loaded: 0,
+    total: 0,
+    segTotal: 0,
+    segDone: 0,
+    cancelled: false,
+  };
   downloadJob = job;
   renderDownloadButton();
   trace('download', 'start', { track: track.id, title: track.title || '', artist: track.artist || '' });
@@ -960,7 +1088,12 @@ function downloadAllButtonText() {
 function batchHtml() {
   const b = playlistDownload;
   if (!b) return '';
-  const cur = b.currentTotal > 0 ? Math.min(1, b.currentLoaded / b.currentTotal) : 0;
+  const cur =
+    b.currentTotal > 0
+      ? Math.min(1, b.currentLoaded / b.currentTotal)
+      : b.currentSegments > 0
+        ? Math.min(1, b.currentDone / b.currentSegments)
+        : 0;
   const pct = b.total > 0 ? Math.min(100, Math.floor(((b.index + cur) / b.total) * 100)) : 0;
   const oneBased = Math.min(b.index + 1, b.total);
   const phase = b.job ? b.job.phase : '';
@@ -971,7 +1104,9 @@ function batchHtml() {
         ? 'сохранение…'
         : b.currentTotal > 0
           ? progressLabel(b.currentLoaded, b.currentTotal)
-          : '';
+          : b.currentSegments > 0
+            ? `${b.currentDone}/${b.currentSegments} · ${formatBytes(b.currentLoaded)}`
+            : '';
   return `<div class="dl-batch card">
     <div class="dl-batch-head">
       <div class="dl-batch-info">
@@ -1052,6 +1187,8 @@ function enqueuePlaylistDownload(tracks, label) {
     currentTitle: queue[0].title || '',
     currentLoaded: 0,
     currentTotal: 0,
+    currentSegments: 0,
+    currentDone: 0,
     job: null,
   };
   playlistDownload = batch;
@@ -1073,8 +1210,19 @@ async function runPlaylistDownload(batch) {
       batch.currentTitle = track.title || '';
       batch.currentLoaded = 0;
       batch.currentTotal = 0;
+      batch.currentSegments = 0;
+      batch.currentDone = 0;
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      const job = { trackId: track.id, controller, phase: 'resolve', loaded: 0, total: 0, cancelled: false };
+      const job = {
+        trackId: track.id,
+        controller,
+        phase: 'resolve',
+        loaded: 0,
+        total: 0,
+        segTotal: 0,
+        segDone: 0,
+        cancelled: false,
+      };
       batch.job = job;
       renderBatchStatus(true);
       let stop = false;
@@ -1084,6 +1232,8 @@ async function runPlaylistDownload(batch) {
           onProgress: (j) => {
             batch.currentLoaded = j.loaded;
             batch.currentTotal = j.total;
+            batch.currentSegments = j.segTotal || 0;
+            batch.currentDone = j.segDone || 0;
             renderBatchStatus();
           },
         });

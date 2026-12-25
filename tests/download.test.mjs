@@ -4,6 +4,8 @@ import {
   buildFilename,
   extensionForMime,
   formatBytes,
+  hlsOutputFormat,
+  parseHlsMediaPlaylist,
   partitionDownloads,
   progressLabel,
   sanitizeFilenamePart,
@@ -69,6 +71,87 @@ assert.equal(progressLabel(0, 0), '0 Б');
 assert.equal(batchSummary({ ok: 10, failed: 0, skipped: 0, total: 10 }), 'скачано 10');
 assert.equal(batchSummary({ ok: 8, failed: 1, skipped: 2, total: 9 }), 'скачано 8, уже были 2, ошибок 1');
 assert.equal(batchSummary({ ok: 3, failed: 0, skipped: 1, cancelled: true, total: 10 }), 'Отменено: скачано 3 из 10');
+
+// --- HLS playlist parsing + container detection for SoundCloud downloads ---
+
+{
+  const playlist = [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    '#EXT-X-TARGETDURATION:10',
+    '#EXT-X-MAP:URI="https://proxy.test/sc/seg?u=init"',
+    '#EXT-X-KEY:METHOD=NONE',
+    '#EXTINF:10.0,',
+    'https://proxy.test/sc/seg?u=seg0',
+    '#EXTINF:9.5,',
+    'https://proxy.test/sc/seg?u=seg1',
+    '#EXT-X-ENDLIST',
+  ].join('\n');
+  const plan = parseHlsMediaPlaylist(playlist);
+  assert.equal(plan.master, false);
+  assert.equal(plan.encrypted, false);
+  assert.equal(plan.durationSec, 19.5);
+  assert.deepEqual(plan.init, [{ url: 'https://proxy.test/sc/seg?u=init' }]);
+  assert.deepEqual(plan.segments, [
+    { url: 'https://proxy.test/sc/seg?u=seg0' },
+    { url: 'https://proxy.test/sc/seg?u=seg1' },
+  ]);
+
+  // Relative URIs resolve against the playlist URL, byte ranges carry over.
+  const rel = parseHlsMediaPlaylist(
+    [
+      '#EXTM3U',
+      '#EXT-X-MAP:URI="init.mp4"',
+      '#EXT-X-BYTERANGE:100@0',
+      'media.mp4',
+      '#EXT-X-BYTERANGE:200',
+      'media.mp4',
+      'tail.mp3',
+    ].join('\n'),
+    'https://proxy.test/sc/hls.m3u8?id=1'
+  );
+  assert.equal(rel.init[0].url, 'https://proxy.test/sc/init.mp4');
+  assert.deepEqual(rel.segments[0], { url: 'https://proxy.test/sc/media.mp4', range: { start: 0, end: 99 } });
+  assert.deepEqual(rel.segments[1], { url: 'https://proxy.test/sc/media.mp4', range: { start: 100, end: 299 } });
+  assert.deepEqual(rel.segments[2], { url: 'https://proxy.test/sc/tail.mp3' });
+
+  const encrypted = parseHlsMediaPlaylist(
+    ['#EXTM3U', '#EXT-X-KEY:METHOD=AES-128,URI="key.bin"', '#EXTINF:5,', 'a.ts'].join('\n')
+  );
+  assert.equal(encrypted.encrypted, true);
+
+  const master = parseHlsMediaPlaylist(['#EXTM3U', '#EXT-X-STREAM-INF:BANDWIDTH=128000', 'low.m3u8'].join('\n'));
+  assert.equal(master.master, true);
+  assert.equal(master.segments.length, 0);
+}
+
+{
+  const bytes = (...arr) => new Uint8Array(arr);
+  assert.deepEqual(hlsOutputFormat({ hasMap: true }), { mime: 'audio/mp4', ext: 'm4a' });
+  const fmp4Init = bytes(0, 0, 0, 0x18, 0x66, 0x74, 0x79, 0x70); // '....ftyp'
+  assert.deepEqual(hlsOutputFormat({ init: fmp4Init }), { mime: 'audio/mp4', ext: 'm4a' });
+  assert.deepEqual(hlsOutputFormat({ firstSegment: bytes(0x49, 0x44, 0x33, 4) }), {
+    mime: 'audio/mpeg',
+    ext: 'mp3',
+  });
+  assert.deepEqual(hlsOutputFormat({ firstSegment: bytes(0xff, 0xfb, 0x90, 0) }), {
+    mime: 'audio/mpeg',
+    ext: 'mp3',
+  });
+  assert.deepEqual(hlsOutputFormat({ firstSegment: bytes(0xff, 0xf1, 0x50, 0) }), {
+    mime: 'audio/aac',
+    ext: 'aac',
+  });
+  const ts = new Uint8Array(189);
+  ts[0] = 0x47;
+  ts[188] = 0x47;
+  assert.deepEqual(hlsOutputFormat({ firstSegment: ts }), { mime: 'video/mp2t', ext: 'ts' });
+  assert.deepEqual(hlsOutputFormat({ contentType: 'audio/mp4; codecs="mp4a.40.2"' }), {
+    mime: 'audio/mp4',
+    ext: 'm4a',
+  });
+  assert.deepEqual(hlsOutputFormat({}), { mime: 'audio/mpeg', ext: 'mp3' });
+}
 
 // --- Worker progressive SoundCloud route ----------------------------------
 
@@ -182,6 +265,14 @@ try {
   assert.equal(refused.status, 404);
   const err = await refused.json();
   assert.match(String(err.error || err.message || JSON.stringify(err)), /прогрессивного/);
+
+  // The downloader falls back to the normal stream request for HLS-only tracks
+  // and gets the playlist URL it assembles on the client.
+  const hlsDownloadInfo = await handle(new Request(`https://proxy.test/sc/stream?id=${HLS_ID}`));
+  assert.equal(hlsDownloadInfo.status, 200);
+  const hlsDownload = await hlsDownloadInfo.json();
+  assert.equal(hlsDownload.protocol, 'hls');
+  assert.equal(hlsDownload.url, `https://proxy.test/sc/hls.m3u8?id=${HLS_ID}`);
 } finally {
   globalThis.fetch = originalFetch;
 }
