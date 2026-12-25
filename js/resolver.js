@@ -251,7 +251,14 @@ async function streamFor(api, provider, providerId) {
 // redirect URL, then the Invidious API format pick, then the bot-checked proxy
 // stream. A failed candidate is skipped by token so the app's playback retry
 // advances through the real YouTube audio before falling back to SoundCloud.
-const YT_KIND_SKIP = { hls: 'yt-hls', direct: 'yt-direct', api: 'yt-alt', worker: 'yt-worker' };
+const YT_KIND_SKIP = {
+  'proxy-hls': 'yt-proxy-hls',
+  'alt-hls': 'yt-alt-hls',
+  hls: 'yt-hls',
+  direct: 'yt-direct',
+  api: 'yt-alt',
+  worker: 'yt-worker',
+};
 // How long the proxy Worker gets to answer /yt/hls before the public
 // Invidious HLS fallback is started in parallel. A fast proxy answer avoids
 // the extra public API round-trip; a slow or failing Worker is hedged before
@@ -265,6 +272,11 @@ export function ytKindSkipToken(kind) {
 
 function skipYtKind(skipped, kind) {
   if (skipped.has('youtube')) return true;
+  if (kind === 'proxy-hls') return skipped.has('yt-proxy-hls') || skipped.has('yt-hls');
+  if (kind === 'alt-hls') return skipped.has('yt-alt-hls') || skipped.has('yt-hls');
+  if (kind === 'hls') {
+    return skipped.has('yt-hls') || (skipped.has('yt-proxy-hls') && skipped.has('yt-alt-hls'));
+  }
   const token = YT_KIND_SKIP[kind];
   return !!token && skipped.has(token);
 }
@@ -314,6 +326,34 @@ function ytDirectResult(api, providerId, meta = {}, skipped = new Set()) {
 }
 
 /**
+ * Verified direct latest_version candidates for mobile networks. The instant
+ * desktop path trusts the redirector and lets <audio> surface a dead host as
+ * MediaError; on mobile a blackholed host would stall the tap for seconds, so
+ * every mirror is probed in parallel against the Worker stream and the first
+ * playable one wins.
+ */
+function ytDirectProbedAttempts(api, providerId, meta = {}, skipped = new Set(), probe = null) {
+  if (!api || skipYtKind(skipped, 'direct')) return [];
+  let list = [];
+  try {
+    if (typeof api.ytAltDirectCandidates === 'function') {
+      list = api.ytAltDirectCandidates(String(providerId));
+    } else if (typeof api.ytAltDirect === 'function') {
+      list = [api.ytAltDirect(String(providerId))];
+    }
+  } catch {
+    list = [];
+  }
+  const streams = (Array.isArray(list) ? list : []).filter((s) => s && s.url);
+  return streams.map((raw) =>
+    (async () => {
+      const stream = typeof probe === 'function' ? await probe(raw) : raw;
+      return youtubeAltResult(stream, providerId, meta, 'direct');
+    })()
+  );
+}
+
+/**
  * Invidious API format pick (itag 140/139 AAC through the public instance).
  * Covers videos without itag 140 and networks where latest_version is refused.
  */
@@ -334,11 +374,11 @@ function ytAltApiAttempt(api, providerId, meta = {}, skipped = new Set()) {
  */
 function ytAltHlsAttempt(api, providerId, meta = {}, skipped = new Set()) {
   if (!api || typeof api.ytAltHls !== 'function') return null;
-  if (skipYtKind(skipped, 'hls')) return null;
+  if (skipYtKind(skipped, 'alt-hls')) return null;
   return (async () => {
     const raw = await api.ytAltHls(String(providerId));
     if (!raw || !raw.url) throw new Error('YouTube (HLS): пустой URL');
-    return youtubeAltResult(raw, providerId, meta, 'hls');
+    return youtubeAltResult(raw, providerId, meta, 'alt-hls');
   })();
 }
 
@@ -351,7 +391,7 @@ function ytAltHlsAttempt(api, providerId, meta = {}, skipped = new Set()) {
  */
 function ytProxyHlsAttempt(api, providerId, meta = {}, skipped = new Set(), probe = null) {
   if (!api || (typeof api.ytProxyHls !== 'function' && typeof api.ytProxyHlsCandidates !== 'function')) return null;
-  if (skipYtKind(skipped, 'hls')) return null;
+  if (skipYtKind(skipped, 'proxy-hls')) return null;
   return (async () => {
     const id = String(providerId);
     const candidates =
@@ -362,22 +402,50 @@ function ytProxyHlsAttempt(api, providerId, meta = {}, skipped = new Set(), prob
     if (!list.length) throw new Error('YouTube (HLS): пустой URL');
     if (typeof probe !== 'function' || list.length === 1) {
       const raw = typeof probe === 'function' ? await probe(list[0]) : list[0];
-      return youtubeAltResult(raw, providerId, meta, 'hls');
+      return youtubeAltResult(raw, providerId, meta, 'proxy-hls');
     }
-    let lastError = null;
-    for (const candidate of list) {
-      try {
-        const raw = await probe(candidate);
-        return youtubeAltResult(raw, providerId, meta, 'hls');
-      } catch (e) {
-        lastError = e;
-        // The Worker answered with its own JSON error (all YouTube sources
-        // failed or no fMP4 index): the backup origin runs the same code, so
-        // trying it would only double the wait before SoundCloud fallback.
-        if (e && e.workerError) throw e;
-      }
+    // Probe the configured proxy origins together (slight stagger keeps the
+    // primary ahead). If the active origin is blackholed on mobile, the backup
+    // answers in ~200 ms instead of waiting out the first 8.5 s timeout.
+    const stagger = 180;
+    const startTimers = [];
+    const started = list.slice(0, 3).map(
+      (candidate, index) =>
+        new Promise((resolve, reject) => {
+          const run = () => {
+            Promise.resolve()
+              .then(() => probe(candidate))
+              .then(resolve, reject);
+          };
+          if (index === 0) run();
+          else startTimers.push(setTimeout(run, index * stagger));
+        })
+    );
+    let firstWorkerError = null;
+    let rejectFast = null;
+    let graceTimer = null;
+    const fastFail = new Promise((_, reject) => {
+      rejectFast = reject;
+    });
+    const markWorkerError = (e) => {
+      if (!e || !e.workerError || firstWorkerError) return;
+      firstWorkerError = e;
+      // Give a parallel origin a short grace window to finish; if every origin
+      // runs the same failing code, surface the Worker's JSON error quickly.
+      graceTimer = setTimeout(() => rejectFast(firstWorkerError), 400);
+    };
+    for (const p of started) p.catch(markWorkerError);
+    try {
+      const raw = await Promise.race([Promise.any(started), fastFail]);
+      return youtubeAltResult(raw, providerId, meta, 'proxy-hls');
+    } catch (agg) {
+      if (firstWorkerError) throw firstWorkerError;
+      const errors = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
+      throw errors[0] || new Error('YouTube (HLS): недоступен');
+    } finally {
+      if (graceTimer) clearTimeout(graceTimer);
+      for (const timer of startTimers) clearTimeout(timer);
     }
-    throw lastError || new Error('YouTube (HLS): недоступен');
   })();
 }
 
@@ -392,9 +460,10 @@ function ytHlsAttempt(api, providerId, meta = {}, skipped = new Set(), probe = n
   if (skipYtKind(skipped, 'hls')) return null;
   const canProxy = !!(
     api &&
-    (typeof api.ytProxyHls === 'function' || typeof api.ytProxyHlsCandidates === 'function')
+    (typeof api.ytProxyHls === 'function' || typeof api.ytProxyHlsCandidates === 'function') &&
+    !skipYtKind(skipped, 'proxy-hls')
   );
-  const canAlt = !!(api && typeof api.ytAltHls === 'function');
+  const canAlt = !!(api && typeof api.ytAltHls === 'function' && !skipYtKind(skipped, 'alt-hls'));
   if (canProxy && !canAlt) return ytProxyHlsAttempt(api, providerId, meta, skipped, probe);
   if (!canProxy && canAlt) return ytAltHlsAttempt(api, providerId, meta, skipped);
   if (!canProxy && !canAlt) return null;
@@ -442,7 +511,7 @@ function altYoutubeAttempt(
   api,
   providerId,
   meta = {},
-  { preferHls = false, skipped = new Set(), probe = null } = {}
+  { preferHls = false, skipped = new Set(), probe = null, mobile = false } = {}
 ) {
   if (
     preferHls &&
@@ -452,6 +521,10 @@ function altYoutubeAttempt(
   ) {
     return ytHlsAttempt(api, providerId, meta, skipped, probe);
   }
+  // On mobile the direct mirrors were already probed in the main attempt set;
+  // re-offering the synchronous unverified redirect here would let a dead host
+  // reach <audio> and stall instead of staying on verified candidates.
+  if (mobile) return ytAltApiAttempt(api, providerId, meta, skipped);
   const direct = ytDirectResult(api, providerId, meta, skipped);
   if (direct) return Promise.resolve(direct);
   return ytAltApiAttempt(api, providerId, meta, skipped);
@@ -527,7 +600,7 @@ export async function probeStream(stream, { timeoutMs = 8000, fetchImpl = null }
 export async function resolveTrackStream(
   api,
   track,
-  { sourceMap = {}, preferredSource = '', skip = [], probe = null, preferHls = false } = {}
+  { sourceMap = {}, preferredSource = '', skip = [], probe = null, preferHls = false, mobile = false } = {}
 ) {
   if (isOnlineTrack(track)) {
     const skipped = skip instanceof Set ? skip : new Set(skip || []);
@@ -559,8 +632,15 @@ export async function resolveTrackStream(
       } else {
         const youtubeAttempts = [];
         if (!skipped.has('youtube')) {
-          const direct = ytDirectResult(api, providerId, meta, skipped);
-          if (direct) return direct;
+          // Desktop trusts latest_version synchronously for the instant play
+          // inside the tap. On mobile the host may be blackholed, so all
+          // direct mirrors are probed in parallel against the Worker stream.
+          if (!mobile) {
+            const direct = ytDirectResult(api, providerId, meta, skipped);
+            if (direct) return direct;
+          } else {
+            youtubeAttempts.push(...ytDirectProbedAttempts(api, providerId, meta, skipped, probe));
+          }
           const altApi = ytAltApiAttempt(api, providerId, meta, skipped);
           if (altApi) youtubeAttempts.push(altApi);
           if (!skipYtKind(skipped, 'worker')) {
@@ -594,6 +674,7 @@ export async function resolveTrackStream(
           skip: new Set([...skipped, 'youtube']),
           probe,
           preferHls,
+          mobile,
         });
         res.providerErrors = [...ytErrors, ...(res.providerErrors || [])];
         return res;
@@ -632,6 +713,7 @@ export async function resolveTrackStream(
           skip: new Set([...skipped, 'youtube']),
           probe,
           preferHls,
+          mobile,
         });
         const altAttempt = altYoutubeAttempt(
           api,
@@ -641,7 +723,7 @@ export async function resolveTrackStream(
             matchTitle: track.title || '',
             matchArtist: track.artist || '',
           },
-          { preferHls, skipped, probe }
+          { preferHls, skipped, probe, mobile }
         );
         const attempts = altAttempt ? [ytAttempt, scAttempt, altAttempt] : [ytAttempt, scAttempt];
         try {
@@ -679,6 +761,7 @@ export async function resolveTrackStream(
             skip: new Set([...skipped, provider]),
             probe,
             preferHls,
+            mobile,
           });
           res.providerErrors = [directError, ...(res.providerErrors || [])];
           return res;
@@ -701,16 +784,17 @@ export async function resolveTrackStream(
       skip: new Set([...skipped, provider]),
       probe,
       preferHls,
+      mobile,
     });
   }
 
-  return resolveCatalogTrack(api, track, { sourceMap, preferredSource, skip, probe, preferHls });
+  return resolveCatalogTrack(api, track, { sourceMap, preferredSource, skip, probe, preferHls, mobile });
 }
 
 export async function resolveCatalogTrack(
   api,
   track,
-  { sourceMap = {}, preferredSource = '', skip = [], probe = null, preferHls = false } = {}
+  { sourceMap = {}, preferredSource = '', skip = [], probe = null, preferHls = false, mobile = false } = {}
 ) {
   const skipped = skip instanceof Set ? skip : new Set(skip || []);
   const forced = forcedSource(preferredSource);
@@ -761,9 +845,13 @@ export async function resolveCatalogTrack(
           }
           failedYtId = cachedId;
         } else {
-          const directCached = ytDirectResult(api, cachedId, cachedYtMeta, skipped);
-          if (directCached) return directCached;
           const ytAttempts = [];
+          if (mobile) {
+            ytAttempts.push(...ytDirectProbedAttempts(api, cachedId, cachedYtMeta, skipped, probe));
+          } else {
+            const directCached = ytDirectResult(api, cachedId, cachedYtMeta, skipped);
+            if (directCached) return directCached;
+          }
           const altApi = ytAltApiAttempt(api, cachedId, cachedYtMeta, skipped);
           if (altApi) {
             ytAttempts.push(altApi);
@@ -882,8 +970,10 @@ export async function resolveCatalogTrack(
             ytEmbedCandidate = { providerId, ...meta };
           }
         } else {
-          const direct = ytDirectResult(api, providerId, meta, skipped);
-          if (direct) return direct;
+          if (!mobile) {
+            const direct = ytDirectResult(api, providerId, meta, skipped);
+            if (direct) return direct;
+          }
           let rawAttempt = null;
           if (!skipYtKind(skipped, 'worker')) {
             rawAttempt = (async () => {
@@ -899,8 +989,11 @@ export async function resolveCatalogTrack(
             })();
           }
           const altAttempt = ytAltApiAttempt(api, providerId, meta, skipped);
-          if (altAttempt || rawAttempt) altTriedYtId = providerId;
-          const ytAttempts = [altAttempt, rawAttempt].filter(Boolean);
+          const directAttempts = mobile
+            ? ytDirectProbedAttempts(api, providerId, meta, skipped, probe)
+            : [];
+          if (altAttempt || rawAttempt || directAttempts.length) altTriedYtId = providerId;
+          const ytAttempts = [...directAttempts, altAttempt, rawAttempt].filter(Boolean);
           try {
             if (!ytAttempts.length) throw new Error('все варианты потока пропущены');
             if (ytAttempts.length > 1) return await Promise.any(ytAttempts);
@@ -927,7 +1020,7 @@ export async function resolveCatalogTrack(
   if (embedFallback && (!forced || forced === 'youtube') && !skipped.has('youtube')) {
     const embedId = String(embedFallback.providerId);
     if (embedId && altTriedYtId !== embedId) {
-      const alt = altYoutubeAttempt(api, embedId, embedFallback, { preferHls, skipped, probe });
+      const alt = altYoutubeAttempt(api, embedId, embedFallback, { preferHls, skipped, probe, mobile });
       if (alt) {
         altTriedYtId = embedId;
         try {

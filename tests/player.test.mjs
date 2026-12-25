@@ -108,6 +108,36 @@ try {
   assert.equal(unlocker.audio.src, 'https://proxy.test/stream');
   assert.notEqual(unlocker.audio.src, silentUrl);
   assert.equal(unlocker._unlocking, false);
+  // Native HLS is Safari/WebKit-only even though Chromium reports "maybe" for
+  // application/vnd.apple.mpegurl; Chromium must route HLS through hls.js.
+  const prevNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+  class MaybeAudio extends FakeAudio {
+    canPlayType() {
+      return 'maybe';
+    }
+  }
+  Object.defineProperty(globalThis, 'Audio', { value: MaybeAudio, configurable: true });
+  try {
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { userAgent: 'Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 Chrome/131 Mobile Safari/537.36', platform: 'Linux armv81', maxTouchPoints: 5 },
+      configurable: true,
+    });
+    assert.equal(new Player({}).nativeHls, false, 'Android Chrome must use hls.js, not native HLS');
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15', platform: 'MacIntel', maxTouchPoints: 0 },
+      configurable: true,
+    });
+    assert.equal(new Player({}).nativeHls, true, 'desktop Safari can play HLS natively');
+    Object.defineProperty(globalThis, 'navigator', {
+      value: { userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_5 like Mac OS X) AppleWebKit/605.1.15 Version/18.5 Mobile/15E148 Safari/604.1', platform: 'iPhone', maxTouchPoints: 5 },
+      configurable: true,
+    });
+    assert.equal(new Player({}).nativeHls, true, 'iOS Safari/WebKit can play HLS natively');
+  } finally {
+    Object.defineProperty(globalThis, 'Audio', { value: originalAudio, configurable: true });
+    if (prevNavigator) Object.defineProperty(globalThis, 'navigator', prevNavigator);
+    else delete globalThis.navigator;
+  }
 } finally {
   Object.defineProperty(globalThis, 'Audio', { value: originalAudio, configurable: true });
   if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);

@@ -187,6 +187,18 @@ const MAX_SAME_SOURCE_RETRIES = 3;
 const MAX_RESOLVE_ROUNDS = 2;
 const SEARCH_DEBOUNCE_MS = 320;
 
+function isMobileClient() {
+  try {
+    if (typeof navigator === 'undefined') return false;
+    if (navigator.userAgentData && navigator.userAgentData.mobile === true) return true;
+    const ua = navigator.userAgent || '';
+    return /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+  } catch {
+    return false;
+  }
+}
+const IS_MOBILE = isMobileClient();
+
 const player = new Player({
   onPlay: () => {
     loading = false;
@@ -498,14 +510,17 @@ async function getStream(track, { skip = [] } = {}) {
     };
     try {
       const streamUrl = String((stream && stream.url) || '');
+      const altHost = /^https:\/\/(?:[^/]+\.)?(?:y\.com\.sb|invi\.susurrando\.com|yt\.chocolatemoo53\.com)\//i.test(
+        streamUrl
+      );
       const out = await probeStream(stream, {
         // The worker bounds InnerTube/Invidious resolution to ~6.5 s and
         // returns its JSON 502 as soon as every source rejects; leave room for
         // one round-trip so the resolver can switch candidates promptly.
-        timeoutMs: /\/yt\/stream(?:\?|$)/.test(streamUrl)
+        timeoutMs: /\/yt\/(?:stream|hls)(?:\?|$)/.test(streamUrl)
           ? 8500
-          : /\/yt\/hls(?:\?|$)/.test(streamUrl)
-            ? 8500
+          : altHost
+            ? 6500
             : 8000,
       });
       trace('probe', 'ok', { ...info, ms: Date.now() - probeStarted });
@@ -526,6 +541,7 @@ async function getStream(track, { skip = [] } = {}) {
       skip,
       probe,
       preferHls: player.isIOS,
+      mobile: IS_MOBILE,
     });
     if (!isOnlineTrack(track) && !resolved.fromSourceMap && resolved.provider && resolved.providerId) {
       const prev = state.sourceMap[track.id];
@@ -744,10 +760,14 @@ function handlePlaybackError(err) {
   // results and catalog tracks resolved through sourceMap/search.
   if (currentStreamProvider === 'youtube' && !currentStreamEmbed) {
     const kindToken = ytKindSkipToken(currentStreamYtKind);
-    if (kindToken && !playbackRetry.ytSkipped.includes(kindToken)) {
+    const alreadySkipped = !!kindToken && playbackRetry.ytSkipped.includes(kindToken);
+    if (kindToken && !alreadySkipped) {
       playbackRetry.ytSkipped.push(kindToken);
     }
-    if (kindToken && playbackRetry.ytSkipped.length < 5) {
+    // Never replay a kind the resolver was already told to skip: that only
+    // burns the error budget on the same failing stream. Fall through to the
+    // provider switch instead.
+    if (kindToken && !alreadySkipped && playbackRetry.ytSkipped.length < 5) {
       const limit = isOnlineTrack(track) ? MAX_ONLINE_RETRIES : MAX_PLAY_ERRORS;
       if (playbackRetry.errors >= limit) {
         failPlayback(errMsg);
@@ -761,6 +781,21 @@ function handlePlaybackError(err) {
       });
       return;
     }
+  }
+  // Native HLS on iOS either plays immediately or the signed manifest has
+  // expired/blipped: allow one fresh-link retry before trading SoundCloud for
+  // YouTube, instead of abandoning the exact SoundCloud track on first error.
+  // Applies to both online results and catalog matches.
+  const iosHlsFail = player.isIOS && currentStreamProvider === 'soundcloud' && !currentStreamEmbed;
+  if (iosHlsFail && playbackRetry.sameAttempts < 1) {
+    playbackRetry.sameAttempts++;
+    playbackRetry.errors++;
+    retryPlayback(track, playToken, {
+      skip: [],
+      delayMs: 120,
+      message: 'Поток не открылся — пробую свежую ссылку…',
+    });
+    return;
   }
   if (isOnlineTrack(track)) {
     const maxErrors = playbackRetry.embedFailed ? 2 : MAX_ONLINE_RETRIES;
@@ -786,15 +821,10 @@ function handlePlaybackError(err) {
     failPlayback(errMsg);
     return;
   }
-  const failed =
-    currentStreamProvider ||
-    (state.sourceMap[track.id] && state.sourceMap[track.id].provider === 'youtube' ? 'youtube' : 'soundcloud');
-  // Native HLS on iOS either plays immediately or the whole provider stream is
-  // unusable; retrying the same SoundCloud manifest just burns seconds, so jump
-  // straight to YouTube like the Windows fallback chain.
-  const iosHlsFail = player.isIOS && currentStreamProvider === 'soundcloud';
+  const failed = currentStreamProvider || track.source;
+  const sameLimit = iosHlsFail ? 1 : MAX_SAME_SOURCE_RETRIES;
   // A failed YouTube embed is not transient; go straight to the other source.
-  if (!currentStreamEmbed && !iosHlsFail && playbackRetry.sameAttempts < MAX_SAME_SOURCE_RETRIES) {
+  if (!currentStreamEmbed && playbackRetry.sameAttempts < sameLimit) {
     playbackRetry.sameAttempts++;
     playbackRetry.errors++;
     retryPlayback(track, playToken, {

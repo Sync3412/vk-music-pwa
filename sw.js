@@ -4,7 +4,7 @@
 // Strategy is network-first so a deploy is picked up on the next load instead
 // of being pinned behind a stale cache-first shell (that is how old app.js
 // versions kept running for days). The cache is the offline fallback.
-const CACHE = 'vkmu-pwa-v24';
+const CACHE = 'vkmu-pwa-v25';
 const PRECACHE = [
   './',
   './index.html',
@@ -91,14 +91,17 @@ function ytHlsSegmentCandidates(upstream) {
   const urls = [upstream];
   try {
     const u = new URL(upstream);
-    if (u.hostname === 'yt.chocolatemoo53.com' && u.pathname.includes('videoplayback')) {
-      // Try a couple of concrete companion backends too; the front host
-      // balances between them and a different one often answers 200 when one
-      // backend's googlevideo token is temporarily rejected.
-      for (let i = 1; i <= 3; i++) {
+    // Invidious companion hands out signed URLs on either the front door
+    // (yt.chocolatemoo53.com) or a concrete backend (yt-comp6.chocolatemoo53.com).
+    // Try the front door plus a few backends: one backend's googlevideo token
+    // can be temporarily rejected while another serves the same range.
+    if (/(^|\.)chocolatemoo53\.com$/i.test(u.hostname) && u.pathname.includes('videoplayback')) {
+      for (const host of ['yt.chocolatemoo53.com', 'yt-comp1.chocolatemoo53.com', 'yt-comp2.chocolatemoo53.com', 'yt-comp3.chocolatemoo53.com']) {
+        if (host === u.hostname) continue;
         const alt = new URL(upstream);
-        alt.hostname = `yt-comp${i}.chocolatemoo53.com`;
-        urls.push(alt.toString());
+        alt.hostname = host;
+        const href = alt.toString();
+        if (!urls.includes(href)) urls.push(href);
       }
     }
   } catch {
@@ -125,6 +128,7 @@ async function fetchYtHlsUpstream(upstream, { segment = false } = {}) {
       // Only a transient auth/backend failure is worth another backend;
       // a real 4xx means this segment is gone and should fail closed fast.
       if (res.status !== 403 && res.status !== 429 && res.status < 500) return res;
+      if (res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => {});
     } catch (err) {
       last = err;
     } finally {

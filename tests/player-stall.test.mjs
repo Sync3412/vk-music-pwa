@@ -121,6 +121,28 @@ try {
     assert.ok(stillArmed <= 1);
   }
 
+  // A per-stream stall budget (e.g. a direct Invidious redirect on mobile)
+  // replaces the default 9 s watchdog.
+  {
+    timers.clear();
+    const errors = [];
+    const player = new Player({
+      onError: (e) => errors.push(e),
+      onWaiting: () => {},
+    });
+    player.load(
+      { url: 'https://y.com.sb/latest_version?id=abc&itag=140', protocol: 'http', stallMs: 4500 },
+      { id: 't4', title: 'T', artist: 'A' },
+      { liked: false }
+    );
+    const custom = [...timers.values()].filter((t) => t.ms === 4500);
+    assert.equal(custom.length, 1);
+    assert.equal(stallTimers().length, 0);
+    custom[0].fn();
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].code, 'STALL');
+  }
+
   // stop() disarms the watchdog.
   {
     timers.clear();

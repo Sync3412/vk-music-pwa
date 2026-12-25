@@ -142,4 +142,98 @@ await withFetchMock(mockFetch, async () => {
   );
 }
 
+// A transient 503/429 on the playlist or segment gets one short retry, and an
+// expired signed playlist URL (403) drops the cached entry and re-resolves a
+// fresh URL before giving up.
+{
+  const id = '555000111';
+  const playlistA = 'https://playback.media-streaming.soundcloud.cloud/aac/old/playlist.m3u8?expires=4102444800&sig=a';
+  const playlistB = 'https://playback.media-streaming.soundcloud.cloud/aac/new/playlist.m3u8?expires=4102444800&sig=b';
+  const seg = 'https://playback.media-streaming.soundcloud.cloud/aac/new/seg0.m4s?expires=4102444800&sig=s';
+  let resolveCalls = 0;
+  let playlistAFetches = 0;
+  let playlistBFetches = 0;
+  let segFetches = 0;
+  const fetchMock = async (url) => {
+    const u = String(url);
+    if (u === 'https://soundcloud.com/') {
+      return new Response('<script src="https://a-v2.sndcdn.com/assets/app-999.js"></script>', {
+        status: 200,
+        headers: { 'content-type': 'text/html' },
+      });
+    }
+    if (u === 'https://a-v2.sndcdn.com/assets/app-999.js') {
+      return new Response('client_id:"zyxwvutsrqponmlkjihgfedcba987654"', { status: 200 });
+    }
+    if (u.startsWith(`https://api-v2.soundcloud.com/tracks/${id}?`)) {
+      return jsonResponse({
+        id: Number(id),
+        policy: 'ALLOW',
+        media: {
+          transcodings: [
+            {
+              quality: 'sq',
+              format: { protocol: 'hls', mime_type: 'audio/mp4' },
+              url: `https://api-v2.soundcloud.com/media/soundcloud:tracks:${id}/stream/hls`,
+            },
+          ],
+        },
+      });
+    }
+    if (u.startsWith('https://api-v2.soundcloud.com/media/soundcloud:tracks:')) {
+      resolveCalls++;
+      return jsonResponse({ url: resolveCalls === 1 ? playlistA : playlistB });
+    }
+    if (u === playlistA) {
+      playlistAFetches++;
+      if (playlistAFetches === 1) {
+        return new Response(
+          ['#EXTM3U', '#EXT-X-TARGETDURATION:10', '#EXTINF:10,', seg, '#EXT-X-ENDLIST'].join('\n'),
+          { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } }
+        );
+      }
+      if (playlistAFetches === 2) return new Response('rate limited', { status: 429 });
+      return new Response('expired', { status: 403 });
+    }
+    if (u === playlistB) {
+      playlistBFetches++;
+      return new Response(
+        ['#EXTM3U', '#EXT-X-TARGETDURATION:10', '#EXTINF:10,', seg, '#EXT-X-ENDLIST'].join('\n'),
+        { status: 200, headers: { 'content-type': 'application/vnd.apple.mpegurl' } }
+      );
+    }
+    if (u === seg) {
+      segFetches++;
+      if (segFetches === 1) return new Response('busy', { status: 503 });
+      return new Response(new Uint8Array([9, 8, 7, 6]), {
+        status: 200,
+        headers: { 'content-type': 'audio/mp4', 'content-length': '4' },
+      });
+    }
+    throw new Error('unexpected fetch ' + u);
+  };
+  await withFetchMock(fetchMock, async () => {
+    // Seed the cache with playlistA.
+    const seed = await handle(new Request(`https://proxy.test/sc/hls.m3u8?id=${id}`));
+    assert.equal(seed.status, 200);
+
+    // 429 retries once; 403 drops the cached entry and re-resolves playlistB.
+    const list = await handle(new Request(`https://proxy.test/sc/hls.m3u8?id=${id}`));
+    assert.equal(list.status, 200);
+    const text = await list.text();
+    assert.match(text, /\/sc\/seg\?u=/);
+    assert.equal(resolveCalls, 2);
+    assert.equal(playlistAFetches, 3, 'seed 200 -> 429 retry -> 403 refresh');
+    assert.equal(playlistBFetches, 1);
+
+    // Extract the rewritten segment URL and exercise one transient 503 retry.
+    const segHref = text.split('\n').find((l) => l.startsWith('https://proxy.test/sc/seg?'));
+    assert.ok(segHref);
+    const segRes = await handle(new Request(segHref));
+    assert.equal(segRes.status, 200);
+    assert.deepEqual(new Uint8Array(await segRes.arrayBuffer()), new Uint8Array([9, 8, 7, 6]));
+    assert.equal(segFetches, 2);
+  });
+}
+
 console.log('sc-hls.test.mjs: PASS');

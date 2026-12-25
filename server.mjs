@@ -42,12 +42,15 @@ async function proxy(req, res, pathname, search) {
   for (const [k, v] of Object.entries(req.headers)) {
     if (typeof v === 'string') headers.set(k, v);
   }
-  const request = new Request(`http://proxy.local${pathname}${search}`, {
+  // Preserve the real origin the browser used: stream handlers rewrite URLs
+  // against url.origin (a hardcoded proxy.local would be unreachable).
+  const host = req.headers.host || 'localhost';
+  const request = new Request(`http://${host}${pathname}${search}`, {
     method: req.method,
     headers,
     body: body && body.length ? body : undefined,
   });
-  const response = await handle(request, {});
+  const response = await handle(request, {}, { baseUrl: `http://${host}/api` });
   res.writeHead(response.status, Object.fromEntries(response.headers.entries()));
   res.end(Buffer.from(await response.arrayBuffer()));
 }

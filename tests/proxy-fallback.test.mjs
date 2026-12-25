@@ -106,4 +106,74 @@ assert.ok(BACKUP && BACKUP !== PROXY_URL, 'config should expose a distinct backu
   assert.equal(aborted, true);
 }
 
+// A non-JSON 404/403 from an asset host is not the proxy answering: the
+// candidate walk must continue to the next origin instead of aborting.
+{
+  const calls = [];
+  const api = new Api(() => 'https://asset-host.test');
+  await withFetchMock(
+    async (url) => {
+      const u = String(url);
+      calls.push(u);
+      if (u.startsWith('https://asset-host.test/')) {
+        return new Response('<html>404 Not Found</html>', {
+          status: 404,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (u.startsWith(`${PROXY_URL}/sc/search`)) {
+        return jsonResponse({ collection: [{ providerId: '3', title: 'Real' }] });
+      }
+      throw new TypeError('unexpected ' + u);
+    },
+    async () => {
+      const list = await api.scSearch('q', 5);
+      assert.equal(list[0].title, 'Real');
+      assert.equal(api.base(), PROXY_URL);
+    }
+  );
+  assert.ok(calls.some((u) => u.startsWith(`${PROXY_URL}/sc/search`)));
+}
+
+// A JSON {error} body is the proxy itself speaking (e.g. SoundCloud track not
+// found): do not burn time replaying the same request on every backup origin.
+{
+  const calls = [];
+  const api = new Api(() => 'https://proxy-a.test');
+  await withFetchMock(
+    async (url) => {
+      const u = String(url);
+      calls.push(u);
+      if (u.startsWith('https://proxy-a.test/sc/stream')) {
+        return jsonResponse({ error: 'нет доступного потока SoundCloud' }, 404);
+      }
+      if (u.startsWith('https://proxy-b.test/sc/stream')) {
+        return jsonResponse({ url: 'https://proxy-b.test/sc/audio?id=1', protocol: 'progressive' });
+      }
+      throw new TypeError('unexpected ' + u);
+    },
+    async () => {
+      await assert.rejects(() => api.scStream('1'), /нет доступного потока/);
+      assert.ok(!calls.some((u) => u.startsWith('https://proxy-b.test/')));
+    }
+  );
+}
+
+// Candidate list: deduped, configured proxy first, known proxies before the
+// page origin, and dev fallback last.
+{
+  globalThis.location = { protocol: 'https:', origin: 'https://sync3412.github.io' };
+  try {
+    const api = new Api(() => `${PROXY_URL}/`);
+    const list = api.candidates();
+    assert.equal(list[0], PROXY_URL);
+    assert.equal(list.filter((x) => x === PROXY_URL).length, 1);
+    assert.ok(list.includes(BACKUP));
+    assert.ok(list.indexOf(BACKUP) < list.indexOf('https://sync3412.github.io'));
+    assert.ok(list.indexOf('https://sync3412.github.io') < list.indexOf('./api'));
+  } finally {
+    delete globalThis.location;
+  }
+}
+
 console.log('proxy-fallback.test.mjs: PASS');

@@ -513,7 +513,10 @@ function youtubeFailMock(calls) {
       throw err;
     },
   });
-  assert.deepEqual(probed, ['https://proxy-a.test/yt/hls?id=kJQP7kiw5Fk']);
+  assert.deepEqual(probed, [
+    'https://proxy-a.test/yt/hls?id=kJQP7kiw5Fk',
+    'https://proxy-b.test/yt/hls?id=kJQP7kiw5Fk',
+  ]);
   assert.deepEqual(calls, ['ytAltHls']);
   assert.equal(res.stream.embed, true, 'SoundCloud had no match, embed is the last resort');
 }

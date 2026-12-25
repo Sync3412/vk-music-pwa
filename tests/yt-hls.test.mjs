@@ -62,7 +62,7 @@ function fakeApi(overrides = {}) {
     assert.equal(stream.url, 'https://yt.example/api/manifest/hls_playlist/itag/234/audio.m3u8');
     assert.equal(stream.protocol, 'hls');
     assert.equal(stream.mimeType, 'application/vnd.apple.mpegurl');
-    assert.equal(stream.ytKind, 'hls');
+    assert.equal(stream.ytKind, 'alt-hls');
     assert.equal(calls.length, 2);
     assert.match(calls[0], /\/api\/v1\/videos\/kJQP7kiw5Fk\?fields=title,lengthSeconds,hlsUrl&local=true/);
     assert.match(calls[1], /hls_variant\/abc\/file\/index\.m3u8\?local=true/);
@@ -107,6 +107,43 @@ function fakeApi(overrides = {}) {
     const stream = await api.ytAltHls('kJQP7kiw5Fk');
     assert.equal(stream.protocol, 'hls');
     assert.equal(calls, 3);
+  } finally {
+    globalThis.fetch = original;
+  }
+}
+
+// Api.ytAltSearch: an instance that answers 200 [] must not beat a mirror
+// with real results; [] is returned only when every mirror answers empty.
+{
+  const original = globalThis.fetch;
+  const seen = [];
+  try {
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      seen.push(u);
+      if (u.startsWith('https://invi.susurrando.com/api/v1/search')) {
+        return jsonResponse([
+          {
+            type: 'video',
+            videoId: 'P5ywbAeWsGs',
+            title: 'Track',
+            author: 'A',
+            lengthSeconds: 60,
+          },
+        ]);
+      }
+      return jsonResponse([]);
+    };
+    const api = new Api(() => 'https://proxy.test');
+    const items = await api.ytAltSearch('track', 5);
+    assert.equal(items.length, 1);
+    assert.equal(items[0].providerId, 'P5ywbAeWsGs');
+    assert.ok(seen.some((u) => u.startsWith('https://y.com.sb/')));
+    assert.ok(seen.some((u) => u.startsWith('https://invi.susurrando.com/')));
+
+    globalThis.fetch = async () => jsonResponse([]);
+    const none = await api.ytAltSearch('nothing', 5);
+    assert.deepEqual(none, []);
   } finally {
     globalThis.fetch = original;
   }
@@ -180,7 +217,7 @@ function fakeApi(overrides = {}) {
   assert.equal(res.providerId, 'kJQP7kiw5Fk');
   assert.equal(res.stream.url, 'https://yt.example/hls/audio.m3u8');
   assert.equal(res.stream.protocol, 'hls');
-  assert.equal(res.stream.ytKind, 'hls');
+  assert.equal(res.stream.ytKind, 'alt-hls');
   assert.equal(res.fromAlt, true);
   assert.deepEqual(
     api.calls.map((c) => c.fn),
@@ -266,7 +303,7 @@ function fakeApi(overrides = {}) {
   assert.equal(res.fromSourceMap, true);
   assert.equal(res.fromAlt, true);
   assert.equal(res.stream.protocol, 'hls');
-  assert.equal(res.stream.ytKind, 'hls');
+  assert.equal(res.stream.ytKind, 'alt-hls');
   assert.ok(!api.calls.some((c) => c.fn === 'ytStream'));
 }
 
@@ -288,7 +325,7 @@ function fakeApi(overrides = {}) {
   assert.equal(res.provider, 'youtube');
   assert.equal(res.providerId, 'kJQP7kiw5Fk');
   assert.equal(res.stream.protocol, 'hls');
-  assert.equal(res.stream.ytKind, 'hls');
+  assert.equal(res.stream.ytKind, 'alt-hls');
   assert.ok(!api.calls.some((c) => c.fn === 'ytStream'));
 }
 
@@ -299,7 +336,7 @@ function fakeApi(overrides = {}) {
   const stream = api.ytProxyHls('kJQP7kiw5Fk');
   assert.equal(stream.url, 'https://proxy.test/yt/hls?id=kJQP7kiw5Fk');
   assert.equal(stream.protocol, 'hls');
-  assert.equal(stream.ytKind, 'hls');
+  assert.equal(stream.ytKind, 'proxy-hls');
   assert.throws(() => api.ytProxyHls('bad id!'), /YouTube id/);
 }
 
@@ -334,7 +371,7 @@ function fakeApi(overrides = {}) {
   assert.equal(res.provider, 'youtube');
   assert.equal(res.stream.url, 'https://proxy.test/yt/hls?id=kJQP7kiw5Fk');
   assert.equal(res.stream.protocol, 'hls');
-  assert.equal(res.stream.ytKind, 'hls');
+  assert.equal(res.stream.ytKind, 'proxy-hls');
   assert.deepEqual(probed, ['https://proxy.test/yt/hls?id=kJQP7kiw5Fk']);
   assert.deepEqual(
     api.calls.map((c) => c.fn),
@@ -383,7 +420,7 @@ function fakeApi(overrides = {}) {
   assert.equal(res.providerId, 'SongAB12345');
   assert.equal(res.stream.url, 'https://yt.example/hls/audio.m3u8');
   assert.equal(res.stream.protocol, 'hls');
-  assert.equal(res.stream.ytKind, 'hls');
+  assert.equal(res.stream.ytKind, 'alt-hls');
   assert.deepEqual(probed, ['https://proxy.test/yt/hls?id=SongAB12345']);
   assert.deepEqual(
     api.calls.filter((c) => c.fn === 'ytAltHls').map((c) => c.id),
@@ -491,7 +528,98 @@ function fakeApi(overrides = {}) {
   ]);
 }
 
+// Distinct HLS skip tokens: a failed public alt HLS must not disable the
+// proxy HLS candidate (and vice versa).
+{
+  const api = fakeApi({
+    ytProxyHls: (id) => {
+      api.calls.push({ fn: 'ytProxyHls', id });
+      return { url: `https://proxy.test/yt/hls?id=${id}`, protocol: 'hls', ytKind: 'proxy-hls' };
+    },
+    ytAltHls: async (id) => {
+      api.calls.push({ fn: 'ytAltHls', id });
+      return { url: 'https://yt.example/hls/alt.m3u8', protocol: 'hls', ytKind: 'alt-hls' };
+    },
+  });
+  const track = {
+    id: 'online:youtube:kJQP7kiw5Fk',
+    source: 'youtube',
+    sourceKey: 'kJQP7kiw5Fk',
+    title: 'Despacito',
+    artist: 'Luis Fonsi',
+  };
+  const alt = await resolveTrackStream(api, track, {
+    preferHls: true,
+    skip: ['yt-proxy-hls'],
+    probe: async (stream) => stream,
+  });
+  assert.equal(alt.stream.ytKind, 'alt-hls');
+  assert.ok(!api.calls.some((c) => c.fn === 'ytProxyHls'));
+
+  api.calls.length = 0;
+  const proxy = await resolveTrackStream(api, track, {
+    preferHls: true,
+    skip: ['yt-alt-hls'],
+    probe: async (stream) => stream,
+  });
+  assert.equal(proxy.stream.ytKind, 'proxy-hls');
+  assert.ok(!api.calls.some((c) => c.fn === 'ytAltHls'));
+}
+
+// Mobile YouTube: the synchronous unverified direct URL is not returned
+// inside the tap; every direct mirror is probed in parallel with the Worker
+// and API candidates, and the first playable one wins with its own stall cap.
+{
+  const probed = [];
+  const api = fakeApi({
+    ytAltDirect: (id) => ({
+      url: `https://sync-direct.test/${id}`,
+      protocol: 'http',
+      ytKind: 'direct',
+    }),
+    ytAltDirectCandidates: (id) =>
+      ['a', 'b', 'c'].map((host) => ({
+        url: `https://${host}.test/latest_version?id=${id}&itag=140`,
+        protocol: 'http',
+        ytKind: 'direct',
+        stallMs: 4500,
+      })),
+  });
+  const track = {
+    id: 'online:youtube:kJQP7kiw5Fk',
+    source: 'youtube',
+    sourceKey: 'kJQP7kiw5Fk',
+    title: 'Despacito',
+    artist: 'Luis Fonsi',
+  };
+  const res = await resolveTrackStream(api, track, {
+    mobile: true,
+    skip: ['yt-alt', 'yt-worker'],
+    probe: async (stream) => {
+      probed.push(stream.url);
+      if (stream.url.includes('//a.test/')) throw new Error('blackholed');
+      return stream;
+    },
+  });
+  assert.equal(res.provider, 'youtube');
+  assert.equal(res.stream.url, 'https://b.test/latest_version?id=kJQP7kiw5Fk&itag=140');
+  assert.equal(res.stream.ytKind, 'direct');
+  assert.equal(res.stream.stallMs, 4500);
+  assert.ok(!probed.includes('https://sync-direct.test/kJQP7kiw5Fk'));
+  assert.deepEqual(
+    probed.filter((u) => u.includes('.test/latest_version')).sort(),
+    [
+      'https://a.test/latest_version?id=kJQP7kiw5Fk&itag=140',
+      'https://b.test/latest_version?id=kJQP7kiw5Fk&itag=140',
+      'https://c.test/latest_version?id=kJQP7kiw5Fk&itag=140',
+    ]
+  );
+  assert.ok(!api.calls.some((c) => c.fn === 'scSearch' || c.fn === 'ytStream'));
+}
+
 assert.equal(ytKindSkipToken('hls'), 'yt-hls');
+assert.equal(ytKindSkipToken('proxy-hls'), 'yt-proxy-hls');
+assert.equal(ytKindSkipToken('alt-hls'), 'yt-alt-hls');
 assert.equal(ytKindSkipToken('direct'), 'yt-direct');
 assert.equal(ytKindSkipToken('api'), 'yt-alt');
 assert.equal(ytKindSkipToken('worker'), 'yt-worker');

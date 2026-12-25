@@ -22,13 +22,21 @@ export class Player {
     this.isIOS =
       /iP(hone|ad|od)/i.test(ua) ||
       (typeof navigator !== 'undefined' && navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+    // Chrome (desktop/Android) reports "maybe" for application/vnd.apple.mpegurl
+    // but cannot play HLS fMP4 byte-range playlists natively; only Safari/WebKit
+    // gets the native path, everything else uses hls.js when available.
+    this.isSafari =
+      this.isIOS || (/Safari/i.test(ua) && !/Chrome|Chromium|Android|Edg|OPR|Firefox/i.test(ua));
     this.nativeHls =
-      typeof this.audio.canPlayType === 'function' && !!this.audio.canPlayType('application/vnd.apple.mpegurl');
+      this.isSafari &&
+      typeof this.audio.canPlayType === 'function' &&
+      !!this.audio.canPlayType('application/vnd.apple.mpegurl');
     this._wantPlay = false;
     this._currentUrl = '';
     this._lastPositionAt = 0;
     this._loadSeq = 0;
     this._stallTimer = null;
+    this._stallMs = STALL_TIMEOUT_MS;
     this._unlocked = false;
     this._unlocking = false;
     this._unlockSeq = 0;
@@ -140,7 +148,7 @@ export class Player {
         url: this._currentUrl,
       });
       if (this.handlers.onError) this.handlers.onError(err);
-    }, STALL_TIMEOUT_MS);
+    }, Math.max(1500, Number(this._stallMs) || STALL_TIMEOUT_MS));
   }
 
   _emit(name, ...args) {
@@ -812,6 +820,8 @@ export class Player {
     const url = String((stream && stream.url) || '');
     this._currentUrl = url;
     this._wantPlay = autoplay;
+    this._stallMs =
+      stream && Number(stream.stallMs) > 0 ? Number(stream.stallMs) : STALL_TIMEOUT_MS;
     this.setMediaSession(track, liked);
 
     if (!url) {

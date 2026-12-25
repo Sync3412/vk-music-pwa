@@ -143,13 +143,28 @@ async function getClientId(env, force = false) {
 
 async function scApi(env, pathAndQuery) {
   let cid = await getClientId(env);
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt < 3; attempt++) {
     const sep = pathAndQuery.includes('?') ? '&' : '?';
-    const res = await fetchWithTimeout(`${SC_API}${pathAndQuery}${sep}client_id=${encodeURIComponent(cid)}`, {
-      headers: { 'user-agent': UA, accept: 'application/json' },
-    });
+    let res;
+    try {
+      res = await fetchWithTimeout(`${SC_API}${pathAndQuery}${sep}client_id=${encodeURIComponent(cid)}`, {
+        headers: { 'user-agent': UA, accept: 'application/json' },
+      });
+    } catch (e) {
+      if (attempt === 0) {
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        continue;
+      }
+      throw e;
+    }
     if ((res.status === 401 || res.status === 403) && attempt === 0) {
+      if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
       cid = await getClientId(env, true);
+      continue;
+    }
+    if ((res.status === 429 || res.status >= 500) && attempt === 0) {
+      if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+      await new Promise((resolve) => setTimeout(resolve, 120));
       continue;
     }
     if (!res.ok) throw new Error(`SoundCloud HTTP ${res.status}`);
@@ -222,6 +237,59 @@ function pickTranscoding(track) {
 const SC_STREAM_HOST_RE = /(^|\.)(soundcloud\.cloud|sndcdn\.com)$/i;
 const scStreamCache = new Map();
 
+function scDelay(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+// Fetch a signed SoundCloud resource. Expired signatures (403/404/410) drop
+// the cached track URL and re-resolve fresh; transient 429/5xx or network
+// blips get one short retry. Bounded to two attempts so mobile startup never
+// waits behind a dead mirror.
+async function scFetchWithRetry(id, env, attemptFetch, { attempts = 2 } = {}) {
+  let entry = await resolveScStream(id, env);
+  let lastRes = null;
+  let lastErr = null;
+  for (let attempt = 0; attempt <= attempts; attempt++) {
+    let res = null;
+    try {
+      res = await attemptFetch(entry);
+    } catch (e) {
+      lastErr = e;
+      if (attempt < attempts) {
+        await scDelay(120);
+        continue;
+      }
+      throw e;
+    }
+    if (res && res.ok) return { entry, res };
+    const status = res ? res.status : 0;
+    if (res && res.body && res.body.cancel) res.body.cancel().catch(() => {});
+    lastRes = res;
+    lastErr = null;
+    const refresh = status === 403 || status === 404 || status === 410;
+    const transient = status === 0 || status === 429 || status >= 500;
+    if (attempt < attempts && (refresh || transient)) {
+      if (refresh) {
+        scStreamCache.delete(id);
+        try {
+          entry = await resolveScStream(id, env);
+        } catch (e) {
+          // The cached URL is dead and no fresh one could be resolved: do not
+          // replay the expired URL, surface the resolver/network error instead.
+          lastErr = e;
+          lastRes = null;
+          break;
+        }
+      }
+      await scDelay(120);
+      continue;
+    }
+    break;
+  }
+  if (!lastRes && lastErr) throw lastErr;
+  return { entry, res: lastRes };
+}
+
 function httpError(message, status = 502) {
   const err = new Error(message);
   err.status = status;
@@ -265,11 +333,31 @@ async function resolveScStream(id, env) {
   if (!transcoding) throw httpError('нет доступного потока SoundCloud', 404);
   const cid = await getClientId(env);
   const sep = transcoding.url.includes('?') ? '&' : '?';
-  const res = await fetchWithTimeout(`${transcoding.url}${sep}client_id=${encodeURIComponent(cid)}`, {
-    headers: { 'user-agent': UA, accept: 'application/json' },
-  });
-  if (!res.ok) throw httpError(`SoundCloud stream HTTP ${res.status}`);
-  const resolved = await res.json();
+  let resolved = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    let res;
+    try {
+      res = await fetchWithTimeout(`${transcoding.url}${sep}client_id=${encodeURIComponent(cid)}`, {
+        headers: { 'user-agent': UA, accept: 'application/json' },
+      });
+    } catch (e) {
+      if (attempt === 0) {
+        await scDelay(120);
+        continue;
+      }
+      throw e;
+    }
+    if (res.ok) {
+      resolved = await res.json();
+      break;
+    }
+    if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+    if ((res.status === 429 || res.status >= 500) && attempt === 0) {
+      await scDelay(120);
+      continue;
+    }
+    throw httpError(`SoundCloud stream HTTP ${res.status}`);
+  }
   if (!resolved || !resolved.url) throw httpError('SoundCloud не вернул URL потока');
   let expiresAt = now + 10 * 60 * 1000;
   try {
@@ -348,20 +436,17 @@ async function handleScHls(request, url, env, origin) {
   let entry;
   let upstream;
   try {
-    entry = await resolveScStream(id, env);
-    upstream = await fetchWithTimeout(entry.url, { headers: { 'user-agent': UA, accept: '*/*' } }, 15000);
-    if (upstream.status === 403 || upstream.status === 404 || upstream.status === 410) {
-      if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
-      scStreamCache.delete(id);
-      entry = await resolveScStream(id, env);
-      upstream = await fetchWithTimeout(entry.url, { headers: { 'user-agent': UA, accept: '*/*' } }, 15000);
-    }
+    const opened = await scFetchWithRetry(id, env, (current) =>
+      fetchWithTimeout(current.url, { headers: { 'user-agent': UA, accept: '*/*' } }, 15000)
+    );
+    entry = opened.entry;
+    upstream = opened.res;
   } catch (e) {
     return fail(e && e.message ? e.message : e, (e && e.status) || 502);
   }
-  if (!upstream.ok) {
-    if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
-    return fail(`SoundCloud HLS HTTP ${upstream.status}`, 502);
+  if (!upstream || !upstream.ok) {
+    if (upstream && upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+    return fail(`SoundCloud HLS HTTP ${upstream ? upstream.status : '??'}`, 502);
   }
   const playlist = rewriteScPlaylist(await upstream.text(), entry.url, origin);
   const headers = {
@@ -385,20 +470,14 @@ async function handleScAudio(request, url, env) {
   };
   let upstream;
   try {
-    let entry = await resolveScStream(id, env);
-    upstream = await fetchAudio(entry);
-    if (upstream.status === 403 || upstream.status === 404) {
-      if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
-      scStreamCache.delete(id);
-      entry = await resolveScStream(id, env);
-      upstream = await fetchAudio(entry);
-    }
+    const opened = await scFetchWithRetry(id, env, (entry) => fetchAudio(entry));
+    upstream = opened.res;
   } catch (e) {
     return fail(e && e.message ? e.message : e, (e && e.status) || 502);
   }
-  if (upstream.status !== 200 && upstream.status !== 206) {
-    if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
-    return fail(`SoundCloud stream HTTP ${upstream.status}`, 502);
+  if (!upstream || (upstream.status !== 200 && upstream.status !== 206)) {
+    if (upstream && upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+    return fail(`SoundCloud stream HTTP ${upstream ? upstream.status : '??'}`, 502);
   }
   const headers = {
     'content-type': upstream.headers.get('content-type') || 'audio/mpeg',
@@ -433,11 +512,37 @@ async function handleScSeg(request, url) {
   const headers = { 'user-agent': UA, accept: '*/*' };
   const range = request.headers.get('range');
   if (range) headers.range = range;
-  let upstream;
-  try {
-    upstream = await fetchWithTimeout(target.href, { headers }, 20000);
-  } catch (e) {
-    return fail(`SoundCloud segment: ${e && e.message ? e.message : e}`, 502);
+  let upstream = null;
+  let lastErr = null;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      upstream = await fetchWithTimeout(target.href, { headers }, 20000);
+    } catch (e) {
+      lastErr = e;
+      upstream = null;
+      if (attempt === 0) {
+        await scDelay(120);
+        continue;
+      }
+      break;
+    }
+    if (upstream.status === 200 || upstream.status === 206) break;
+    const retryable =
+      upstream.status === 403 ||
+      upstream.status === 404 ||
+      upstream.status === 410 ||
+      upstream.status === 429 ||
+      upstream.status >= 500;
+    if (attempt === 0 && retryable) {
+      if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
+      upstream = null;
+      await scDelay(120);
+      continue;
+    }
+    break;
+  }
+  if (!upstream) {
+    return fail(`SoundCloud segment: ${lastErr && lastErr.message ? lastErr.message : 'нет ответа'}`, 502);
   }
   if (upstream.status !== 200 && upstream.status !== 206) {
     if (upstream.body && upstream.body.cancel) upstream.body.cancel().catch(() => {});
@@ -1247,9 +1352,10 @@ async function ytResolveAudioHtml(videoId, excluded = new Set(), session = null)
 // handlers. Hosts with a working latest_version endpoint take that single
 // request fast path first and fall back to the API format list.
 const YT_INVIDIOUS_HOSTS = [
-  { base: 'https://invidious.darkness.services', latest: false },
   { base: 'https://invi.susurrando.com', latest: true },
   { base: 'https://y.com.sb', latest: true },
+  { base: 'https://yt.chocolatemoo53.com', latest: true },
+  { base: 'https://invidious.darkness.services', latest: false },
 ];
 const YT_INVIDIOUS_API_TIMEOUT_MS = 3000;
 const YT_INVIDIOUS_PROBE_TIMEOUT_MS = 3500;
@@ -2232,6 +2338,13 @@ function ytParseSidx(bytes, sidx) {
 async function ytFetchFirstBytes(id, end, ctx = null) {
   const excluded = new Set();
   const skipped = new Set();
+  let lastErr = null;
+  const skipEntry = (entry) => {
+    excluded.add(entry.url);
+    if (entry.profile === 'INVIDIOUS' && entry.host) skipped.add('INVIDIOUS:' + entry.host);
+    else if (entry.profile) skipped.add(entry.profile);
+    ytAudioCache.delete(id);
+  };
   for (let attempt = 0; attempt < 4; attempt++) {
     const entry = await ytResolveAudio(id, { excludeUrls: excluded, skipProfiles: skipped, ctx });
     if (entry.firstBytes && entry.firstBytes.length > end) {
@@ -2246,9 +2359,25 @@ async function ytFetchFirstBytes(id, end, ctx = null) {
       headers.referer = 'https://www.youtube.com/';
       headers.origin = 'https://www.youtube.com';
     }
-    const res = await fetchWithTimeout(entry.url, { method: 'GET', headers }, 20000);
+    let res;
+    try {
+      res = await fetchWithTimeout(entry.url, { method: 'GET', headers }, 20000);
+    } catch (e) {
+      // A reset/TLS blip on one googlevideo URL or Invidious host must rotate
+      // to the next resolved source, not abort the whole HLS playlist.
+      lastErr = e;
+      skipEntry(entry);
+      continue;
+    }
     if (res.status === 200 || res.status === 206) {
-      let bytes = new Uint8Array(await res.arrayBuffer());
+      let bytes;
+      try {
+        bytes = new Uint8Array(await res.arrayBuffer());
+      } catch (e) {
+        lastErr = e;
+        skipEntry(entry);
+        continue;
+      }
       if (bytes.length > end + 1) bytes = bytes.slice(0, end + 1);
       return { entry, bytes };
     }
@@ -2260,14 +2389,12 @@ async function ytFetchFirstBytes(id, end, ctx = null) {
       res.status === 429 ||
       res.status >= 500
     ) {
-      excluded.add(entry.url);
-      if (entry.profile === 'INVIDIOUS' && entry.host) skipped.add('INVIDIOUS:' + entry.host);
-      else if (entry.profile) skipped.add(entry.profile);
-      ytAudioCache.delete(id);
+      skipEntry(entry);
       continue;
     }
     throw new Error(`YouTube HLS: исходный поток HTTP ${res.status}`);
   }
+  if (lastErr && lastErr.message) throw lastErr;
   throw new Error('YouTube HLS: не удалось открыть аудиопоток');
 }
 
@@ -2303,7 +2430,9 @@ async function handleYtHls(request, url, ctx = null) {
     totalDuration += ref.duration;
   }
   if (!(totalDuration > 0)) return fail('YouTube HLS: нулевая длительность', 502);
-  const origin = url.origin;
+  const origin = (
+    ctx && typeof ctx.baseUrl === 'string' && ctx.baseUrl ? ctx.baseUrl : url.origin
+  ).replace(/\/+$/, '');
   const streamUri = `${origin}/yt/stream?id=${encodeURIComponent(id)}`;
   const initUri = `${origin}/yt/hls-init?id=${encodeURIComponent(id)}&n=${initEnd}`;
   const lines = [
@@ -2364,10 +2493,13 @@ export async function handle(request, env = {}, ctx = null) {
   }
   try {
     if (url.pathname === '/health') return json({ ok: true, ts: Date.now() });
+    const origin = (
+      ctx && typeof ctx.baseUrl === 'string' && ctx.baseUrl ? ctx.baseUrl : url.origin
+    ).replace(/\/+$/, '');
     if (url.pathname === '/sc/search') return await handleScSearch(url, env);
-    if (url.pathname === '/sc/stream') return await handleScStream(url, env, url.origin);
+    if (url.pathname === '/sc/stream') return await handleScStream(url, env, origin);
     if (url.pathname === '/sc/hls' || url.pathname === '/sc/hls.m3u8')
-      return await handleScHls(request, url, env, url.origin);
+      return await handleScHls(request, url, env, origin);
     if (url.pathname === '/sc/audio') return await handleScAudio(request, url, env);
     if (url.pathname === '/sc/seg') return await handleScSeg(request, url);
     if (url.pathname === '/ym/device' && request.method === 'POST') return await handleYmDevice();

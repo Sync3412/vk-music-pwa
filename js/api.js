@@ -4,7 +4,12 @@ import { PROXY_URL, PROXY_URLS } from './config.js';
 // extract (YouTube bot-checks datacenter egress). The public Invidious API
 // answers from the listener's own network and returns a native audio URL, so
 // playback stays in the HTMLAudioElement and continues in the background on iOS.
-const YT_ALT_HOST = 'https://y.com.sb';
+const YT_ALT_HOSTS = [
+  'https://y.com.sb',
+  'https://invi.susurrando.com',
+  'https://yt.chocolatemoo53.com',
+];
+const YT_ALT_HOST = YT_ALT_HOSTS[0];
 const YT_HLS_HOST = 'https://yt.chocolatemoo53.com';
 const YT_ALT_TIMEOUT_MS = 6000;
 const YT_HLS_TIMEOUT_MS = 8000;
@@ -123,7 +128,10 @@ async function parseResponse(res, { allowError = false } = {}) {
       `HTTP ${res.status}`;
     const err = new Error(typeof msg === 'string' ? msg : JSON.stringify(msg));
     err.status = res.status;
-    if (res.status >= 500) err.retryable = true;
+    // A JSON error body is the proxy speaking (e.g. SoundCloud track not found);
+    // a non-JSON 403/404/408/429 is usually an asset host or an edge page and
+    // must not abort the candidate walk. 5xx is always worth trying elsewhere.
+    if (res.status >= 500 || !data) err.retryable = true;
     throw err;
   }
   if (data && data.error && !allowError) {
@@ -166,7 +174,7 @@ export class Api {
     this.vkCookies = cookies && cookies.p && cookies.remixsid ? { ...cookies } : null;
   }
 
-  /** Candidate proxy bases in preference order (configured, same-origin, defaults). */
+  /** Candidate proxy bases in preference order (configured, defaults, same-origin, dev). */
   candidates() {
     const list = [];
     const add = (value) => {
@@ -174,8 +182,11 @@ export class Api {
       if (base && !list.includes(base)) list.push(base);
     };
     add(this.getConfiguredProxy());
-    // When the app is served by the combined Worker, its own origin is a proxy
-    // too; the /health race below only selects it if it actually answers.
+    for (const url of PROXY_URLS) add(url);
+    add(PROXY_URL);
+    // Combined Worker/Pages deployments answer on the app's own origin. Put it
+    // after the known proxies so a static host (GitHub Pages, asset Worker)
+    // never wins a request race with a 404 HTML page.
     if (
       typeof location !== 'undefined' &&
       location &&
@@ -184,8 +195,6 @@ export class Api {
     ) {
       add(location.origin);
     }
-    for (const url of PROXY_URLS) add(url);
-    add(PROXY_URL);
     add('./api');
     return list;
   }
@@ -294,9 +303,9 @@ export class Api {
     let lastError = null;
     for (let i = 0; i < bases.length; i++) {
       const base = bases[i];
-      // Walking multiple candidates before a winner is known: keep each
-      // attempt bounded so a blocked domain does not stall a search for 20 s.
-      const attemptTimeout = bases.length > 1 && !this.activeBase ? Math.min(timeoutMs, 6000) : timeoutMs;
+      // Keep every candidate attempt bounded: a blackholed active proxy must
+      // not hold a request for 20 s before the backup gets a chance.
+      const attemptTimeout = bases.length > 1 ? Math.min(timeoutMs, 6000) : timeoutMs;
       try {
         const data = await this._requestBase(base, path, {
           method,
@@ -392,55 +401,75 @@ export class Api {
     const q = String(query || '').trim();
     if (q.length < 2) return [];
     const lim = Math.min(50, Math.max(1, Number(limit) || 20));
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), YT_ALT_TIMEOUT_MS) : null;
-    try {
-      let res;
+    const searchHost = async (host) => {
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), YT_ALT_TIMEOUT_MS) : null;
       try {
-        res = await fetch(
-          `${YT_ALT_HOST}/api/v1/search?q=${encodeURIComponent(q)}&type=video&local=true`,
-          { method: 'GET', cache: 'no-store', signal: controller ? controller.signal : undefined }
-        );
-      } catch (e) {
-        throw new Error(
-          e && e.name === 'AbortError'
-            ? `таймаут ${Math.round(YT_ALT_TIMEOUT_MS / 1000)} с`
-            : `сеть недоступна (${e && e.message ? e.message : e})`
-        );
+        let res;
+        try {
+          res = await fetch(
+            `${host}/api/v1/search?q=${encodeURIComponent(q)}&type=video&local=true`,
+            { method: 'GET', cache: 'no-store', signal: controller ? controller.signal : undefined }
+          );
+        } catch (e) {
+          throw new Error(
+            e && e.name === 'AbortError'
+              ? `таймаут ${Math.round(YT_ALT_TIMEOUT_MS / 1000)} с`
+              : `сеть недоступна (${e && e.message ? e.message : e})`
+          );
+        }
+        if (!res.ok) {
+          if (res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => {});
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = await res.json().catch(() => null);
+        if (!Array.isArray(data)) throw new Error('некорректный ответ');
+        const out = [];
+        const seen = new Set();
+        for (const item of data) {
+          if (!item || typeof item !== 'object') continue;
+          if (item.type && item.type !== 'video') continue;
+          const id = String(item.videoId || '').trim();
+          if (!/^[A-Za-z0-9_-]{6,20}$/.test(id) || seen.has(id)) continue;
+          const title = String(item.title || '').trim();
+          if (!title) continue;
+          seen.add(id);
+          const thumbs = Array.isArray(item.videoThumbnails) ? item.videoThumbnails : [];
+          const lastThumb = thumbs.length ? thumbs[thumbs.length - 1] : null;
+          const cover = (
+            lastThumb && lastThumb.url ? String(lastThumb.url) : `https://i.ytimg.com/vi/${id}/hqdefault.jpg`
+          ).replace(/^http:\/\//, 'https://');
+          out.push({
+            provider: 'youtube',
+            providerId: id,
+            title,
+            artist: String(item.author || 'YouTube'),
+            durationSec: Number(item.lengthSeconds) || 0,
+            cover,
+            permalink: `https://www.youtube.com/watch?v=${id}`,
+            streamable: true,
+          });
+          if (out.length >= lim) break;
+        }
+        if (!out.length) {
+          // A 200 with an empty list can be an instance-side breakage (or a
+          // silent login wall). Let Promise.any keep racing so a slower mirror
+          // with real results wins; only a unanimous empty answer means "none".
+          const emptyErr = new Error('пустой список');
+          emptyErr.empty = true;
+          throw emptyErr;
+        }
+        return out;
+      } finally {
+        if (timer) clearTimeout(timer);
       }
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json().catch(() => null);
-      if (!Array.isArray(data)) throw new Error('некорректный ответ');
-      const out = [];
-      const seen = new Set();
-      for (const item of data) {
-        if (!item || typeof item !== 'object') continue;
-        if (item.type && item.type !== 'video') continue;
-        const id = String(item.videoId || '').trim();
-        if (!/^[A-Za-z0-9_-]{6,20}$/.test(id) || seen.has(id)) continue;
-        const title = String(item.title || '').trim();
-        if (!title) continue;
-        seen.add(id);
-        const thumbs = Array.isArray(item.videoThumbnails) ? item.videoThumbnails : [];
-        const lastThumb = thumbs.length ? thumbs[thumbs.length - 1] : null;
-        const cover = (
-          lastThumb && lastThumb.url ? String(lastThumb.url) : `https://i.ytimg.com/vi/${id}/hqdefault.jpg`
-        ).replace(/^http:\/\//, 'https://');
-        out.push({
-          provider: 'youtube',
-          providerId: id,
-          title,
-          artist: String(item.author || 'YouTube'),
-          durationSec: Number(item.lengthSeconds) || 0,
-          cover,
-          permalink: `https://www.youtube.com/watch?v=${id}`,
-          streamable: true,
-        });
-        if (out.length >= lim) break;
-      }
-      return out;
-    } finally {
-      if (timer) clearTimeout(timer);
+    };
+    try {
+      return await Promise.any(YT_ALT_HOSTS.map((host) => searchHost(host)));
+    } catch (agg) {
+      const errors = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
+      if (errors.length && errors.every((e) => e && e.empty)) return [];
+      throw errors.find((e) => !(e && e.empty)) || errors[0] || new Error('YouTube (поиск): недоступен');
     }
   }
 
@@ -467,7 +496,7 @@ export class Api {
       protocol: 'hls',
       mimeType: 'application/vnd.apple.mpegurl',
       alt: 'proxy-hls',
-      ytKind: 'hls',
+      ytKind: 'proxy-hls',
     };
   }
 
@@ -495,7 +524,7 @@ export class Api {
       protocol: 'hls',
       mimeType: 'application/vnd.apple.mpegurl',
       alt: 'proxy-hls',
-      ytKind: 'hls',
+      ytKind: 'proxy-hls',
     }));
   }
 
@@ -575,7 +604,7 @@ export class Api {
           protocol: 'hls',
           mimeType: 'application/vnd.apple.mpegurl',
           alt: 'invidious',
-          ytKind: 'hls',
+          ytKind: 'alt-hls',
         };
       } catch (e) {
         const fastFail = Date.now() - startedAt < 2500;
@@ -606,83 +635,105 @@ export class Api {
    * MediaError and advances the resolver to the next native candidate.
    */
   ytAltDirect(videoId) {
+    const list = this.ytAltDirectCandidates(videoId);
+    return list[0];
+  }
+
+  /**
+   * Every public Invidious endpoint that can serve latest_version directly
+   * from the listener's IP. Mobile networks block hosts independently, so the
+   * resolver probes the set in parallel instead of betting on a single domain.
+   */
+  ytAltDirectCandidates(videoId) {
     const id = String(videoId || '').trim();
     if (!/^[A-Za-z0-9_-]{6,20}$/.test(id)) throw new Error('некорректный YouTube id');
-    return {
-      url: `${YT_ALT_HOST}/latest_version?id=${encodeURIComponent(id)}&itag=140&local=true`,
+    return YT_ALT_HOSTS.map((host) => ({
+      url: `${host}/latest_version?id=${encodeURIComponent(id)}&itag=140&local=true`,
       protocol: 'http',
       mimeType: 'audio/mp4; codecs="mp4a.40.2"',
       alt: 'invidious',
       ytKind: 'direct',
-    };
+      stallMs: 4500,
+    }));
   }
 
   async ytAltStream(videoId) {
     const id = String(videoId || '').trim();
     if (!/^[A-Za-z0-9_-]{6,20}$/.test(id)) throw new Error('некорректный YouTube id');
-    // The public Invidious API is occasionally flaky (500 / empty formats) but
-    // usually answers in ~1.5 s; a fast failure is retried once, a timeout is
-    // already expensive enough to return to the resolver.
-    for (let attempt = 0; attempt < 2; attempt++) {
-      const startedAt = Date.now();
-      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-      let timer = null;
-      if (controller) timer = setTimeout(() => controller.abort(), YT_ALT_TIMEOUT_MS);
-      try {
-        let res;
+    const fromHost = async (host) => {
+      // The public Invidious API is occasionally flaky (500 / empty formats) but
+      // usually answers in ~1.5 s; a fast failure is retried once, a timeout is
+      // already expensive enough to move to the next mirror.
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const startedAt = Date.now();
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        let timer = null;
+        if (controller) timer = setTimeout(() => controller.abort(), YT_ALT_TIMEOUT_MS);
         try {
-          res = await fetch(
-            `${YT_ALT_HOST}/api/v1/videos/${encodeURIComponent(id)}?fields=title,author,lengthSeconds,adaptiveFormats&local=true`,
-            { method: 'GET', cache: 'no-store', signal: controller ? controller.signal : undefined }
+          let res;
+          try {
+            res = await fetch(
+              `${host}/api/v1/videos/${encodeURIComponent(id)}?fields=title,author,lengthSeconds,adaptiveFormats&local=true`,
+              { method: 'GET', cache: 'no-store', signal: controller ? controller.signal : undefined }
+            );
+          } catch (e) {
+            const err =
+              e && e.name === 'AbortError'
+                ? new Error(`YouTube (резерв): таймаут ${Math.round(YT_ALT_TIMEOUT_MS / 1000)} с`)
+                : new Error(`YouTube (резерв): сеть недоступна (${e && e.message ? e.message : e})`);
+            err.retryable = true;
+            throw err;
+          }
+          if (!res.ok) throw new Error(`YouTube (резерв): HTTP ${res.status}`);
+          const data = await res.json().catch(() => null);
+          if (!data || typeof data !== 'object') throw new Error('YouTube (резерв): некорректный ответ');
+          if (data.error) throw new Error(`YouTube (резерв): ${typeof data.error === 'string' ? data.error : 'ошибка'}`);
+          const formats = Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : [];
+          const audio = formats.filter(
+            (f) =>
+              f &&
+              typeof f.url === 'string' &&
+              /^https:\/\//i.test(f.url) &&
+              String(f.type || '').startsWith('audio/')
           );
+          if (!audio.length) throw new Error('YouTube (резерв): нет аудио-потока');
+          const rank = (f) => {
+            const type = String(f.type || '').toLowerCase();
+            // AAC (audio/mp4) plays natively on iOS Safari and keeps playing in
+            // the background; WebM/Opus is only a fallback for other browsers.
+            let value = type.startsWith('audio/mp4') ? 100 : 0;
+            if (type.includes('mp4a.40.2')) value += 20;
+            return value + Math.min(59, Math.round((Number(f.bitrate) || 0) / 2000));
+          };
+          audio.sort((a, b) => rank(b) - rank(a));
+          const best = audio[0];
+          return {
+            url: String(best.url),
+            protocol: 'http',
+            mimeType: String(best.type || 'audio/mp4'),
+            alt: 'invidious',
+          };
         } catch (e) {
-          const err =
-            e && e.name === 'AbortError'
-              ? new Error(`YouTube (резерв): таймаут ${Math.round(YT_ALT_TIMEOUT_MS / 1000)} с`)
-              : new Error(`YouTube (резерв): сеть недоступна (${e && e.message ? e.message : e})`);
-          err.retryable = true;
-          throw err;
+          const fastFail = Date.now() - startedAt < 2500;
+          if (attempt === 0 && fastFail && e && e.name !== 'AbortError' && !/таймаут/.test(String(e.message || ''))) {
+            continue;
+          }
+          throw e;
+        } finally {
+          if (timer) clearTimeout(timer);
         }
-        if (!res.ok) throw new Error(`YouTube (резерв): HTTP ${res.status}`);
-        const data = await res.json().catch(() => null);
-        if (!data || typeof data !== 'object') throw new Error('YouTube (резерв): некорректный ответ');
-        if (data.error) throw new Error(`YouTube (резерв): ${typeof data.error === 'string' ? data.error : 'ошибка'}`);
-        const formats = Array.isArray(data.adaptiveFormats) ? data.adaptiveFormats : [];
-        const audio = formats.filter(
-          (f) =>
-            f &&
-            typeof f.url === 'string' &&
-            /^https:\/\//i.test(f.url) &&
-            String(f.type || '').startsWith('audio/')
-        );
-        if (!audio.length) throw new Error('YouTube (резерв): нет аудио-потока');
-        const rank = (f) => {
-          const type = String(f.type || '').toLowerCase();
-          // AAC (audio/mp4) plays natively on iOS Safari and keeps playing in
-          // the background; WebM/Opus is only a fallback for other browsers.
-          let value = type.startsWith('audio/mp4') ? 100 : 0;
-          if (type.includes('mp4a.40.2')) value += 20;
-          return value + Math.min(59, Math.round((Number(f.bitrate) || 0) / 2000));
-        };
-        audio.sort((a, b) => rank(b) - rank(a));
-        const best = audio[0];
-        return {
-          url: String(best.url),
-          protocol: 'http',
-          mimeType: String(best.type || 'audio/mp4'),
-          alt: 'invidious',
-        };
+      }
+      throw new Error('YouTube (резерв): недоступен');
+    };
+    let last = null;
+    for (const host of YT_ALT_HOSTS) {
+      try {
+        return await fromHost(host);
       } catch (e) {
-        const fastFail = Date.now() - startedAt < 2500;
-        if (attempt === 0 && fastFail && e && e.name !== 'AbortError' && !/таймаут/.test(String(e.message || ''))) {
-          continue;
-        }
-        throw e;
-      } finally {
-        if (timer) clearTimeout(timer);
+        last = e;
       }
     }
-    throw new Error('YouTube (резерв): недоступен');
+    throw last || new Error('YouTube (резерв): недоступен');
   }
 
   async ymDevice() {
