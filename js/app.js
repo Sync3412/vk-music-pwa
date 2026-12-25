@@ -10,6 +10,7 @@ import { trackBadges, badgeText, providerLabel } from './source.js';
 import * as Yandex from './yandex.js';
 import * as Vk from './vk.js';
 import { buildFilename, extensionForMime, formatBytes, progressLabel } from './download.js';
+import * as Offline from './offline.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) =>
@@ -219,6 +220,10 @@ let currentStreamYtKind = '';
 let currentStreamScore = 0;
 let currentStreamMatchTitle = '';
 let downloadJob = null;
+let offlineTracks = new Map(); // trackId -> meta (IndexedDB, loaded on init)
+const offlineUrls = new Map(); // trackId -> { url, mime, size }
+const offlineBypass = new Set(); // tracks whose local blob failed and should resolve online
+let offlineLoaded = false;
 let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, resolveTries: 0, triedFallback: false, embedFailed: false, active: false, ytSkipped: [] };
 let searchSeq = 0;
 let searchDebounce = null;
@@ -342,6 +347,7 @@ function rowSourceBadges(track) {
     sourceMap: state.sourceMap,
     sourcePrefs: state.sourcePrefs,
     liveProvider: isCurrent ? currentStreamProvider : '',
+    offline: isDownloaded(track.id),
   });
 }
 
@@ -354,6 +360,7 @@ function nowPlayingSourceBadges(track) {
     score: isCurrent ? currentStreamScore : 0,
     matchTitle: isCurrent ? currentStreamMatchTitle : '',
     nowPlaying: true,
+    offline: isDownloaded(track.id),
   });
 }
 
@@ -452,15 +459,200 @@ function updateNowPlayingUI() {
   refreshRowBadges();
 }
 
+function isDownloaded(id) {
+  return !!id && offlineTracks.has(String(id));
+}
+
+function offlineTrackList() {
+  return Offline.sortDownloadMetas([...offlineTracks.values()])
+    .map((m) => m.track)
+    .filter((t) => t && t.id);
+}
+
+function invalidateOfflineUrl(id) {
+  const key = String(id || '');
+  const entry = offlineUrls.get(key);
+  if (entry) {
+    try {
+      URL.revokeObjectURL(entry.url);
+    } catch {
+      // ignore
+    }
+    offlineUrls.delete(key);
+  }
+}
+
+async function getOfflineStream(track) {
+  const key = String((track && track.id) || '');
+  if (!key) return null;
+  const meta = offlineTracks.get(key);
+  if (!meta) return null;
+  let entry = offlineUrls.get(key);
+  if (!entry) {
+    let blob = null;
+    try {
+      blob = await Offline.getDownloadBlob(key);
+    } catch (e) {
+      trace('offline', 'blob-error', { id: key, error: e && e.message ? e.message : String(e) });
+    }
+    if (!blob) {
+      offlineTracks.delete(key);
+      trace('offline', 'missing-blob', { id: key });
+      return null;
+    }
+    const url = URL.createObjectURL(blob);
+    entry = { url, mime: meta.mime || blob.type || '', size: blob.size || meta.size || 0 };
+    offlineUrls.set(key, entry);
+  }
+  return {
+    url: entry.url,
+    provider: 'offline',
+    providerId: key,
+    score: 1,
+    matchTitle: '',
+    embed: false,
+    protocol: 'local',
+    offline: true,
+    filename: meta.filename || '',
+    mime: entry.mime,
+    size: entry.size,
+  };
+}
+
+async function loadOfflineLibrary() {
+  try {
+    if (Offline.offlineSupported()) {
+      const list = await Offline.listDownloads();
+      offlineTracks = new Map(list.map((m) => [String(m.id), m]));
+      trace('offline', 'loaded', { count: offlineTracks.size });
+    }
+  } catch (e) {
+    trace('offline', 'load-failed', { error: e && e.message ? e.message : String(e) });
+  }
+  offlineLoaded = true;
+  renderDownloads();
+  refreshRowBadges();
+  if (currentTrack) updateNowPlayingUI();
+}
+
+function renderDownloads() {
+  const root = $('downloadsRoot');
+  if (!root) return;
+  const metas = Offline.sortDownloadMetas([...offlineTracks.values()]);
+  const tracks = metas.map((m) => m.track).filter((t) => t && t.id);
+  if (!tracks.length) {
+    root.innerHTML =
+      '<div class="section-title">Скачанные</div>' +
+      `<div class="empty">${offlineLoaded ? 'Пока пусто.' : 'Загрузка…'}<br>Открой трек, нажми «⬇ Скачать» — он сохранится в приложение и будет играть здесь без интернета.</div>`;
+    return;
+  }
+  const total = Offline.downloadsTotalSize(metas);
+  const rows = tracks
+    .map((t, i) => rowHtml(t, i, { deletable: true, exportable: true }))
+    .join('');
+  root.innerHTML = `
+    <div class="section-head">
+      <div>
+        <div class="section-title">Скачанные</div>
+        <div class="section-sub">${tracks.length} ${tracks.length === 1 ? 'трек' : tracks.length < 5 ? 'трека' : 'треков'} · ${formatBytes(total)} · играют офлайн</div>
+      </div>
+      <button class="btn primary" data-act="downloadsPlayAll">\u25B6 Играть всё</button>
+    </div>
+    <div class="list" id="downloadsList">${rows}</div>`;
+  highlightCurrent();
+}
+
+function playDownloadsAt(idx) {
+  const tracks = offlineTrackList();
+  if (!tracks[idx]) return;
+  queue = { tracks: tracks.slice(), index: idx, kind: 'offline', playlistId: '_offline' };
+  playQueue(idx, { userGesture: true });
+}
+
+async function removeDownloadedTrack(track) {
+  if (!track || !track.id) return;
+  const id = String(track.id);
+  const label = track.artist ? `${track.artist} — ${track.title || 'Без названия'}` : track.title || 'Без названия';
+  if (!window.confirm(`Удалить скачанный трек «${label}» с устройства?`)) return;
+  try {
+    await Offline.deleteDownload(id);
+  } catch (e) {
+    toast(`Не удалось удалить: ${e && e.message ? e.message : e}`, 3000);
+    return;
+  }
+  offlineTracks.delete(id);
+  offlineBypass.delete(id);
+  prefetchDrop(id);
+  const wasCurrent = !!currentTrack && currentTrack.id === id;
+  if (wasCurrent) {
+    playToken++;
+    loading = false;
+    streamLoaded = false;
+    currentStreamProvider = '';
+    currentStreamProviderId = '';
+    currentStreamEmbed = false;
+    currentStreamYtKind = '';
+    currentStreamScore = 0;
+    currentStreamMatchTitle = '';
+    currentTrack = null;
+    player.stop();
+    player.setMediaSession(null, false);
+    $('pTitle').textContent = 'Ничего не играет';
+    $('pArtist').textContent = 'Выбери трек';
+    syncPlayBtn();
+    if (queue.kind === 'offline') queue = { tracks: [], index: -1, kind: 'search' };
+  }
+  invalidateOfflineUrl(id);
+  if (queue.kind === 'offline' && !wasCurrent) {
+    const qi = queue.tracks.findIndex((t) => t && String(t.id) === id);
+    if (qi >= 0) {
+      queue.tracks.splice(qi, 1);
+      if (qi < queue.index) queue.index--;
+      if (queue.index >= queue.tracks.length) queue.index = queue.tracks.length - 1;
+      if (!queue.tracks.length) queue = { tracks: [], index: -1, kind: 'search' };
+    }
+  }
+  renderDownloads();
+  refreshRowBadges();
+  highlightCurrent();
+  if (currentTrack) updateNowPlayingUI();
+  toast('Удалено с устройства', 1800);
+  trace('offline', 'deleted', { track: id });
+}
+
+async function exportDownloadedTrack(track) {
+  if (!track || !track.id) return;
+  const id = String(track.id);
+  const meta = offlineTracks.get(id) || {};
+  try {
+    const blob = await Offline.getDownloadBlob(id);
+    if (!blob) throw new Error('файл не найден в хранилище');
+    const mime = meta.mime || blob.type || '';
+    const filename = meta.filename || buildFilename(track, extensionForMime(mime, meta.provider));
+    const saved = await saveBlobFile(blob, filename, `${track.artist || ''} — ${track.title || 'трек'}`);
+    if (saved === 'cancelled') toast('Сохранение отменено', 1400);
+    else toast(`Файл сохранён: ${filename}`, 2400);
+  } catch (e) {
+    toast(`Не удалось сохранить файл: ${e && e.message ? e.message : e}`, 3200);
+  }
+}
+
 function renderDownloadButton() {
   const btn = $('npDownload');
   if (!btn) return;
   const job = downloadJob && currentTrack && downloadJob.trackId === currentTrack.id ? downloadJob : null;
   if (!job) {
+    if (currentTrack && isDownloaded(currentTrack.id)) {
+      btn.textContent = '\u2713 Скачано';
+      btn.classList.add('on');
+      btn.setAttribute('aria-busy', 'false');
+      btn.title = 'Трек сохранён в приложении — вкладка «Скачанные»';
+      return;
+    }
     btn.textContent = '\u2B07 Скачать';
     btn.classList.remove('on');
     btn.setAttribute('aria-busy', 'false');
-    btn.title = 'Сохранить трек файлом (MP3/M4A)';
+    btn.title = 'Сохранить трек в приложение (MP3/M4A)';
     return;
   }
   btn.classList.add('on');
@@ -555,6 +747,10 @@ async function downloadCurrentTrack() {
     return;
   }
   const track = currentTrack;
+  if (!downloadJob && isDownloaded(track.id)) {
+    toast('Трек уже скачан — он во вкладке «Скачанные»', 2200);
+    return;
+  }
   if (downloadJob) {
     if (downloadJob.trackId === track.id) {
       const job = downloadJob;
@@ -624,19 +820,48 @@ async function downloadCurrentTrack() {
     const filename = buildFilename(track, ext);
     job.phase = 'save';
     renderDownloadButton();
-    const saved = await saveBlobFile(blob, filename, `${track.artist || ''} — ${track.title || 'трек'}`);
-    if (saved === 'cancelled') {
-      toast('Скачивание отменено', 1400);
-      trace('download', 'cancel', { track: track.id });
-    } else {
-      toast(`Сохранено: ${filename} (${formatBytes(blob.size)})`, 3400);
+    let stored = false;
+    try {
+      if (!Offline.offlineSupported()) throw new Error('IndexedDB недоступен');
+      const meta = Offline.buildOfflineMeta(track, {
+        filename,
+        mime: blob.type,
+        size: blob.size,
+        provider: target.provider,
+        downloadedAt: Date.now(),
+      });
+      await Offline.putDownload(meta, blob);
+      offlineTracks.set(meta.id, meta);
+      offlineBypass.delete(meta.id);
+      invalidateOfflineUrl(meta.id);
+      prefetchDrop(meta.id);
+      stored = true;
+      toast(`Скачано: ${filename} (${formatBytes(blob.size)})`, 3400);
       trace('download', 'done', {
         track: track.id,
         provider: target.provider,
         filename,
         bytes: blob.size,
-        mime: mime.split(';')[0].trim(),
+        mime: blob.type,
+        stored: 'indexeddb',
       });
+    } catch (storeError) {
+      const reason =
+        storeError && storeError.name === 'QuotaExceededError'
+          ? 'мало места в хранилище'
+          : (storeError && storeError.message) || String(storeError);
+      trace('download', 'store-failed', { track: track.id, error: reason });
+      const saved = await saveBlobFile(blob, filename, `${track.artist || ''} — ${track.title || 'трек'}`);
+      if (saved === 'cancelled') {
+        toast('Скачивание отменено', 1400);
+      } else {
+        toast(`В приложение не сохранилось (${reason}) — сохранено в Файлы: ${filename}`, 3800);
+      }
+    }
+    if (stored) {
+      renderDownloads();
+      refreshRowBadges();
+      if (currentTrack) updateNowPlayingUI();
     }
   } catch (e) {
     if (job.cancelled || (e && e.name === 'AbortError')) {
@@ -756,6 +981,18 @@ async function getStream(track, { skip = [] } = {}) {
     preferred: preferredSource || 'auto',
     skip: skip && skip.length ? skip : undefined,
   });
+  if (!offlineBypass.has(String(track.id)) && isDownloaded(track.id)) {
+    const local = await getOfflineStream(track);
+    if (local) {
+      trace('resolve', 'offline', {
+        id: track.id,
+        mime: local.mime,
+        size: local.size,
+        ms: Date.now() - startedAt,
+      });
+      return local;
+    }
+  }
   // YouTube direct extraction from the Cloudflare proxy is usually bot-checked
   // and takes several seconds to fail; do not stall the embed fallback on it.
   const probe = async (stream) => {
@@ -1011,6 +1248,23 @@ function handlePlaybackError(err) {
     resolveTries: playbackRetry.resolveTries,
   });
   if (currentStreamEmbed) playbackRetry.embedFailed = true;
+  if (currentStreamProvider === 'offline') {
+    // The local Blob failed to decode or its URL was revoked: fall back to the
+    // network once instead of retrying the same broken bytes.
+    const id = String(track.id);
+    if (!offlineBypass.has(id)) {
+      offlineBypass.add(id);
+      invalidateOfflineUrl(id);
+      retryPlayback(track, playToken, {
+        skip: [],
+        delayMs: 80,
+        message: 'Локальный файл не открылся — пробую из сети…',
+      });
+      return;
+    }
+    failPlayback(errMsg);
+    return;
+  }
   // A native YouTube stream that failed in the element (after the resolver)
   // is not the end of YouTube: the HLS rendition (iOS), direct URL, Invidious
   // API pick and proxy stream are tried in turn before the real track is
@@ -2172,9 +2426,12 @@ function coverHtml(cover, cls = '') {
   return `<div class="cover ${cls}">\u266A</div>`;
 }
 
-function rowHtml(track, idx, { current = false, durationSec = null, cover = null, deletable = false, dislike = false } = {}) {
+function rowHtml(track, idx, { current = false, durationSec = null, cover = null, deletable = false, dislike = false, exportable = false } = {}) {
   const dur = durationSec !== null ? durationSec : (track.durationMs || 0) / 1000;
   const fav = Store.isFavorite(state, track.id);
+  const exportBtn = exportable
+    ? `<button class="icon-btn" data-act="export" data-idx="${idx}" aria-label="Сохранить в Файлы" title="Сохранить в Файлы"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4h2v9.2l3.3-3.3 1.4 1.4-5.7 5.7-5.7-5.7 1.4-1.4L11 13.2V4zm-6 14h14v2H5v-2z"/></svg></button>`
+    : '';
   const delBtn = deletable
     ? `<button class="icon-btn del" data-act="del" data-idx="${idx}" aria-label="Удалить трек" title="Удалить трек"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2zM6 9h12l-1 12H7L6 9zm4 2h1.5v8H10zm3 0h1.5v8H13z"/></svg></button>`
     : '';
@@ -2188,6 +2445,7 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
       <div class="t-sub"><span class="src-tags">${badgeHtml(rowSourceBadges(track))}</span><span class="t-artist">${esc(track.artist || '')}</span></div>
     </div>
     ${dur > 0 ? `<div class="t-dur">${fmtTime(dur)}</div>` : ''}
+    ${exportBtn}
     ${delBtn}
     ${dislikeBtn}
     <button class="icon-btn${fav ? ' fav' : ''}" data-act="fav" data-idx="${idx}" aria-label="В избранное">${fav ? '\u2665' : '\u2661'}</button>
@@ -2511,6 +2769,7 @@ function toggleFavTrack(track, { silent = false } = {}) {
   renderSearch();
   renderFavorites();
   renderCatalog();
+  renderDownloads();
   renderWave();
   if (queue.kind !== 'wave') buildWavePreview();
   else if (currentTrack) rebalanceWaveFuture();
@@ -2566,6 +2825,7 @@ function detachTrack(trackId) {
 function refreshLibraryViews() {
   renderFavorites();
   renderCatalog();
+  renderDownloads();
   if (queue.kind !== 'wave') buildWavePreview();
   renderWave();
   highlightCurrent();
@@ -3118,6 +3378,7 @@ function setTab(name) {
   if (name === 'catalog') renderCatalog();
   if (name === 'wave') renderWave();
   if (name === 'favorites') renderFavorites();
+  if (name === 'downloads') renderDownloads();
   if (name === 'settings') {
     checkHealth();
     renderLogs();
@@ -3206,6 +3467,39 @@ function wireEvents() {
     }
     playFavoritesAt(idx);
   });
+
+  // downloads
+  const downloadsRoot = $('downloadsRoot');
+  if (downloadsRoot) {
+    downloadsRoot.addEventListener('click', (e) => {
+      if (e.target.closest('[data-act="downloadsPlayAll"]')) {
+        if (offlineTrackList().length) playDownloadsAt(0);
+        return;
+      }
+      const exportBtn = e.target.closest('[data-act="export"]');
+      const delBtn = e.target.closest('[data-act="del"]');
+      const favBtn = e.target.closest('[data-act="fav"]');
+      const row = e.target.closest('.row-item');
+      if (!row) return;
+      const idx = Number(row.dataset.idx);
+      const tracks = offlineTrackList();
+      const track = tracks[idx];
+      if (!track) return;
+      if (exportBtn) {
+        exportDownloadedTrack(track);
+        return;
+      }
+      if (delBtn) {
+        removeDownloadedTrack(track);
+        return;
+      }
+      if (favBtn) {
+        toggleFavTrack(track);
+        return;
+      }
+      playDownloadsAt(idx);
+    });
+  }
 
   // catalog
   $('catalogRoot').addEventListener('click', (e) => {
@@ -3377,6 +3671,10 @@ function init() {
   syncPlayBtn();
   setTab('search');
   renderFavorites();
+  loadOfflineLibrary();
+  if (typeof navigator !== 'undefined' && navigator.storage && typeof navigator.storage.persist === 'function') {
+    navigator.storage.persist().catch(() => {});
+  }
   renderProxyFleet();
   checkHealth();
   api.startProxyWatch({ onUpdate: onProxyProbe });

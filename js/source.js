@@ -12,6 +12,8 @@ export function providerLabel(provider) {
       return 'VK';
     case 'yandex':
       return 'Яндекс';
+    case 'offline':
+      return 'Скачано';
     default:
       return '';
   }
@@ -27,6 +29,8 @@ export function providerKind(provider) {
       return 'vk';
     case 'yandex':
       return 'ym';
+    case 'offline':
+      return 'off';
     default:
       return '';
   }
@@ -47,9 +51,10 @@ function badge(provider, prefix = '') {
 
 export function trackBadges(
   track,
-  { sourceMap = {}, sourcePrefs = {}, liveProvider = '', score = 0, matchTitle = '', nowPlaying = false } = {}
+  { sourceMap = {}, sourcePrefs = {}, liveProvider = '', score = 0, matchTitle = '', nowPlaying = false, offline = false } = {}
 ) {
   if (!track) return [];
+  if (offline) return [badge('offline')];
   const online =
     (track.source === 'soundcloud' || track.source === 'youtube') &&
     !!String(track.sourceKey || track.providerId || '');
