@@ -15,6 +15,11 @@ const DEFAULTS = {
     proxy: '',
     volume: 1,
     waveMode: 'balanced', // familiar | balanced | fresh
+    waveLang: 'any', // any | ru | en | other
+    waveHideExplicit: false,
+    waveHideRemixes: false,
+    waveMaxDuration: false, // hide tracks longer than 10 minutes
+    waveSources: [], // [] = any; else subset of vk | yandex | soundcloud | youtube
     yandexToken: '',
     yandexRefresh: '',
     yandexUid: '',
@@ -90,7 +95,13 @@ export function loadState() {
       waveStats: parsed.waveStats && typeof parsed.waveStats === 'object' ? parsed.waveStats : {},
       wavePool: parsed.wavePool && typeof parsed.wavePool === 'object' ? parsed.wavePool : {},
       waveDisliked: Array.isArray(parsed.waveDisliked) ? parsed.waveDisliked.filter(Boolean).map(String) : [],
-      config: { ...base.config, ...(parsed.config || {}) },
+      config: {
+        ...base.config,
+        ...(parsed.config || {}),
+        waveSources: Array.isArray(parsed.config && parsed.config.waveSources)
+          ? parsed.config.waveSources.filter((s) => typeof s === 'string')
+          : [],
+      },
     };
     migrateLegacyOnline(state);
     return state;

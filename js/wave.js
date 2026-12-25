@@ -11,9 +11,110 @@
 //  - a novelty bonus for never-played tracks (tuned by the Знакомое/Новое mode).
 
 const MAX_WEIGHT = 60;
+const WAVE_FILTER_LANGS = new Set(['any', 'ru', 'en', 'other']);
+const WAVE_FILTER_SOURCES = new Set(['vk', 'yandex', 'soundcloud', 'youtube']);
+const REMIX_TITLE_RE = /\b(remix|rmx|mashup|slowed|sped\s*up|speed\s*up|nightcore|bass\s*boosted|8d(?:\s+audio)?|reverb|karaoke)\b/i;
 
 function clamp(n, lo, hi) {
   return Math.min(hi, Math.max(lo, n));
+}
+
+/** Script-based language guess: ru (Cyrillic), en (Latin), other (rest). */
+export function trackLanguage(track) {
+  const explicit = String(
+    (track && (track.language || track.lang || (track.metrics && (track.metrics.language || track.metrics.lang)))) || ''
+  )
+    .trim()
+    .toLowerCase();
+  if (explicit) {
+    const head = explicit.split(/[-_]/)[0];
+    if (head === 'ru' || head === 'rus' || head === 'russian' || head === 'рус' || head === 'русский') return 'ru';
+    if (head === 'en' || head === 'eng' || head === 'english' || head === 'англ' || head === 'английский') return 'en';
+    return 'other';
+  }
+  const countScript = (text) => {
+    const out = { cyrillic: 0, latin: 0, other: 0 };
+    for (const ch of String(text || '')) {
+      const cp = ch.codePointAt(0);
+      if (cp === undefined) continue;
+      if ((cp >= 0x0400 && cp <= 0x052f) || (cp >= 0x2de0 && cp <= 0x2dff) || (cp >= 0xa640 && cp <= 0xa69f)) out.cyrillic++;
+      else if ((cp >= 0x0041 && cp <= 0x005a) || (cp >= 0x0061 && cp <= 0x007a) || (cp >= 0x00c0 && cp <= 0x024f)) out.latin++;
+      else if (
+        (cp >= 0x0370 && cp <= 0x03ff) ||
+        (cp >= 0x0530 && cp <= 0x058f) ||
+        (cp >= 0x0590 && cp <= 0x05ff) ||
+        (cp >= 0x0600 && cp <= 0x06ff) ||
+        (cp >= 0x0900 && cp <= 0x097f) ||
+        (cp >= 0x0e00 && cp <= 0x0e7f) ||
+        (cp >= 0x10a0 && cp <= 0x10ff) ||
+        (cp >= 0x3040 && cp <= 0x30ff) ||
+        (cp >= 0x3400 && cp <= 0x4dbf) ||
+        (cp >= 0x4e00 && cp <= 0x9fff) ||
+        (cp >= 0xac00 && cp <= 0xd7af) ||
+        (cp >= 0x1100 && cp <= 0x11ff)
+      ) {
+        out.other++;
+      }
+    }
+    return out;
+  };
+  // Title carries the song's language; the artist name is often a Latin
+  // transliteration (YOASOBI, Scriptonite) and only breaks ties. Technical
+  // tags like "(Explicit)" or "(Remix)" are metadata, not song language.
+  const titleText = String((track && track.title) || '').replace(
+    /[([{][^)\]}]*(?:explicit|clean|remaster(?:ed)?|remix|rmx|cover|live|version|edit|mix|extended|radio|acoustic|instrumental|demo|bonus|deluxe|mono|stereo|slowed|sped\s*up|speed\s*up|nightcore|reverb|bass\s*boosted|official|video|audio|lyrics?|visualizer|hd|hq|4k)[^)\]}]*[)\]}]/gi,
+    ' '
+  );
+  const titleCounts = countScript(titleText);
+  const artistCounts = countScript(track && track.artist);
+  const cyrillic = titleCounts.cyrillic * 3 + artistCounts.cyrillic;
+  const latin = titleCounts.latin * 3 + artistCounts.latin;
+  const other = titleCounts.other * 3 + artistCounts.other;
+  const total = cyrillic + latin + other;
+  if (!total) return 'other';
+  if (cyrillic >= latin && cyrillic >= other) return 'ru';
+  if (latin >= other) return 'en';
+  return 'other';
+}
+
+export function normalizeWaveFilters(raw) {
+  const f = raw && typeof raw === 'object' ? raw : {};
+  const langRaw = String(f.language || f.lang || 'any').trim().toLowerCase();
+  const language = WAVE_FILTER_LANGS.has(langRaw) ? langRaw : 'any';
+  const rawSources = Array.isArray(f.sources) ? f.sources : [];
+  const sources = [...new Set(rawSources.map((s) => String(s || '').trim().toLowerCase()).filter((s) => WAVE_FILTER_SOURCES.has(s)))];
+  const maxRaw = Number(f.maxDurationMin);
+  const maxDurationMin = Number.isFinite(maxRaw) && maxRaw > 0 ? maxRaw : 0;
+  return {
+    language,
+    hideExplicit: !!f.hideExplicit,
+    hideRemixes: !!f.hideRemixes,
+    maxDurationMin,
+    sources,
+  };
+}
+
+function passesWaveFilters(track, filters) {
+  if (!track) return false;
+  if (filters.language !== 'any' && trackLanguage(track) !== filters.language) return false;
+  if (filters.hideExplicit) {
+    const title = String(track.title || '');
+    if (track.explicit === true || (track.metrics && track.metrics.explicit) || /\bexplicit\b/i.test(title)) return false;
+  }
+  if (filters.hideRemixes && REMIX_TITLE_RE.test(String(track.title || ''))) return false;
+  if (filters.maxDurationMin > 0) {
+    const ms = Number(track.durationMs) || 0;
+    if (ms > 0 && ms > filters.maxDurationMin * 60_000) return false;
+  }
+  if (filters.sources.length) {
+    const src = String(track.source || '').trim().toLowerCase();
+    if (!filters.sources.includes(src)) return false;
+  }
+  return true;
+}
+
+export function matchesWaveFilters(track, filters) {
+  return passesWaveFilters(track, normalizeWaveFilters(filters));
 }
 
 /** 0..1 logarithmic normalization; values <= 0 give 0. */
@@ -202,6 +303,7 @@ export function buildWave(data, {
   novelty = 0.5,
   diversity = null,
   dislikes = null,
+  filters = null,
 } = {}) {
   const tracks = (data && data.tracks) || {};
   const stats = (data && data.waveStats) || {};
@@ -211,21 +313,26 @@ export function buildWave(data, {
   for (const id of dislikes || []) {
     if (id !== undefined && id !== null && id !== '') disliked.add(String(id));
   }
+  const filter = normalizeWaveFilters(filters);
   const all = Object.entries(tracks)
     .filter(([, t]) => t && typeof t === 'object')
     .map(([id, t]) => ({ ...t, id: t.id || id }));
   if (!all.length || count <= 0) return [];
 
+  const filteredAll = all.filter((t) => passesWaveFilters(t, filter));
+  if (!filteredAll.length) return [];
   const excluded = new Set((exclude || []).map(String));
-  const usable = all.filter((t) => !disliked.has(t.id));
+  const usable = filteredAll.filter((t) => !disliked.has(t.id));
   let candidates = usable.filter((t) => !excluded.has(t.id));
   if (!candidates.length) {
     // The whole usable catalog is excluded (small library or recent history):
     // start a new pass, avoiding the last track and never resurfacing a dislike.
     candidates = usable.filter((t) => t.id !== avoid);
     if (!candidates.length) candidates = usable;
-    if (!candidates.length) candidates = all.filter((t) => t.id !== avoid);
-    if (!candidates.length) candidates = all;
+    // Filters stay hard even when every matching track is disliked; only the
+    // dislike floor is relaxed so an all-disliked library still plays.
+    if (!candidates.length) candidates = filteredAll.filter((t) => t.id !== avoid);
+    if (!candidates.length) candidates = filteredAll;
   }
 
   const nov = clamp(Number.isFinite(Number(novelty)) ? Number(novelty) : 0.5, 0, 1);
@@ -318,6 +425,7 @@ export function pickDiscoverySeeds(data, {
   random = Math.random,
   now = Date.now(),
   excludeArtists = [],
+  filters = null,
 } = {}) {
   const tracks = (data && data.tracks) || {};
   const stats = (data && data.waveStats) || {};
@@ -326,12 +434,14 @@ export function pickDiscoverySeeds(data, {
   const excluded = new Set((excludeArtists || []).map((a) => String(a || '').trim().toLowerCase()));
   const affinity = buildAffinity(data || {});
   const nowMs = Number(now) || Date.now();
+  const filter = normalizeWaveFilters(filters);
 
   const bestByArtist = new Map();
   for (const [id, raw] of Object.entries(tracks)) {
     if (!raw || typeof raw !== 'object') continue;
     const track = { ...raw, id: raw.id || id };
     if (disliked.has(track.id)) continue;
+    if (!passesWaveFilters(track, filter)) continue;
     const a = artistKey(track);
     if (!a || excluded.has(a)) continue;
     const st = stats[track.id] || {};

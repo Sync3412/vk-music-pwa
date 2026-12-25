@@ -67,6 +67,29 @@
             <button class="wave-mode active" type="button" data-wave-mode="balanced" aria-pressed="true">Баланс</button>
             <button class="wave-mode" type="button" data-wave-mode="fresh" aria-pressed="false">Новое</button>
           </div>
+          <div class="wave-filters" aria-label="Фильтры волны">
+            <div class="wave-filter-row" role="group" aria-label="Язык песен">
+              <span class="wave-filter-label">Язык</span>
+              <button class="wave-chip active" type="button" data-wave-lang="any" aria-pressed="true">Любой</button>
+              <button class="wave-chip" type="button" data-wave-lang="ru" aria-pressed="false">Русский</button>
+              <button class="wave-chip" type="button" data-wave-lang="en" aria-pressed="false">Английский</button>
+              <button class="wave-chip" type="button" data-wave-lang="other" aria-pressed="false">Другой</button>
+            </div>
+            <div class="wave-filter-row" role="group" aria-label="Дополнительные фильтры">
+              <span class="wave-filter-label">Фильтры</span>
+              <button class="wave-chip" type="button" data-wave-filter="hideExplicit" aria-pressed="false">Без мата</button>
+              <button class="wave-chip" type="button" data-wave-filter="hideRemixes" aria-pressed="false">Без ремиксов</button>
+              <button class="wave-chip" type="button" data-wave-filter="maxDuration" aria-pressed="false">До 10 мин</button>
+            </div>
+            <div class="wave-filter-row" role="group" aria-label="Источники треков">
+              <span class="wave-filter-label">Источник</span>
+              <button class="wave-chip active" type="button" data-wave-source="all" aria-pressed="true">Все</button>
+              <button class="wave-chip" type="button" data-wave-source="vk" aria-pressed="false">VK</button>
+              <button class="wave-chip" type="button" data-wave-source="yandex" aria-pressed="false">Яндекс</button>
+              <button class="wave-chip" type="button" data-wave-source="soundcloud" aria-pressed="false">SoundCloud</button>
+              <button class="wave-chip" type="button" data-wave-source="youtube" aria-pressed="false">YouTube</button>
+            </div>
+          </div>
         </div>
         <div class="section-head">
           <div class="section-title">В очереди</div>
