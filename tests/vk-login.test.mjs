@@ -534,49 +534,67 @@ async function post(path, body) {
       assert.ok(calls.some((c) => c.url.includes('ecosystem.sendOtpPush')));
 
       const validateCall = calls.find((c) => c.url.includes('/method/auth.validateAccount'));
+      const validateUrl = new URL(validateCall.url);
+      assert.equal(validateUrl.searchParams.get('v'), '5.280');
+      assert.equal(validateUrl.searchParams.get('client_id'), '7913379');
       const vp = new URLSearchParams(validateCall.body);
-      assert.equal(vp.get('v'), '5.280');
+      assert.equal(vp.get('v'), null);
+      assert.equal(vp.get('client_id'), '7913379');
       assert.equal(vp.get('anonymous_token'), 'AN1');
       assert.equal(vp.get('auth_token'), 'AT1');
       assert.equal(vp.get('is_edu_flow'), '0');
-      assert.equal(vp.get('access_token'), null);
-      assert.equal(vp.get('super_app_token'), null);
-      assert.equal(vp.get('service_group'), null);
+      assert.equal(vp.get('access_token'), '');
+      assert.equal(vp.get('super_app_token'), '');
+      assert.equal(vp.get('service_group'), '');
+      assert.match(validateCall.body, /(^|&)access_token=(&|$)/);
+      assert.match(validateCall.body, /(^|&)service_group=(&|$)/);
       assert.match(vp.get('supported_ways'), /official_messenger/);
       assert.doesNotMatch(vp.get('supported_ways'), /passkey/);
 
       const sendPush = calls.find((c) => c.url.includes('ecosystem.sendOtpPush'));
+      const sendPushUrl = new URL(sendPush.url);
+      assert.equal(sendPushUrl.searchParams.get('v'), '5.280');
+      assert.equal(sendPushUrl.searchParams.get('client_id'), '7913379');
       const sp = new URLSearchParams(sendPush.body);
-      assert.equal(sp.get('v'), '5.280');
-      assert.equal(sp.get('client_id'), '7913379');
+      assert.equal(sp.get('v'), null);
+      assert.equal(sp.get('client_id'), null);
       assert.equal(sp.get('sid'), 'SID1');
       assert.equal(sp.get('device_id'), sp.get('device_id') ? sp.get('device_id') : '');
       assert.ok(sp.get('device_id').length >= 20);
       assert.equal(sp.get('anonymous_token'), 'AN1');
-      assert.equal(sp.get('access_token'), null);
-      assert.equal(sp.get('service_group'), null);
+      assert.equal(sp.get('access_token'), '');
+      assert.equal(sp.get('service_group'), '');
+      assert.match(sendPush.body, /(^|&)access_token=(&|$)/);
+      assert.match(sendPush.body, /(^|&)service_group=(&|$)/);
 
       const methodsCall = calls.find((c) => c.url.includes('ecosystem.getVerificationMethods'));
+      const methodsUrl = new URL(methodsCall.url);
+      assert.equal(methodsUrl.searchParams.get('v'), '5.280');
+      assert.equal(methodsUrl.searchParams.get('client_id'), '7913379');
       const mp = new URLSearchParams(methodsCall.body);
-      assert.equal(mp.get('v'), '5.280');
+      assert.equal(mp.get('v'), null);
       assert.equal(mp.get('sid'), 'SID1');
       assert.equal(mp.get('device_id'), sp.get('device_id'));
       assert.equal(mp.get('anonymous_token'), 'AN1');
-      assert.equal(mp.get('access_token'), null);
+      assert.equal(mp.get('access_token'), '');
 
       const otp = await post('/vklogin/otp', { state: start.body.challenge.state, code: '123456' });
       assert.equal(otp.status, 200);
       assert.equal(otp.body.challenge.type, 'password');
       assert.equal(otp.body.challenge.canSkipPassword, false);
       const check = calls.find((c) => c.url.includes('ecosystem.checkOtp'));
+      const checkUrl = new URL(check.url);
+      assert.equal(checkUrl.searchParams.get('v'), '5.280');
+      assert.equal(checkUrl.searchParams.get('client_id'), '7913379');
       const cp = new URLSearchParams(check.body);
-      assert.equal(cp.get('v'), '5.280');
-      assert.equal(cp.get('client_id'), '7913379');
+      assert.equal(cp.get('v'), null);
+      assert.equal(cp.get('client_id'), null);
       assert.equal(cp.get('code'), '123456');
       assert.equal(cp.get('verification_method'), 'push');
       assert.equal(cp.get('sid'), 'SID1');
       assert.equal(cp.get('anonymous_token'), 'AN1');
-      assert.equal(cp.get('access_token'), null);
+      assert.equal(cp.get('access_token'), '');
+      assert.equal(cp.get('service_group'), '');
       assert.match(check.url, /ecosystem\.checkOtp/);
     }
   );
@@ -621,10 +639,13 @@ async function post(path, body) {
       assert.equal(start.body.challenge.type, 'otp');
       assert.equal(start.body.challenge.method, 'sms');
       const validateCall = calls.find((c) => c.url.includes('/method/auth.validateAccount'));
+      const validateUrl = new URL(validateCall.url);
+      assert.equal(validateUrl.searchParams.get('client_id'), '777');
+      assert.equal(validateUrl.searchParams.get('v'), '5.280');
       const vp = new URLSearchParams(validateCall.body);
       assert.equal(vp.get('client_id'), '777');
       assert.equal(vp.get('service_group'), 'sms_1,email_1');
-      assert.equal(vp.get('v'), '5.280');
+      assert.equal(vp.get('v'), null);
       const sendCall = calls.find((c) => c.url.includes('ecosystem.sendOtpSms'));
       const sp = new URLSearchParams(sendCall.body);
       assert.equal(sp.get('service_group'), 'sms_1,email_1');
@@ -756,11 +777,16 @@ async function post(path, body) {
       assert.equal(email.status, 200);
       assert.equal(email.body.challenge.method, 'email');
       const emailCall = calls.find((c) => c.url.includes('ecosystem.sendOtpEmail'));
+      const emailUrl = new URL(emailCall.url);
+      assert.equal(emailUrl.searchParams.get('v'), '5.280');
+      assert.equal(emailUrl.searchParams.get('client_id'), '7913379');
       const ep = new URLSearchParams(emailCall.body);
       assert.equal(ep.get('sid'), 'SIDS');
       assert.equal(ep.get('anonymous_token'), 'AN1');
-      assert.equal(ep.get('v'), '5.280');
-      assert.equal(ep.get('access_token'), null);
+      assert.equal(ep.get('v'), null);
+      assert.equal(ep.get('client_id'), null);
+      assert.equal(ep.get('access_token'), '');
+      assert.equal(ep.get('service_group'), '');
 
       const before = calls.length;
       const pwd = await post('/vklogin/otp/send', { state: email.body.challenge.state, method: 'password' });
@@ -911,6 +937,61 @@ async function post(path, body) {
       assert.equal(rp.get('captcha_ts'), '1798200002');
       assert.equal(rp.get('captcha_attempt'), '2');
       assert.equal(rp.get('captcha_key'), '');
+    }
+  );
+}
+
+// 8/1153 from sendOtpSms keeps the subcode, error_text and rpc name in the
+// error string (the old message hid everything but "код 8: Invalid request")
+{
+  await withFetchMock(
+    async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validateAccount')) {
+        return jsonResponse({ response: { sid: 'SIDX', next_step: { verification_method: 'sms' } } });
+      }
+      if (u.includes('/method/ecosystem.getVerificationMethods')) {
+        return jsonResponse({
+          error: { error_code: 8, error_subcode: 1153, error_msg: 'Invalid request', error_text: 'Failed to sign in. Please try again later.' },
+        });
+      }
+      if (u.includes('/method/ecosystem.sendOtpSms')) {
+        return jsonResponse({
+          error: { error_code: 8, error_subcode: 1153, error_msg: 'Invalid request', error_text: 'Failed to sign in. Please try again later.' },
+        });
+      }
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      assert.equal(start.status, 400);
+      assert.match(start.body.error, /код 8\/1153/);
+      assert.match(start.body.error, /Invalid request/);
+      assert.match(start.body.error, /Failed to sign in\. Please try again later\./);
+      assert.match(start.body.error, /ecosystem\.sendOtpSms/);
+    }
+  );
+}
+
+// validateAccount error keeps subcode and error_text
+{
+  await withFetchMock(
+    async (url) => {
+      const u = String(url);
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validateAccount')) {
+        return jsonResponse({
+          error: { error_code: 8, error_subcode: 1153, error_msg: 'Invalid request', error_text: 'Failed to sign in. Please try again later.' },
+        });
+      }
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      assert.equal(start.status, 400);
+      assert.match(start.body.error, /код 8\/1153/);
+      assert.match(start.body.error, /Failed to sign in/);
     }
   );
 }
