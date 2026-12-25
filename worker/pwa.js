@@ -3,7 +3,7 @@ import { handle as proxyHandle } from './core.js';
 // Routes implemented by the proxy core. The PWA host answers these on its own
 // origin so playback and search work even when every dedicated proxy hostname
 // is blocked by the carrier; everything else is served from the static assets.
-const PROXY_PREFIXES = ['/sc', '/yt', '/vk', '/vklegacy', '/vkkate', '/vkweb', '/ym'];
+const PROXY_PREFIXES = ['/sc', '/yt', '/vk', '/vklegacy', '/vkkate', '/vkweb', '/ym', '/sp'];
 
 function isProxyRoute(pathname) {
   if (pathname === '/health') return true;

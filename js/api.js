@@ -220,6 +220,24 @@ async function parseResponse(res, { allowError = false } = {}) {
   return data;
 }
 
+// SoundCloud SNIP previews are 30 s clips. An older proxy build did not send
+// the `preview` flag, so the client marks anything at or below this ceiling
+// itself; the updated worker rejects snipped streams at /sc/stream as well.
+export const SC_PREVIEW_MAX_SEC = 35;
+
+/** Return collection items with `preview` forced on for short SoundCloud clips. */
+export function normalizeScCollection(list) {
+  if (!Array.isArray(list)) return [];
+  return list.map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    const dur = Number(item.durationSec) || 0;
+    const short = dur > 0 && dur <= SC_PREVIEW_MAX_SEC;
+    const preview = item.preview === true || short;
+    if (preview === item.preview) return item;
+    return { ...item, preview };
+  });
+}
+
 export class Api {
   /**
    * @param {() => string} getConfiguredProxy
@@ -1044,17 +1062,22 @@ export class Api {
 
   async scSearch(query, limit = 20) {
     const data = await this.request(`/sc/search?q=${encodeURIComponent(query)}&limit=${limit}`);
-    return Array.isArray(data.collection) ? data.collection : [];
+    return normalizeScCollection(data.collection);
   }
 
   async scRelated(providerId, limit = 20) {
     const data = await this.request(`/sc/related?id=${encodeURIComponent(providerId)}&limit=${limit}`);
-    return Array.isArray(data.collection) ? data.collection : [];
+    return normalizeScCollection(data.collection);
   }
 
   async scStream(providerId, { progressive = false } = {}) {
     const suffix = progressive ? '&progressive=1' : '';
     return this.request(`/sc/stream?id=${encodeURIComponent(providerId)}${suffix}`);
+  }
+
+  /** Track metadata from a Spotify link via the worker's /sp/track route. */
+  async spotifyTrack(trackId) {
+    return this.request(`/sp/track?id=${encodeURIComponent(trackId)}`);
   }
 
   async ytSearch(query, limit = 20) {

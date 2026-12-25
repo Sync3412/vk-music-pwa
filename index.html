@@ -139,6 +139,16 @@
         </div>
 
         <div class="card">
+          <h2>Spotify</h2>
+          <p class="hint">Импорт одного трека по ссылке. Вставь <code>https://open.spotify.com/track/…</code> или <code>spotify:track:…</code> — трек добавится в каталог (плейлист Spotify) и заиграет из SoundCloud/YouTube.</p>
+          <div class="row">
+            <input id="spotifyInput" type="url" placeholder="https://open.spotify.com/track/…" autocapitalize="off" autocomplete="off" spellcheck="false" />
+            <button id="spotifyImportBtn" class="btn primary" type="button">Импортировать</button>
+          </div>
+          <div id="spotifyStatus" class="status"></div>
+        </div>
+
+        <div class="card">
           <h2>Яндекс Музыка</h2>
           <p class="hint">Только импорт каталога (плейлисты и «Мне нравится»). Звук идёт из SoundCloud.</p>
           <div id="ymStatus" class="status">Не подключён</div>
@@ -226,6 +236,7 @@
       <div id="npBg" class="np-bg" aria-hidden="true"></div>
       <div id="npBackdrop" class="np-backdrop"></div>
       <div class="np-panel">
+        <div class="sheet-grabber" aria-hidden="true"></div>
         <div class="np-head">
           <button id="npClose" class="icon-btn np-close" type="button" aria-label="Закрыть">
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.7 9.3a1 1 0 0 1 1.4-1.4L12 11.8l3.9-3.9a1 1 0 1 1 1.4 1.4L13.4 13.2a2 2 0 0 1-2.8 0L6.7 9.3z"/></svg>
@@ -240,7 +251,7 @@
         </div>
         <div class="np-meta">
           <div id="npTitle" class="np-title">Ничего не играет</div>
-          <div id="npArtist" class="np-artist">Выбери трек</div>
+          <div id="npArtist" class="np-artist" data-act="artist" title="Найти исполнителя">Выбери трек</div>
           <div id="npBadges" class="np-badges"></div>
         </div>
         <div class="np-seek">
@@ -283,6 +294,7 @@
     <section id="queueSheet" class="queue-sheet" role="dialog" aria-modal="true" aria-labelledby="queueSheetTitle" hidden>
       <div id="queueBackdrop" class="queue-backdrop"></div>
       <div class="queue-panel">
+        <div class="sheet-grabber" aria-hidden="true"></div>
         <div class="queue-head">
           <div>
             <div class="queue-kicker">Плеер</div>
@@ -314,7 +326,7 @@
         <div class="p-meta" title="Открыть плеер">
           <div id="pTitle" class="p-title">Ничего не играет</div>
           <div class="p-sub">
-            <div id="pArtist" class="p-artist">Выбери трек</div>
+            <div id="pArtist" class="p-artist" data-act="artist" title="Найти исполнителя">Выбери трек</div>
             <span id="pSourceBadge" class="src-pill" hidden></span>
           </div>
         </div>

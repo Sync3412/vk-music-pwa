@@ -192,6 +192,18 @@ function scSnippetInfo(t, sec) {
   };
 }
 
+/** True when the full track object is a SNIP/preview rendition, not a real short song. */
+function scTrackIsPreview(t) {
+  if (!t) return true;
+  const transcodings = t.media && Array.isArray(t.media.transcodings) ? t.media.transcodings : [];
+  if (transcodings.length > 0 && transcodings.every((x) => x && x.snipped === true)) return true;
+  if (String(t.policy || '').toUpperCase() === 'SNIP') return true;
+  const sec = Number(t.duration) || 0;
+  const full = Number(t.full_duration) || 0;
+  if (full > 0 && sec > 0 && full - sec > 5000) return true;
+  return false;
+}
+
 function normalizeScCollection(raw, lim) {
   const seen = new Set();
   const collection = [];
@@ -376,6 +388,7 @@ async function resolveScStream(id, env, { progressive = false } = {}) {
   const track = await scApi(env, `/tracks/${id}`);
   if (!track) throw httpError('трек не найден в SoundCloud', 404);
   if (track.policy === 'BLOCK') throw httpError('трек заблокирован SoundCloud', 451);
+  if (scTrackIsPreview(track)) throw httpError('только 30-секундный отрывок SoundCloud', 422);
   const transcoding = pickTranscoding(track, { progressiveOnly: progressive });
   if (!transcoding) {
     throw httpError(
@@ -2544,6 +2557,247 @@ async function handleYtHlsInit(request, url, ctx = null) {
   return new Response(init, { status: 200, headers });
 }
 
+/* ------------------------------------------------------------------ */
+/*  Spotify track metadata (for the client-side track importer)        */
+/* ------------------------------------------------------------------ */
+const spotifyCache = new Map();
+const SPOTIFY_TRACK_ID_RE = /^[A-Za-z0-9]{22}$/;
+
+function extractSpotifyTrackId(value) {
+  const text = String(value || '').trim();
+  if (!text) return '';
+  if (SPOTIFY_TRACK_ID_RE.test(text)) return text;
+  const m = text.match(/(?:spotify:track:|open\.spotify\.com\/(?:intl-[a-z]{2}\/)?track\/)([A-Za-z0-9]{22})/i);
+  if (m) return m[1];
+  try {
+    const u = new URL(text);
+    if (/(^|\.)spotify\.com$/i.test(u.hostname)) {
+      const parts = u.pathname.split('/').filter(Boolean);
+      const at = parts.indexOf('track');
+      const id = at >= 0 ? parts[at + 1] : '';
+      if (SPOTIFY_TRACK_ID_RE.test(id || '')) return id;
+    }
+  } catch {
+    // not a URL
+  }
+  return '';
+}
+
+function findSpotifyTrackEntity(node, id, depth = 0) {
+  if (!node || typeof node !== 'object' || depth > 14) return null;
+  if (Array.isArray(node)) {
+    for (const item of node) {
+      const hit = findSpotifyTrackEntity(item, id, depth + 1);
+      if (hit) return hit;
+    }
+    return null;
+  }
+  const uri = String(node.uri || '');
+  const type = String(node.type || '').toLowerCase();
+  const hasTitle = !!(node.name || node.title);
+  if (hasTitle && (node.id === id || uri.endsWith(`:track:${id}`) || (type === 'track' && node.duration))) {
+    return node;
+  }
+  for (const key of Object.keys(node)) {
+    const hit = findSpotifyTrackEntity(node[key], id, depth + 1);
+    if (hit) return hit;
+  }
+  return null;
+}
+
+function spotifyCoverFromEntity(entity) {
+  // Do not chain with `||` and an empty-array fallback: `[]` is truthy and
+  // would short-circuit the later `visualIdentity.image` source.
+  const lists = [
+    entity.coverArt && entity.coverArt.sources,
+    entity.album && entity.album.coverArt && entity.album.coverArt.sources,
+    entity.albumOfTrack && entity.albumOfTrack.coverArt && entity.albumOfTrack.coverArt.sources,
+    entity.images,
+    entity.visualIdentity && entity.visualIdentity.image,
+  ];
+  let best = '';
+  let bestWidth = -1;
+  for (const list of lists) {
+    if (!Array.isArray(list)) continue;
+    for (const src of list) {
+      const url = String((src && (src.url || src.src)) || '');
+      if (!url) continue;
+      const width = Number(src.width || src.maxWidth || src.maxHeight) || 0;
+      if (width >= bestWidth) {
+        bestWidth = width;
+        best = url;
+      }
+    }
+  }
+  return best;
+}
+
+/** Parse the track entity embedded in a Spotify embed page (`__NEXT_DATA__`). */
+function parseSpotifyEmbed(html, id) {
+  const text = String(html || '');
+  const m = text.match(/<script id="__NEXT_DATA__" type="application\/json">([\s\S]*?)<\/script>/);
+  if (!m) return null;
+  let data;
+  try {
+    data = JSON.parse(m[1]);
+  } catch {
+    return null;
+  }
+  const entity = findSpotifyTrackEntity(data, id);
+  if (!entity) return null;
+  const title = String(entity.name || entity.title || '').trim();
+  if (!title) return null;
+  let artist = '';
+  if (Array.isArray(entity.artists)) {
+    artist = entity.artists
+      .map((a) => (typeof a === 'string' ? a : a && (a.name || a.title)))
+      .filter(Boolean)
+      .join(', ');
+  } else if (typeof entity.artist === 'string') {
+    artist = entity.artist;
+  }
+  const album =
+    (entity.album && (entity.album.name || entity.album.title)) ||
+    (entity.albumOfTrack && (entity.albumOfTrack.name || entity.albumOfTrack.title)) ||
+    String(entity.album_name || '');
+  return {
+    title,
+    artist: artist.trim(),
+    album: String(album || '').trim(),
+    durationMs: Math.round(Number(entity.duration || entity.duration_ms) || 0),
+    cover: spotifyCoverFromEntity(entity),
+  };
+}
+
+function spotifyNorm(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/\([^)]*\)|\[[^\]]*\]/g, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function spotifyTitleMatch(wanted, candidate) {
+  const a = spotifyNorm(wanted).split(/\s+/).filter(Boolean);
+  const b = new Set(spotifyNorm(candidate).split(/\s+/).filter(Boolean));
+  if (!a.length || !b.size) return 0;
+  let hit = 0;
+  for (const t of a) if (b.has(t)) hit++;
+  return hit / Math.max(a.length, b.size);
+}
+
+async function fetchSpotifyEmbedMeta(id) {
+  const res = await fetchWithTimeout(
+    `https://open.spotify.com/embed/track/${id}`,
+    { headers: { 'user-agent': UA, accept: 'text/html' } },
+    7000
+  );
+  if (!res.ok) return null;
+  const html = await res.text();
+  return parseSpotifyEmbed(html, id);
+}
+
+async function fetchSpotifyOEmbed(id) {
+  const trackUrl = `https://open.spotify.com/track/${id}`;
+  const res = await fetchWithTimeout(
+    `https://open.spotify.com/oembed?url=${encodeURIComponent(trackUrl)}`,
+    { headers: { 'user-agent': UA, accept: 'application/json' } },
+    6000
+  );
+  if (!res.ok) return null;
+  const data = await res.json();
+  const title = String((data && data.title) || '').replace(/\s*-\s*(?:Single|EP|Album)\s*$/i, '').trim();
+  if (!title) return null;
+  return { title, cover: String((data && data.thumbnail_url) || '') };
+}
+
+async function fetchSpotifyItunesMeta(title, artist) {
+  const term = [title, artist].filter(Boolean).join(' ');
+  const res = await fetchWithTimeout(
+    `https://itunes.apple.com/search?term=${encodeURIComponent(term)}&entity=song&limit=8&country=US`,
+    { headers: { 'user-agent': UA, accept: 'application/json' } },
+    6000
+  );
+  if (!res.ok) return null;
+  const data = await res.json();
+  const rows = Array.isArray(data && data.results) ? data.results : [];
+  const badMarker = /\b(remix|rmx|karaoke|instrumental|cover|live|sped up|slowed|nightcore|reverb|mashup)\b/i;
+  const wantedBad = badMarker.test(title);
+  let pick = null;
+  for (const row of rows) {
+    if (!row || !row.trackName) continue;
+    let match = spotifyTitleMatch(title, row.trackName);
+    if (match < 0.5) continue;
+    if (!wantedBad && badMarker.test(row.trackName)) match -= 0.45;
+    if (!wantedBad && /\b(remix|version|edit|mix)\b/i.test(row.trackName)) match -= 0.25;
+    if (artist) {
+      let aHit = 0;
+      const artistTokens = spotifyNorm(row.artistName).split(/\s+/).filter(Boolean);
+      for (const t of spotifyNorm(artist).split(/\s+/).filter(Boolean)) if (artistTokens.includes(t)) aHit++;
+      match += aHit * 0.08;
+    }
+    if (!pick || match > pick.match) pick = { row, match };
+  }
+  if (!pick) return null;
+  const r = pick.row;
+  const art = String(r.artworkUrl100 || r.artworkUrl60 || '').replace(/\/\d+x\d+bb\./, '/600x600bb.');
+  return {
+    artist: String(r.artistName || ''),
+    album: String(r.collectionName || '').replace(/\s*-\s*Single\s*$/i, ''),
+    durationMs: Math.round(Number(r.trackTimeMillis) || 0),
+    cover: art,
+  };
+}
+
+async function handleSpotifyTrack(url) {
+  const raw = url.searchParams.get('id') || url.searchParams.get('url') || '';
+  const id = extractSpotifyTrackId(raw);
+  if (!id) return json({ ok: false, error: 'bad spotify track id' }, 400, { 'cache-control': 'no-store' });
+  const cached = cacheGet(spotifyCache, id);
+  if (cached) return json(cached, 200, { 'cache-control': 'public, max-age=300' });
+  const meta = {
+    ok: true,
+    provider: 'spotify',
+    providerId: id,
+    title: '',
+    artist: '',
+    album: '',
+    durationMs: 0,
+    cover: '',
+    permalink: `https://open.spotify.com/track/${id}`,
+  };
+  try {
+    const embed = await fetchSpotifyEmbedMeta(id);
+    if (embed) Object.assign(meta, embed);
+  } catch {
+    // fall through to oEmbed + iTunes
+  }
+  if (!meta.title) {
+    try {
+      const oembed = await fetchSpotifyOEmbed(id);
+      if (oembed) Object.assign(meta, oembed);
+    } catch {
+      // try iTunes only if oEmbed gave a title
+    }
+  }
+  if (meta.title && (!meta.artist || !meta.durationMs || !meta.cover)) {
+    try {
+      const itunes = await fetchSpotifyItunesMeta(meta.title, meta.artist);
+      if (itunes) {
+        meta.artist = meta.artist || itunes.artist;
+        meta.album = meta.album || itunes.album;
+        meta.durationMs = meta.durationMs || itunes.durationMs;
+        meta.cover = meta.cover || itunes.cover;
+      }
+    } catch {
+      // metadata without duration is still importable
+    }
+  }
+  if (!meta.title) return json({ ok: false, error: 'spotify metadata unavailable' }, 502, { 'cache-control': 'no-store' });
+  cacheSet(spotifyCache, id, meta);
+  return json(meta, 200, { 'cache-control': 'public, max-age=300' });
+}
+
 export async function handle(request, env = {}, ctx = null) {
   const url = new URL(request.url);
   if (request.method === 'OPTIONS') {
@@ -2556,7 +2810,7 @@ export async function handle(request, env = {}, ctx = null) {
           ok: true,
           ts: Date.now(),
           colo: (request.cf && request.cf.colo) || '',
-          v: 3,
+          v: 4,
         },
         200,
         { 'cache-control': 'no-store' }
@@ -2571,6 +2825,7 @@ export async function handle(request, env = {}, ctx = null) {
       return await handleScHls(request, url, env, origin);
     if (url.pathname === '/sc/audio') return await handleScAudio(request, url, env);
     if (url.pathname === '/sc/seg') return await handleScSeg(request, url);
+    if (url.pathname === '/sp/track') return await handleSpotifyTrack(url);
     if (url.pathname === '/ym/device' && request.method === 'POST') return await handleYmDevice();
     if (url.pathname === '/ym/token' && request.method === 'POST') return await handleYmToken(request);
     if (url.pathname.startsWith('/ym/api/')) return await handleYmApi(request, url);
@@ -2593,7 +2848,10 @@ export const __test__ = {
   pickTranscoding,
   pickCover,
   scSnippetInfo,
+  scTrackIsPreview,
   normalizeScCollection,
+  extractSpotifyTrackId,
+  parseSpotifyEmbed,
   rewriteScPlaylist,
   base64UrlEncode,
   base64UrlDecode,

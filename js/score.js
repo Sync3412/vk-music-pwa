@@ -131,7 +131,13 @@ export function pickBest(track, candidates, threshold = 0.7, opts = {}) {
   let rejectedDuration = 0;
   let rejectedPreview = 0;
   for (const cand of candidates || []) {
-    if (cand && cand.preview === true) { rejectedPreview++; continue; }
+    const candSec = Number(cand && cand.durationSec) || 0;
+    const wantedSec = (Number(track && track.durationMs) || 0) / 1000;
+    // A 30-35 s SoundCloud candidate is a SNIP preview even when an older
+    // proxy did not send the preview flag: reject it unless the wanted track
+    // itself is that short.
+    const shortClip = candSec > 0 && candSec <= 35 && !(wantedSec > 0 && wantedSec <= 35);
+    if (cand && (cand.preview === true || shortClip)) { rejectedPreview++; continue; }
     if (isBadVersion(track.title, cand.title || '')) { rejectedVersion++; continue; }
     if (!durationFits(track.durationMs, cand.durationSec)) { rejectedDuration++; continue; }
     const s = scoreCandidate(track, cand, opts);

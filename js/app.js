@@ -5,6 +5,7 @@ import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, mat
 import { Player } from './player.js';
 import { APP_VERSION } from './config.js';
 import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js';
+import { fetchSpotifyMeta, spotifyTrackId, trackFromSpotify } from './spotify.js';
 import { logEvent, getLogLines, clearLogs, buildDiagnostics } from './log.js';
 import { trackBadges, badgeText, providerLabel } from './source.js';
 import * as Yandex from './yandex.js';
@@ -248,7 +249,7 @@ let offlineTracks = new Map(); // trackId -> meta (IndexedDB, loaded on init)
 const offlineUrls = new Map(); // trackId -> { url, mime, size }
 const offlineBypass = new Set(); // tracks whose local blob failed and should resolve online
 let offlineLoaded = false;
-let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, resolveTries: 0, triedFallback: false, embedFailed: false, active: false, ytSkipped: [] };
+let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, resolveTries: 0, triedFallback: false, embedFailed: false, previewRejected: false, active: false, ytSkipped: [] };
 let searchSeq = 0;
 let searchDebounce = null;
 let lastSearchQuery = '';
@@ -303,7 +304,7 @@ const player = new Player({
     });
   },
   onTime: (time, dur) => onTimeUpdate(time, dur),
-  onDuration: () => {},
+  onDuration: (dur) => onPlayerDuration(dur),
   onEnded: () => {
     trace('player', 'ended', { track: currentTrack ? currentTrack.id : '', embed: currentStreamEmbed });
     onTrackEnded();
@@ -355,6 +356,42 @@ function onTimeUpdate(time, dur) {
   }
   if (!npSeekDragging) $('npTimeCur').textContent = fmtTime(time);
   $('npTimeDur').textContent = fmtTime(total);
+}
+
+// A SoundCloud SNIP preview is a 30-second clip even when an old proxy did not
+// flag it. Never let one play: drop the SoundCloud mapping and switch provider.
+function onPlayerDuration(dur) {
+  const track = currentTrack;
+  const d = Number(dur) || 0;
+  if (!track || !streamLoaded || !Number.isFinite(d) || d <= 0) return;
+  if (playbackRetry.previewRejected || playbackRetry.active) return;
+  if (currentStreamProvider !== 'soundcloud' || currentStreamEmbed) return;
+  const expectedSec = (Number(track.durationMs) || 0) / 1000;
+  const shortClip = d <= 35 && !(expectedSec > 0 && expectedSec <= 35);
+  const mismatch = expectedSec >= 60 && d < expectedSec * 0.5;
+  if (!shortClip && !mismatch) return;
+  playbackRetry.previewRejected = true;
+  trace('playback', 'preview-rejected', {
+    track: track.id,
+    duration: d,
+    expectedSec,
+    provider: currentStreamProvider,
+  });
+  if (state.sourceMap && state.sourceMap[track.id] && state.sourceMap[track.id].provider === 'soundcloud') {
+    delete state.sourceMap[track.id];
+    persist();
+  }
+  if (playbackRetry.errors >= MAX_PLAY_ERRORS) {
+    failPlayback('SoundCloud отдал только 30-секундный отрывок');
+    return;
+  }
+  playbackRetry.errors++;
+  player.stop();
+  retryPlayback(track, playToken, {
+    skip: ['soundcloud'],
+    delayMs: 80,
+    message: 'Это был 30-секундный отрывок — ищу полный трек…',
+  });
 }
 
 function badgeHtml(badges) {
@@ -459,6 +496,7 @@ function updateNowPlayingUI() {
   if (npBg) npBg.style.backgroundImage = npCover;
   $('npTitle').textContent = currentTrack.title || 'Без названия';
   $('npArtist').textContent = loading ? 'Загрузка…' : currentTrack.artist || '';
+  $('npArtist').dataset.artist = currentTrack.artist || '';
   const npBadges = $('npBadges');
   if (npBadges) npBadges.innerHTML = loading || !streamLoaded ? '' : badgeHtml(nowPlayingSourceBadges(currentTrack));
   const fav = Store.isFavorite(state, currentTrack.id);
@@ -599,7 +637,7 @@ function queueRowHtml(track, idx) {
     ${coverHtml(track.cover)}
     <div class="queue-meta">
       <div class="t-title">${esc(track.title || 'Без названия')}</div>
-      <div class="t-sub">${esc(track.artist || '')}${dur > 0 ? ` · ${fmtTime(dur)}` : ''}</div>
+      <div class="t-sub"><span class="t-artist" data-act="artist" data-artist="${esc(track.artist || '')}" title="Найти исполнителя">${esc(track.artist || '')}</span>${dur > 0 ? ` · ${fmtTime(dur)}` : ''}</div>
     </div>
     ${nextBtn}
     <button class="queue-act del" type="button" data-qact="remove" data-qidx="${idx}" aria-label="Убрать из очереди" title="Убрать из очереди"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2zM6 9h12l-1 12H7L6 9zm4 2h1.5v8H10zm3 0h1.5v8H13z"/></svg></button>
@@ -638,19 +676,54 @@ function refreshQueueSheet() {
 function openQueueSheet() {
   const sheet = $('queueSheet');
   if (!sheet) return;
+  const wasHidden = sheet.hidden;
+  const panel = sheet.querySelector('.queue-panel');
+  const backdrop = $('queueBackdrop');
   sheet.hidden = false;
+  sheet.classList.remove('dragging');
+  if (panel) panel.style.transform = '';
+  if (backdrop) backdrop.style.opacity = '';
+  if (wasHidden && !sheetReducedMotion() && panel) {
+    panel.style.transform = 'translate3d(0, 100%, 0)';
+    void panel.offsetHeight;
+    panel.style.transform = '';
+  }
   document.body.classList.add('queue-open');
   queueSheetScrollPending = true;
   renderQueueSheet();
   trace('queue', 'open', { kind: queue.kind, count: queue.tracks.length });
 }
 
-function closeQueueSheet() {
+function closeQueueSheet(options = {}) {
   const sheet = $('queueSheet');
   if (!sheet) return;
-  sheet.hidden = true;
-  document.body.classList.remove('queue-open');
-  queueSheetScrollPending = false;
+  const animate = !!(options && options.animate === true);
+  const panel = sheet.querySelector('.queue-panel');
+  const backdrop = $('queueBackdrop');
+  const finish = () => {
+    sheet.hidden = true;
+    sheet.classList.remove('dragging');
+    if (panel) panel.style.transform = '';
+    if (backdrop) backdrop.style.opacity = '';
+    document.body.classList.remove('queue-open');
+    queueSheetScrollPending = false;
+  };
+  if (!animate || sheetReducedMotion() || !panel) {
+    finish();
+    return;
+  }
+  sheet.classList.remove('dragging');
+  panel.style.transform = 'translate3d(0, 100%, 0)';
+  if (backdrop) backdrop.style.opacity = '0';
+  let done = false;
+  const onEnd = () => {
+    if (done) return;
+    done = true;
+    panel.removeEventListener('transitionend', onEnd);
+    finish();
+  };
+  panel.addEventListener('transitionend', onEnd);
+  setTimeout(onEnd, 320);
 }
 
 function removeQueueItem(idx) {
@@ -975,6 +1048,7 @@ async function removeDownloadedTrack(track) {
     player.setMediaSession(null, false);
     $('pTitle').textContent = 'Ничего не играет';
     $('pArtist').textContent = 'Выбери трек';
+    $('pArtist').dataset.artist = '';
     syncPlayBtn();
     if (queue.kind === 'offline') queue = { tracks: [], index: -1, kind: 'search' };
   }
@@ -1677,22 +1751,60 @@ function toggleFavoritesDownload() {
   enqueuePlaylistDownload(Store.favoriteTracks(state), 'Избранное');
 }
 
+const sheetReducedMotion = () =>
+  !!(typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+
 function openNowPlaying() {
   if (!currentTrack) {
     toast('Сначала выбери трек');
     return;
   }
-  $('npSheet').hidden = false;
+  const sheet = $('npSheet');
+  const wasHidden = !sheet || sheet.hidden;
+  if (sheet) {
+    sheet.hidden = false;
+    sheet.classList.remove('dragging');
+    if (wasHidden && !sheetReducedMotion()) {
+      sheet.style.transform = 'translate3d(0, 100%, 0)';
+      void sheet.offsetHeight;
+      sheet.style.transform = '';
+    } else {
+      sheet.style.transform = '';
+    }
+  }
   document.body.classList.add('np-open');
   npSeekDragging = false;
   updateNowPlayingUI();
   onTimeUpdate(player.currentTime, player.duration || (currentTrack.durationMs || 0) / 1000);
 }
 
-function closeNowPlaying() {
-  $('npSheet').hidden = true;
-  document.body.classList.remove('np-open');
-  npSeekDragging = false;
+function closeNowPlaying(options = {}) {
+  const sheet = $('npSheet');
+  const animate = !!(options && options.animate === true);
+  const finish = () => {
+    if (sheet) {
+      sheet.hidden = true;
+      sheet.style.transform = '';
+      sheet.classList.remove('dragging');
+    }
+    document.body.classList.remove('np-open');
+    npSeekDragging = false;
+  };
+  if (!sheet || !animate || sheetReducedMotion()) {
+    finish();
+    return;
+  }
+  sheet.classList.remove('dragging');
+  sheet.style.transform = 'translate3d(0, 100%, 0)';
+  let done = false;
+  const onEnd = () => {
+    if (done) return;
+    done = true;
+    sheet.removeEventListener('transitionend', onEnd);
+    finish();
+  };
+  sheet.addEventListener('transitionend', onEnd);
+  setTimeout(onEnd, 340);
 }
 
 function togglePlayback() {
@@ -1720,6 +1832,7 @@ function updatePlayerBar(track, { isLoading = false } = {}) {
   if (!track) return;
   $('pTitle').textContent = track.title || 'Без названия';
   $('pArtist').textContent = isLoading ? 'Загрузка…' : track.artist || '';
+  $('pArtist').dataset.artist = track.artist || '';
   updatePlayerBarBadge(track, isLoading);
   $('pCover').style.backgroundImage = track.cover ? `url("${cssUrl(track.cover)}")` : '';
   $('pCover').textContent = track.cover ? '' : '\u266A';
@@ -1745,6 +1858,13 @@ function trackFromSearch(r) {
   const isYt = r.provider === 'youtube';
   const sourceId = String(r.providerId || r.id || '');
   const source = isYt ? 'youtube' : 'soundcloud';
+  const durSec = Number(r.durationSec) || 0;
+  const fullSec = Number(r.fullDurationSec) || 0;
+  // Older proxies omit `preview`; a 30 s SoundCloud clip is a SNIP preview.
+  const preview =
+    r.preview === true ||
+    (!isYt && durSec > 0 && durSec <= 35) ||
+    (fullSec > 0 && durSec > 0 && fullSec - durSec > 5);
   return {
     id: `online:${source}:${sourceId}`,
     source,
@@ -1752,9 +1872,9 @@ function trackFromSearch(r) {
     title: r.title || '',
     artist: r.artist || '',
     album: '',
-    durationMs: (Number(r.durationSec) || 0) * 1000,
-    fullDurationMs: (Number(r.fullDurationSec) || 0) * 1000,
-    preview: r.preview === true,
+    durationMs: durSec * 1000,
+    fullDurationMs: fullSec * 1000,
+    preview,
     cover: r.cover || '',
     permalink: r.permalink || '',
   };
@@ -1890,7 +2010,9 @@ function failPlayback(message) {
   streamLoaded = false;
   syncPlayBtn();
   $('pArtist').textContent = 'Не удалось запустить';
+  $('pArtist').dataset.artist = '';
   $('npArtist').textContent = 'Не удалось запустить';
+  $('npArtist').dataset.artist = '';
   const barBadge = $('pSourceBadge');
   if (barBadge) barBadge.hidden = true;
   const npBadges = $('npBadges');
@@ -2260,6 +2382,7 @@ async function playQueue(index, { userGesture = false } = {}) {
     resolveTries: 0,
     triedFallback: false,
     embedFailed: false,
+    previewRejected: false,
     active: false,
     ytSkipped: [],
   };
@@ -2392,6 +2515,7 @@ async function advance(delta) {
     currentTrack = null;
     $('pTitle').textContent = 'Очередь закончилась';
     $('pArtist').textContent = 'Выбери трек';
+    $('pArtist').dataset.artist = '';
     syncPlayBtn();
     updateNowPlayingUI();
     return;
@@ -3252,7 +3376,7 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
     ${coverHtml(cover !== null ? cover : track.cover)}
     <div class="meta">
       <div class="t-title">${esc(track.title || 'Без названия')}</div>
-      <div class="t-sub"><span class="src-tags">${badgeHtml(rowSourceBadges(track))}</span><span class="t-artist">${esc(track.artist || '')}</span></div>
+      <div class="t-sub"><span class="src-tags">${badgeHtml(rowSourceBadges(track))}</span><span class="t-artist" data-act="artist" data-artist="${esc(track.artist || '')}" title="Найти исполнителя">${esc(track.artist || '')}</span></div>
     </div>
     ${dur > 0 ? `<div class="t-dur">${fmtTime(dur)}</div>` : ''}
     ${exportBtn}
@@ -3282,7 +3406,7 @@ function applySearchView({ query, soundcloud = [], youtube = [], errors = {}, ca
   const normalize = (list) =>
     (Array.isArray(list) ? list : [])
       .map((t) => (t && /^online:(soundcloud|youtube):/.test(String(t.id || '')) ? t : trackFromSearch(t)))
-      .filter((t) => t && t.sourceKey);
+      .filter((t) => t && t.sourceKey && !t.preview);
   const scTracks = normalize(soundcloud);
   const ytTracks = normalize(youtube);
   searchResult = { query, soundcloud: scTracks, youtube: ytTracks, errors, cached, ms };
@@ -3412,6 +3536,95 @@ function playFromSearch(idx) {
   playQueue(queue.index, { userGesture: true });
 }
 
+/** Tap on an artist name: fill the search box with it and run the search. */
+function searchByArtist(artist) {
+  const q = String(artist || '').replace(/\s+/g, ' ').trim();
+  if (!q) return;
+  clearTimeout(searchDebounce);
+  searchDebounce = null;
+  setTab('search');
+  const input = $('searchInput');
+  if (input) input.value = q;
+  try {
+    if (input) input.focus({ preventScroll: true });
+  } catch {
+    if (input) input.focus();
+  }
+  try {
+    if (typeof window.scrollTo === 'function') window.scrollTo({ top: 0, behavior: 'smooth' });
+  } catch {
+    if (typeof window.scrollTo === 'function') window.scrollTo(0, 0);
+  }
+  runSearch(q);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Spotify track import                                               */
+/* ------------------------------------------------------------------ */
+let spotifyBusy = false;
+
+function setSpotifyStatus(text, isError = false) {
+  const el = $('spotifyStatus');
+  if (!el) return;
+  el.textContent = text;
+  el.className = 'status' + (isError ? ' err' : text ? ' ok' : '');
+}
+
+async function importSpotifyTrack() {
+  const input = $('spotifyInput');
+  const raw = input ? input.value.trim() : '';
+  if (!raw) {
+    setSpotifyStatus('Вставь ссылку на трек Spotify', true);
+    return;
+  }
+  if (!spotifyTrackId(raw)) {
+    setSpotifyStatus('Не похоже на ссылку трека Spotify (нужен open.spotify.com/track/…)', true);
+    return;
+  }
+  if (spotifyBusy) return;
+  spotifyBusy = true;
+  const btn = $('spotifyImportBtn');
+  if (btn) btn.disabled = true;
+  setSpotifyStatus('Получаю данные трека из Spotify…');
+  try {
+    const meta = await fetchSpotifyMeta(raw, { api });
+    const track = trackFromSpotify(meta);
+    if (!meta.title) throw new Error('пустое название');
+    Store.addCatalogTrack(state, track);
+    let pl = state.playlists.find((p) => p && p.id === 'spotify');
+    if (!pl) {
+      pl = { id: 'spotify', title: 'Spotify', source: 'spotify', cover: track.cover || '', trackIds: [] };
+      state.playlists.unshift(pl);
+    }
+    pl.cover = pl.cover || track.cover || '';
+    pl.trackIds = [track.id, ...(Array.isArray(pl.trackIds) ? pl.trackIds : []).filter((id) => id !== track.id)];
+    persist();
+    setSpotifyStatus(`Добавлено: ${track.artist} — ${track.title}`);
+    if (input) input.value = '';
+    renderCatalog();
+    refreshHomeIfVisible();
+    if (queue.kind !== 'wave') buildWavePreview();
+    toast(`Spotify: ${track.artist} — ${track.title}`, 2600);
+    trace('spotify', 'import', {
+      id: track.id,
+      title: track.title,
+      artist: track.artist,
+      durationMs: track.durationMs,
+    });
+    const tracks = pl.trackIds.map((id) => state.catalog[id]).filter(Boolean);
+    queue = makeQueue(tracks, 0, { kind: 'playlist', playlistId: 'spotify' });
+    playQueue(0, { userGesture: true });
+  } catch (e) {
+    const msg = e && e.message ? e.message : String(e);
+    setSpotifyStatus('Ошибка: ' + msg, true);
+    toast('Spotify: ' + msg, 3200);
+    trace('spotify', 'failed', { error: msg.slice(0, 240) });
+  } finally {
+    spotifyBusy = false;
+    if (btn) btn.disabled = false;
+  }
+}
+
 /* ------------------------------------------------------------------ */
 /*  Library: catalog + favorites                                       */
 /* ------------------------------------------------------------------ */
@@ -3510,7 +3723,7 @@ function renderCatalog() {
         ${coverHtml(cover, 'hero')}
         <div class="playlist-hero-meta">
           <div class="playlist-hero-title">${esc(pl.title)}</div>
-          <div class="t-sub">${catalogTracks.length} треков${pl.source === 'yandex' ? ' · Яндекс' : pl.source === 'vk' ? ' · VK' : ''}</div>
+          <div class="t-sub">${catalogTracks.length} треков${pl.source === 'yandex' ? ' · Яндекс' : pl.source === 'vk' ? ' · VK' : pl.source === 'spotify' ? ' · Spotify' : ''}</div>
           <div class="playlist-hero-actions">
             <button class="btn primary" data-act="playAll" ${catalogTracks.length ? '' : 'disabled'}>\u25B6 Играть всё</button>
             <button class="btn" data-act="downloadPlaylist" data-playlist="${esc(pl.id)}" type="button" ${catalogTracks.length ? '' : 'disabled'}>${downloadAllButtonText()}</button>
@@ -3552,7 +3765,7 @@ function renderCatalog() {
               ${delBtn}
             </div>
             <div class="t-title">${esc(p.title)}</div>
-            <div class="t-sub">${tracks.length} треков${p.source === 'yandex' ? ' · Яндекс' : p.source === 'vk' ? ' · VK' : ''}</div>
+            <div class="t-sub">${tracks.length} треков${p.source === 'yandex' ? ' · Яндекс' : p.source === 'vk' ? ' · VK' : p.source === 'spotify' ? ' · Spotify' : ''}</div>
           </div>`;
         })
         .join('')}
@@ -3630,6 +3843,7 @@ function detachTrack(trackId) {
     player.setMediaSession(null, false);
     $('pTitle').textContent = 'Ничего не играет';
     $('pArtist').textContent = 'Выбери трек';
+    $('pArtist').dataset.artist = '';
     syncPlayBtn();
     updateNowPlayingUI();
     highlightCurrent();
@@ -4202,7 +4416,285 @@ function setTab(name) {
   }
 }
 
+/* ------------------------------------------------------------------ */
+/*  Touch gestures (Yandex Music style): swipe down to collapse the     */
+/*  player and queue sheets, swipe up on the mini player to open it,    */
+/*  swipe left/right on the player to change tracks.                    */
+/* ------------------------------------------------------------------ */
+function wireGestures() {
+  const isInteractive = (t) =>
+    !!(t && typeof t.closest === 'function' && t.closest('button, input, select, a, textarea, label'));
+  const npSheet = $('npSheet');
+  const queueSheet = $('queueSheet');
+  const bar = $('playerBar');
+
+  // Full player: drag down to collapse, horizontal swipe to change track.
+  if (npSheet) {
+    const panel = npSheet.querySelector('.np-panel');
+    if (panel) {
+      let g = null;
+      panel.addEventListener(
+        'touchstart',
+        (e) => {
+          if (npSheet.hidden || e.touches.length !== 1) return;
+          if (isInteractive(e.target)) return;
+          const t = e.touches[0];
+          g = { x: t.clientX, y: t.clientY, t: Date.now(), axis: '', dy: 0, rawDy: 0, lastDx: 0 };
+        },
+        { passive: true }
+      );
+      panel.addEventListener(
+        'touchmove',
+        (e) => {
+          if (!g || e.touches.length !== 1) return;
+          const t = e.touches[0];
+          const dx = t.clientX - g.x;
+          const dy = t.clientY - g.y;
+          if (!g.axis) {
+            if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+            if (Math.abs(dy) >= Math.abs(dx)) {
+              const fromHeader = !!(e.target.closest && e.target.closest('.np-head, .np-art-wrap'));
+              if (dy > 0 && (panel.scrollTop <= 0 || fromHeader)) {
+                g.axis = 'y';
+                npSheet.classList.add('dragging');
+              } else {
+                g = null;
+                return;
+              }
+            } else {
+              g.axis = 'x';
+            }
+          }
+          if (g.axis === 'y') {
+            e.preventDefault();
+            const raw = Math.max(0, dy);
+            const eased = raw <= 180 ? raw : 180 + (raw - 180) * 0.42;
+            g.rawDy = raw;
+            g.dy = eased;
+            npSheet.style.transform = `translate3d(0, ${eased}px, 0)`;
+          } else if (g.axis === 'x') {
+            e.preventDefault();
+            const clamped = Math.max(-140, Math.min(140, dx));
+            g.lastDx = dx;
+            panel.style.transform = `translate3d(${clamped * 0.22}px, 0, 0)`;
+          }
+        },
+        { passive: false }
+      );
+      const end = () => {
+        if (!g) return;
+        const s = g;
+        g = null;
+        const dt = Math.max(1, Date.now() - s.t);
+        npSheet.classList.remove('dragging');
+        panel.style.transform = '';
+        if (s.axis === 'y') {
+          const v = s.rawDy / dt;
+          if (s.dy > Math.min(120, (window.innerHeight || 600) * 0.16) || v > 0.55) {
+            closeNowPlaying({ animate: true });
+          } else {
+            npSheet.style.transform = '';
+          }
+        } else if (s.axis === 'x') {
+          const threshold = Math.min(70, (window.innerWidth || 360) * 0.18);
+          if (s.lastDx <= -threshold) manualNext();
+          else if (s.lastDx >= threshold) manualPrev();
+        }
+      };
+      panel.addEventListener('touchend', end);
+      panel.addEventListener('touchcancel', end);
+    }
+  }
+
+  // Queue sheet: drag down to close (only when the list is at its top).
+  if (queueSheet) {
+    const panel = queueSheet.querySelector('.queue-panel');
+    const list = $('queueList');
+    if (panel) {
+      let g = null;
+      panel.addEventListener(
+        'touchstart',
+        (e) => {
+          if (queueSheet.hidden || e.touches.length !== 1) return;
+          if (isInteractive(e.target)) return;
+          if (list && list.contains(e.target) && list.scrollTop > 0) return;
+          const t = e.touches[0];
+          g = { x: t.clientX, y: t.clientY, t: Date.now(), axis: '', dy: 0, rawDy: 0 };
+        },
+        { passive: true }
+      );
+      panel.addEventListener(
+        'touchmove',
+        (e) => {
+          if (!g || e.touches.length !== 1) return;
+          const t = e.touches[0];
+          const dx = t.clientX - g.x;
+          const dy = t.clientY - g.y;
+          if (!g.axis) {
+            if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+            if (Math.abs(dy) < Math.abs(dx) || dy <= 0) {
+              g = null;
+              return;
+            }
+            if (list && list.contains(e.target) && list.scrollTop > 0) {
+              g = null;
+              return;
+            }
+            g.axis = 'y';
+            queueSheet.classList.add('dragging');
+          }
+          if (g.axis === 'y') {
+            e.preventDefault();
+            const raw = Math.max(0, dy);
+            const eased = raw <= 180 ? raw : 180 + (raw - 180) * 0.42;
+            g.rawDy = raw;
+            g.dy = eased;
+            panel.style.transform = `translate3d(0, ${eased}px, 0)`;
+            const backdrop = $('queueBackdrop');
+            if (backdrop) backdrop.style.opacity = String(Math.max(0.2, 1 - eased / 420));
+          }
+        },
+        { passive: false }
+      );
+      const end = () => {
+        if (!g) return;
+        const s = g;
+        g = null;
+        const dt = Math.max(1, Date.now() - s.t);
+        queueSheet.classList.remove('dragging');
+        if (s.axis === 'y') {
+          const v = s.rawDy / dt;
+          if (s.dy > Math.min(110, (window.innerHeight || 600) * 0.14) || v > 0.55) {
+            closeQueueSheet({ animate: true });
+          } else {
+            panel.style.transform = '';
+            const backdrop = $('queueBackdrop');
+            if (backdrop) backdrop.style.opacity = '';
+          }
+        } else {
+          panel.style.transform = '';
+        }
+      };
+      panel.addEventListener('touchend', end);
+      panel.addEventListener('touchcancel', end);
+    }
+  }
+
+  // Mini player bar: swipe up opens the full player, horizontal changes track.
+  if (bar && npSheet) {
+    let g = null;
+    bar.addEventListener(
+      'touchstart',
+      (e) => {
+        if (e.touches.length !== 1 || !currentTrack) return;
+        if (isInteractive(e.target)) return;
+        const t = e.touches[0];
+        g = { x: t.clientX, y: t.clientY, t: Date.now(), axis: '', rawDy: 0, lastDx: 0 };
+      },
+      { passive: true }
+    );
+    bar.addEventListener(
+      'touchmove',
+      (e) => {
+        if (!g || e.touches.length !== 1) return;
+        const t = e.touches[0];
+        const dx = t.clientX - g.x;
+        const dy = t.clientY - g.y;
+        if (!g.axis) {
+          if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+          if (Math.abs(dy) >= Math.abs(dx)) {
+            if (dy < 0) {
+              g.axis = 'up';
+              const h = npSheet.offsetHeight || window.innerHeight || 700;
+              npSheet.hidden = false;
+              npSheet.classList.add('dragging');
+              npSheet.dataset.gestureDrag = '1';
+              npSheet.style.transform = `translate3d(0, ${h}px, 0)`;
+              document.body.classList.add('np-open');
+              updateNowPlayingUI();
+              onTimeUpdate(player.currentTime, player.duration || (currentTrack.durationMs || 0) / 1000);
+            } else {
+              g = null;
+              return;
+            }
+          } else {
+            g.axis = 'x';
+          }
+        }
+        if (g.axis === 'up') {
+          e.preventDefault();
+          const h = npSheet.offsetHeight || window.innerHeight || 700;
+          const offset = Math.max(0, h + dy);
+          g.rawDy = dy;
+          npSheet.style.transform = `translate3d(0, ${offset}px, 0)`;
+        } else if (g.axis === 'x') {
+          e.preventDefault();
+          g.lastDx = dx;
+        }
+      },
+      { passive: false }
+    );
+    const end = () => {
+      if (!g) return;
+      const s = g;
+      g = null;
+      const dt = Math.max(1, Date.now() - s.t);
+      if (s.axis === 'up') {
+        const h = npSheet.offsetHeight || window.innerHeight || 700;
+        const moved = -s.rawDy;
+        const velocity = moved / dt;
+        npSheet.classList.remove('dragging');
+        if (moved > Math.min(110, h * 0.18) || velocity > 0.5) {
+          delete npSheet.dataset.gestureDrag;
+          npSheet.style.transform = '';
+          openNowPlaying();
+        } else {
+          npSheet.style.transform = 'translate3d(0, 100%, 0)';
+          setTimeout(() => {
+            if (npSheet.dataset.gestureDrag === '1') {
+              delete npSheet.dataset.gestureDrag;
+              npSheet.hidden = true;
+              npSheet.style.transform = '';
+              document.body.classList.remove('np-open');
+            }
+          }, 300);
+        }
+      } else if (s.axis === 'x') {
+        const threshold = Math.min(60, (window.innerWidth || 360) * 0.16);
+        if (s.lastDx <= -threshold) manualNext();
+        else if (s.lastDx >= threshold) manualPrev();
+      }
+    };
+    bar.addEventListener('touchend', end);
+    bar.addEventListener('touchcancel', end);
+  }
+}
+
 function wireEvents() {
+  wireGestures();
+
+  // Artist name in any track card / player -> autofill search and run it.
+  document.addEventListener(
+    'click',
+    (e) => {
+      const el = e.target && e.target.closest ? e.target.closest('[data-act="artist"]') : null;
+      if (!el) return;
+      const artist = String(el.getAttribute('data-artist') || el.textContent || '').trim();
+      if (!artist) return;
+      e.preventDefault();
+      e.stopPropagation();
+      searchByArtist(artist);
+    },
+    true
+  );
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    const el = e.target && e.target.closest ? e.target.closest('[data-act="artist"]') : null;
+    if (!el) return;
+    e.preventDefault();
+    searchByArtist(el.getAttribute('data-artist') || el.textContent || '');
+  });
+
   // home
   const homeRoot = $('homeRoot');
   if (homeRoot) {
@@ -4516,6 +5008,16 @@ function wireEvents() {
   });
 
   // settings
+  const spotifyImportBtn = $('spotifyImportBtn');
+  if (spotifyImportBtn) spotifyImportBtn.addEventListener('click', importSpotifyTrack);
+  const spotifyInputEl = $('spotifyInput');
+  if (spotifyInputEl) {
+    spotifyInputEl.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      importSpotifyTrack();
+    });
+  }
   $('proxySave').addEventListener('click', saveProxy);
   const proxyTestBtn = $('proxyTest');
   if (proxyTestBtn) proxyTestBtn.addEventListener('click', runProxyTest);
@@ -4567,6 +5069,7 @@ function init() {
   $('versionLabel').textContent = `VK Music Uncensored PWA v${APP_VERSION} · поиск SoundCloud + YouTube, воспроизведение как в Windows-приложении`;
   $('proxyInput').value = state.config.proxy || '';
   $('searchHint').textContent = searchHintText();
+  setSpotifyStatus('Вставь ссылку на трек — он добавится в каталог и заиграет.');
   $('vkLoginLink').href = Vk.vkAuthUrl();
   syncVkApiCookies();
   renderVkUI();

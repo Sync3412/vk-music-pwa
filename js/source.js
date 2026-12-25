@@ -12,6 +12,8 @@ export function providerLabel(provider) {
       return 'VK';
     case 'yandex':
       return 'Яндекс';
+    case 'spotify':
+      return 'Spotify';
     case 'offline':
       return 'Скачано';
     default:
@@ -29,6 +31,8 @@ export function providerKind(provider) {
       return 'vk';
     case 'yandex':
       return 'ym';
+    case 'spotify':
+      return 'sp';
     case 'offline':
       return 'off';
     default:
@@ -77,7 +81,7 @@ export function trackBadges(
   }
   if (pref) out.push(badge(pref, 'выбор:'));
   if (!out.length) {
-    const origin = track.source === 'vk' ? 'vk' : track.source === 'yandex' ? 'yandex' : '';
+    const origin = track.source === 'vk' ? 'vk' : track.source === 'yandex' ? 'yandex' : track.source === 'spotify' ? 'spotify' : '';
     if (origin) out.push(badge(origin));
   }
   if (track.preview === true) out.push({ provider: '', kind: 'preview', prefix: '', label: 'превью' });
