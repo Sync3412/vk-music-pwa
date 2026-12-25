@@ -3,6 +3,7 @@ import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
 import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, MIN_WAVE_DURATION_MS } from './wave.js';
 import { detectDevice, applyDeviceProfile, watchDeviceProfile } from './device.js';
+import * as Account from './account.js';
 import { buildArtistPlaylists, artistKey } from './artists.js';
 import { Player } from './player.js';
 import { APP_VERSION } from './config.js';
@@ -56,7 +57,30 @@ const api = new Api(
   (event, data) => trace('api', event, data)
 );
 const searchInternet = createInternetSearch(api);
-const persist = () => Store.saveState(state);
+
+/* ------------------------------------------------------------------ */
+/*  Account sync state (js/account.js + worker/accounts.js)            */
+/* ------------------------------------------------------------------ */
+const ACCOUNT_SYNC_DEBOUNCE_MS = 8000;
+const ACCOUNT_SYNC_MIN_GAP_MS = 25000;
+const ACCOUNT_POLL_MS = 60000;
+const accountSync = {
+  session: Account.loadAccountSession(),
+  busy: false,
+  formBusy: false,
+  again: false,
+  mergeNext: false,
+  timer: null,
+  pollTimer: null,
+  lastError: '',
+  lastAttemptAt: 0,
+  generation: 0,
+};
+
+const persist = () => {
+  Store.saveState(state);
+  markAccountDirty();
+};
 let deviceProfile = detectDevice();
 applyDeviceProfile(deviceProfile);
 
@@ -78,6 +102,10 @@ function diagMeta() {
     standalone: deviceProfile.standalone ? 'pwa' : 'browser',
     device: deviceProfile.label,
     deviceProfile: deviceProfile.diag,
+    account: accountSync.session
+      ? `${accountSync.session.login}${accountSync.session.dirty ? ' (не синхронизировано)' : ''}`
+      : '',
+    accountRev: accountSync.session ? accountSync.session.rev : 0,
     proxy: state.config.proxy || 'default',
     proxyActive: api.activeBase || 'unknown',
     proxyFleet: api.proxySummary
@@ -4662,6 +4690,380 @@ function vkLogout() {
 }
 
 /* ------------------------------------------------------------------ */
+/*  Accounts + cloud library sync                                      */
+/* ------------------------------------------------------------------ */
+function accountHasSession() {
+  return !!(accountSync.session && accountSync.session.token);
+}
+
+function accountDeviceInfo() {
+  return {
+    platform: deviceProfile.platform || '',
+    label: deviceProfile.label || '',
+    browser: deviceProfile.browser || '',
+    standalone: !!deviceProfile.standalone,
+    app: 'pwa',
+  };
+}
+
+function markAccountDirty() {
+  if (!accountHasSession()) return;
+  accountSync.generation++;
+  if (!accountSync.session.dirty) {
+    accountSync.session.dirty = true;
+    Account.saveAccountSession(accountSync.session);
+  }
+  scheduleAccountSync();
+}
+
+function scheduleAccountSync(delay = ACCOUNT_SYNC_DEBOUNCE_MS) {
+  if (!accountHasSession()) return;
+  if (accountSync.timer) clearTimeout(accountSync.timer);
+  const since = Date.now() - accountSync.lastAttemptAt;
+  const minWait = since < ACCOUNT_SYNC_MIN_GAP_MS ? ACCOUNT_SYNC_MIN_GAP_MS - since : 0;
+  const wait = Math.max(400, Number(delay) || 0, minWait);
+  accountSync.timer = setTimeout(() => {
+    accountSync.timer = null;
+    runAccountSync({ silent: true }).catch(() => {});
+  }, wait);
+}
+
+function applyAccountLibrary(data) {
+  if (!data || typeof data !== 'object') return false;
+  const before = JSON.stringify(Store.buildSyncData(state));
+  Store.applySyncData(state, data);
+  const changed = before !== JSON.stringify(Store.buildSyncData(state));
+  if (changed) {
+    Store.saveState(state);
+    refreshLibraryViews();
+    trace('account', 'library-updated', {
+      tracks: Object.keys(state.catalog || {}).length,
+      favorites: (state.favorites || []).length,
+      playlists: (state.playlists || []).length,
+      history: (state.history || []).length,
+    });
+  }
+  return changed;
+}
+
+async function runAccountSync({ silent = true, merge = false } = {}) {
+  if (!accountHasSession()) {
+    renderAccountUI();
+    return false;
+  }
+  if (accountSync.busy) {
+    accountSync.again = true;
+    if (merge) accountSync.mergeNext = true;
+    return false;
+  }
+  const session = accountSync.session;
+  const base = Account.accountBaseUrl();
+  const token = session.token;
+  const wantMerge = !!merge || !!accountSync.mergeNext;
+  accountSync.mergeNext = false;
+  const hasLocalChanges = !!session.dirty || wantMerge;
+  const generation = accountSync.generation;
+  accountSync.busy = true;
+  accountSync.lastAttemptAt = Date.now();
+  renderAccountUI();
+  try {
+    if (hasLocalChanges) {
+      const res = await Account.syncAccountLibrary(base, token, {
+        data: Store.buildSyncData(state),
+        baseRev: wantMerge ? null : Number(session.rev) || 0,
+        device: accountDeviceInfo(),
+      });
+      if (accountSync.session !== session) return false;
+      accountSync.session.rev = Number(res.rev) || 0;
+      if (accountSync.generation === generation) {
+        applyAccountLibrary(res.data);
+        accountSync.session.dirty = false;
+        accountSync.session.lastSyncAt = Date.now();
+        Account.saveAccountSession(accountSync.session);
+      } else {
+        // Local edits landed mid-request: keep them, re-merge against the new rev.
+        accountSync.session.dirty = true;
+        accountSync.mergeNext = true;
+        Account.saveAccountSession(accountSync.session);
+        accountSync.again = true;
+      }
+    } else {
+      const res = await Account.pullAccountLibrary(base, token);
+      if (accountSync.session !== session) return false;
+      if (Number(res.rev) > (Number(session.rev) || 0) && res.data) {
+        if (accountSync.generation === generation) {
+          applyAccountLibrary(res.data);
+          accountSync.session.rev = Number(res.rev) || 0;
+          accountSync.session.lastSyncAt = Date.now();
+          Account.saveAccountSession(accountSync.session);
+        } else {
+          accountSync.mergeNext = true;
+          accountSync.again = true;
+        }
+      }
+    }
+    accountSync.lastError = '';
+    return true;
+  } catch (e) {
+    const status = Number(e && e.status) || 0;
+    const msg = e && e.message ? e.message : String(e);
+    if (status === 401) {
+      accountSync.session = null;
+      accountSync.mergeNext = false;
+      accountSync.again = false;
+      Account.saveAccountSession(null);
+      accountSync.lastError = msg || 'Сессия истекла — войди заново';
+      trace('account', 'session-expired', { error: accountSync.lastError });
+      toast('Аккаунт: ' + accountSync.lastError, 3200);
+    } else {
+      accountSync.lastError = msg;
+      trace('account', 'sync-failed', { error: msg });
+      if (!silent) toast('Аккаунт: ' + msg, 3200);
+    }
+    return false;
+  } finally {
+    accountSync.busy = false;
+    renderAccountUI();
+    if (accountSync.again && accountHasSession()) {
+      accountSync.again = false;
+      scheduleAccountSync(1500);
+    }
+  }
+}
+
+async function accountAuth(mode) {
+  if (accountSync.formBusy) return;
+  const loginEl = $('accountLoginInput');
+  const passEl = $('accountPasswordInput');
+  const login = loginEl ? loginEl.value.trim() : '';
+  const password = passEl ? passEl.value : '';
+  const loginErr = Account.validateLogin(login);
+  if (loginErr) {
+    accountSync.lastError = loginErr;
+    renderAccountUI();
+    return;
+  }
+  const passErr = mode === 'register'
+    ? Account.validatePassword(password)
+    : password ? '' : 'Введи пароль';
+  if (passErr) {
+    accountSync.lastError = passErr;
+    renderAccountUI();
+    return;
+  }
+  accountSync.formBusy = true;
+  accountSync.lastError = '';
+  renderAccountUI();
+  const base = Account.accountBaseUrl();
+  try {
+    const res = mode === 'register'
+      ? await Account.registerAccount(base, { login, password, device: accountDeviceInfo() })
+      : await Account.loginAccount(base, { login, password, device: accountDeviceInfo() });
+    if (!res || !res.token) throw new Error('Сервер не выдал токен сессии');
+    accountSync.session = {
+      token: String(res.token),
+      login: String((res.user && res.user.login) || login),
+      uid: String((res.user && res.user.uid) || ''),
+      expiresAt: Number(res.expiresAt) || 0,
+      rev: 0,
+      dirty: false,
+      lastSyncAt: 0,
+    };
+    Account.saveAccountSession(accountSync.session);
+    if (passEl) passEl.value = '';
+    startAccountPolling();
+    trace('account', mode === 'register' ? 'registered' : 'logged-in', { login: accountSync.session.login });
+    accountSync.formBusy = false;
+    renderAccountUI();
+    toast(mode === 'register' ? 'Аккаунт создан — синхронизирую музыку' : 'Вход выполнен — синхронизирую музыку', 2400);
+    await runAccountSync({ silent: false, merge: true });
+  } catch (e) {
+    accountSync.lastError = e && e.message ? e.message : String(e);
+    trace('account', mode === 'register' ? 'register-failed' : 'login-failed', { error: accountSync.lastError });
+  } finally {
+    accountSync.formBusy = false;
+    renderAccountUI();
+  }
+}
+
+async function accountLogout() {
+  if (!accountHasSession()) return;
+  const token = accountSync.session.token;
+  if (accountSync.timer) {
+    clearTimeout(accountSync.timer);
+    accountSync.timer = null;
+  }
+  accountSync.session = null;
+  accountSync.lastError = '';
+  accountSync.mergeNext = false;
+  accountSync.again = false;
+  Account.saveAccountSession(null);
+  renderAccountUI();
+  try {
+    await Account.logoutAccount(Account.accountBaseUrl(), token);
+  } catch {
+    // token stays valid server-side until TTL; local copy is already gone
+  }
+  trace('account', 'logout');
+  toast('Вы вышли из аккаунта. Музыка осталась на устройстве', 2600);
+}
+
+async function manualAccountSync() {
+  if (!accountHasSession()) return;
+  accountSync.lastError = '';
+  const ok = await runAccountSync({ silent: false });
+  if (ok) toast('Синхронизировано', 1600);
+  renderAccountUI();
+}
+
+async function accountChangePassword() {
+  if (!accountHasSession() || accountSync.formBusy) return;
+  const currentEl = $('accountCurrentPassword');
+  const nextEl = $('accountNewPassword');
+  const current = currentEl ? currentEl.value : '';
+  const next = nextEl ? nextEl.value : '';
+  if (!current) {
+    accountSync.lastError = 'Введи текущий пароль';
+    renderAccountUI();
+    return;
+  }
+  const err = Account.validatePassword(next);
+  if (err) {
+    accountSync.lastError = err;
+    renderAccountUI();
+    return;
+  }
+  accountSync.formBusy = true;
+  accountSync.lastError = '';
+  renderAccountUI();
+  try {
+    await Account.changeAccountPassword(Account.accountBaseUrl(), accountSync.session.token, { current, next });
+    if (currentEl) currentEl.value = '';
+    if (nextEl) nextEl.value = '';
+    toast('Пароль изменён. Остальные устройства нужно войти заново', 2800);
+    trace('account', 'password-changed');
+  } catch (e) {
+    accountSync.lastError = e && e.message ? e.message : String(e);
+  } finally {
+    accountSync.formBusy = false;
+    renderAccountUI();
+  }
+}
+
+async function accountDelete() {
+  if (!accountHasSession() || accountSync.formBusy) return;
+  const passEl = $('accountCurrentPassword');
+  const password = passEl ? passEl.value : '';
+  if (!password) {
+    accountSync.lastError = 'Введи пароль для удаления аккаунта';
+    renderAccountUI();
+    return;
+  }
+  if (!window.confirm('Удалить аккаунт и облачную копию музыки? На этом устройстве музыка останется.')) return;
+  accountSync.formBusy = true;
+  accountSync.lastError = '';
+  renderAccountUI();
+  try {
+    await Account.deleteAccount(Account.accountBaseUrl(), accountSync.session.token, { password });
+    if (passEl) passEl.value = '';
+    accountSync.session = null;
+    accountSync.mergeNext = false;
+    accountSync.again = false;
+    Account.saveAccountSession(null);
+    toast('Аккаунт и облачная копия удалены', 2600);
+    trace('account', 'deleted');
+  } catch (e) {
+    accountSync.lastError = e && e.message ? e.message : String(e);
+  } finally {
+    accountSync.formBusy = false;
+    renderAccountUI();
+  }
+}
+
+function accountCountsLine() {
+  const favCount = (state.favorites || []).length + (state.onlineFavorites || []).length;
+  return `Треков: ${Object.keys(state.catalog || {}).length} · Избранное: ${favCount} · Плейлисты: ${(state.playlists || []).length} · История: ${(state.history || []).length}`;
+}
+
+function renderAccountUI() {
+  const out = $('accountSignedOut');
+  const inn = $('accountSignedIn');
+  const statusEl = $('accountStatus');
+  if (!out || !inn || !statusEl) return;
+  const session = accountSync.session;
+  const hasSession = !!(session && session.token);
+  out.hidden = hasSession;
+  inn.hidden = !hasSession;
+  const busy = accountSync.formBusy;
+  const loginBtn = $('accountLoginBtn');
+  const regBtn = $('accountRegisterBtn');
+  const syncBtn = $('accountSyncBtn');
+  const logoutBtn = $('accountLogoutBtn');
+  const changeBtn = $('accountChangePasswordBtn');
+  const deleteBtn = $('accountDeleteBtn');
+  if (loginBtn) loginBtn.disabled = busy;
+  if (regBtn) regBtn.disabled = busy;
+  if (syncBtn) syncBtn.disabled = busy || accountSync.busy;
+  if (logoutBtn) logoutBtn.disabled = busy;
+  if (changeBtn) changeBtn.disabled = busy;
+  if (deleteBtn) deleteBtn.disabled = busy;
+
+  let text = '';
+  let cls = 'status';
+  if (!hasSession) {
+    if (accountSync.lastError) {
+      text = accountSync.lastError;
+      cls = 'status err';
+    } else if (busy) {
+      text = 'Подключаюсь к серверу аккаунтов…';
+    } else {
+      text = 'Войди или создай аккаунт — избранное, плейлисты, история и настройки волны будут в облаке.';
+    }
+  } else {
+    const who = $('accountWho');
+    if (who) who.textContent = `Вы вошли: ${session.login || 'аккаунт'} · ${accountCountsLine()}`;
+    if (accountSync.lastError) {
+      text = accountSync.lastError;
+      cls = 'status err';
+    } else if (busy) {
+      text = 'Отправляю изменения…';
+    } else if (accountSync.busy) {
+      text = 'Синхронизация…';
+    } else if (session.dirty) {
+      text = 'Есть локальные изменения — отправлю в облако…';
+    } else if (session.lastSyncAt) {
+      const d = new Date(session.lastSyncAt);
+      const hh = String(d.getHours()).padStart(2, '0');
+      const mm = String(d.getMinutes()).padStart(2, '0');
+      text = `Сохранено в облаке в ${hh}:${mm}`;
+      cls = 'status ok';
+    } else {
+      text = 'Готово к синхронизации';
+    }
+  }
+  statusEl.textContent = text;
+  statusEl.className = cls;
+}
+
+function startAccountPolling() {
+  if (accountSync.pollTimer) return;
+  accountSync.pollTimer = setInterval(() => {
+    if (!accountHasSession()) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    runAccountSync({ silent: true }).catch(() => {});
+  }, ACCOUNT_POLL_MS);
+}
+
+function initAccountSync() {
+  renderAccountUI();
+  if (!accountHasSession()) return;
+  startAccountPolling();
+  setTimeout(() => {
+    if (accountHasSession()) runAccountSync({ silent: true }).catch(() => {});
+  }, 700);
+}
+
+/* ------------------------------------------------------------------ */
 /*  Tabs + wiring                                                      */
 /* ------------------------------------------------------------------ */
 function setTab(name) {
@@ -4679,6 +5081,7 @@ function setTab(name) {
   if (name === 'settings') {
     checkHealth();
     renderLogs();
+    renderAccountUI();
   }
 }
 
@@ -5328,6 +5731,34 @@ function wireEvents() {
   $('vkTokenApplyBtn').addEventListener('click', applyVkToken);
   $('vkImportBtn').addEventListener('click', runVkImport);
   $('vkLogoutBtn').addEventListener('click', vkLogout);
+  const accountLoginBtn = $('accountLoginBtn');
+  if (accountLoginBtn) accountLoginBtn.addEventListener('click', () => accountAuth('login'));
+  const accountRegisterBtn = $('accountRegisterBtn');
+  if (accountRegisterBtn) accountRegisterBtn.addEventListener('click', () => accountAuth('register'));
+  const accountLogoutBtn = $('accountLogoutBtn');
+  if (accountLogoutBtn) accountLogoutBtn.addEventListener('click', accountLogout);
+  const accountSyncBtn = $('accountSyncBtn');
+  if (accountSyncBtn) accountSyncBtn.addEventListener('click', manualAccountSync);
+  const accountChangePasswordBtn = $('accountChangePasswordBtn');
+  if (accountChangePasswordBtn) accountChangePasswordBtn.addEventListener('click', accountChangePassword);
+  const accountDeleteBtn = $('accountDeleteBtn');
+  if (accountDeleteBtn) accountDeleteBtn.addEventListener('click', accountDelete);
+  const accountPasswordInput = $('accountPasswordInput');
+  if (accountPasswordInput) {
+    accountPasswordInput.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      accountAuth('login');
+    });
+  }
+  const accountLoginInput = $('accountLoginInput');
+  if (accountLoginInput) {
+    accountLoginInput.addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      if (accountPasswordInput) accountPasswordInput.focus();
+    });
+  }
   $('clearMapBtn').addEventListener('click', () => {
     state.sourceMap = {};
     persist();
@@ -5335,18 +5766,28 @@ function wireEvents() {
     toast('Кэш сопоставлений очищен');
   });
   $('resetBtn').addEventListener('click', () => {
-    if (!window.confirm('Сбросить каталог, плейлисты, избранное, токены и настройки?')) return;
+    if (!window.confirm('Сбросить каталог, плейлисты, избранное, токены и настройки на этом устройстве? Облако аккаунта не удаляется.')) return;
     localStorage.removeItem('vkmu_pwa_v1');
+    if (accountHasSession()) {
+      accountSync.session.rev = 0;
+      accountSync.session.dirty = true;
+      accountSync.session.lastSyncAt = 0;
+      Account.saveAccountSession(accountSync.session);
+    }
     location.reload();
   });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
       syncPlayBtn();
       if (api.probeStale(60000)) api.probeFleet().then(onProxyProbe).catch(() => {});
+      if (accountHasSession()) runAccountSync({ silent: true }).catch(() => {});
+    } else if (accountHasSession() && accountSync.session.dirty) {
+      runAccountSync({ silent: true }).catch(() => {});
     }
   });
   window.addEventListener('online', () => {
     if (api.probeStale(30000)) api.probeFleet().then(onProxyProbe).catch(() => {});
+    if (accountHasSession()) runAccountSync({ silent: true }).catch(() => {});
   });
 }
 
@@ -5379,6 +5820,8 @@ function init() {
   renderProxyFleet();
   checkHealth();
   api.startProxyWatch({ onUpdate: onProxyProbe });
+  renderAccountUI();
+  initAccountSync();
   buildWavePreview();
   setWaveFiltersOpen(waveActiveFilterCount() > 0);
   if (vkHasCookies() && !state.playlists.some((p) => p && p.source === 'vk')) {

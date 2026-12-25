@@ -176,6 +176,40 @@
       <section class="tab" id="view-settings" hidden>
         <h1 class="screen-title">Настройки</h1>
 
+        <div class="card" id="accountCard">
+          <h2>Аккаунт</h2>
+          <p class="hint">Один аккаунт на всех устройствах: избранное, плейлисты, история, «Моя волна» и настройки сохраняются в облаке. Тот же логин подключишь и в будущем Windows-порте.</p>
+          <div id="accountSignedOut">
+            <div class="row wrap account-fields">
+              <input id="accountLoginInput" type="text" placeholder="Логин" autocapitalize="off" autocomplete="username" spellcheck="false" />
+              <input id="accountPasswordInput" type="password" placeholder="Пароль (от 6 символов)" autocomplete="current-password" />
+            </div>
+            <div class="row wrap" style="margin-top:8px">
+              <button id="accountLoginBtn" class="btn primary" type="button">Войти</button>
+              <button id="accountRegisterBtn" class="btn" type="button">Создать аккаунт</button>
+            </div>
+          </div>
+          <div id="accountSignedIn" hidden>
+            <div id="accountWho" class="status"></div>
+            <div class="row wrap">
+              <button id="accountSyncBtn" class="btn primary" type="button">Синхронизировать</button>
+              <button id="accountLogoutBtn" class="btn ghost" type="button">Выйти</button>
+            </div>
+            <details id="accountManage" class="guide">
+              <summary>Сменить пароль / удалить аккаунт</summary>
+              <label class="field-label" for="accountCurrentPassword">Текущий пароль</label>
+              <input id="accountCurrentPassword" type="password" autocomplete="current-password" />
+              <label class="field-label" for="accountNewPassword">Новый пароль</label>
+              <input id="accountNewPassword" type="password" autocomplete="new-password" />
+              <div class="row wrap" style="margin-top:8px">
+                <button id="accountChangePasswordBtn" class="btn" type="button">Сменить пароль</button>
+                <button id="accountDeleteBtn" class="btn ghost danger" type="button">Удалить аккаунт</button>
+              </div>
+            </details>
+          </div>
+          <div id="accountStatus" class="status"></div>
+        </div>
+
         <div class="card">
           <h2>Прокси</h2>
           <p class="hint">Пул Cloudflare Worker/Pages: приложение в фоне проверяет все адреса и само выбирает самый быстрый для поиска, SoundCloud и YouTube. Поле ниже — ручной приоритет; пусто — только пул.</p>

@@ -444,3 +444,88 @@ export function pruneUnreferencedTracks(state) {
   }
   return removed;
 }
+
+/* ------------------------------------------------------------------ */
+/*  Cloud account sync snapshot (js/account.js + worker/accounts.js)   */
+/* ------------------------------------------------------------------ */
+
+// Device-local settings (proxy URL) and auth secrets (VK cookies/tokens,
+// Yandex tokens) are intentionally absent from this list and never leave
+// localStorage.
+export const SYNC_CONFIG_KEYS = [
+  'volume',
+  'repeat',
+  'shuffle',
+  'waveMode',
+  'waveLang',
+  'waveGenres',
+  'waveMoods',
+  'waveEras',
+  'waveHideExplicit',
+  'waveHideRemixes',
+  'waveMaxDuration',
+  'waveSources',
+];
+
+/** Build the library snapshot uploaded to the account worker. */
+export function buildSyncData(state) {
+  const s = state || {};
+  const config = {};
+  if (s.config && typeof s.config === 'object') {
+    for (const key of SYNC_CONFIG_KEYS) {
+      if (s.config[key] !== undefined) config[key] = s.config[key];
+    }
+  }
+  return {
+    v: 1,
+    catalog: s.catalog && typeof s.catalog === 'object' ? s.catalog : {},
+    playlists: Array.isArray(s.playlists) ? s.playlists : [],
+    favorites: Array.isArray(s.favorites) ? s.favorites : [],
+    onlineFavorites: Array.isArray(s.onlineFavorites) ? s.onlineFavorites : [],
+    sourceMap: s.sourceMap && typeof s.sourceMap === 'object' ? s.sourceMap : {},
+    sourcePrefs: s.sourcePrefs && typeof s.sourcePrefs === 'object' ? s.sourcePrefs : {},
+    waveStats: s.waveStats && typeof s.waveStats === 'object' ? s.waveStats : {},
+    wavePool: s.wavePool && typeof s.wavePool === 'object' ? s.wavePool : {},
+    waveDisliked: Array.isArray(s.waveDisliked) ? s.waveDisliked : [],
+    history: Array.isArray(s.history) ? s.history : [],
+    config,
+  };
+}
+
+/**
+ * Apply a merged library snapshot from the account worker into local state,
+ * preserving device-local config (proxy, VK/Yandex tokens).
+ */
+export function applySyncData(state, data) {
+  if (!state || !data || typeof data !== 'object') return false;
+  state.catalog = data.catalog && typeof data.catalog === 'object' ? data.catalog : {};
+  state.playlists = Array.isArray(data.playlists) ? data.playlists : [];
+  state.favorites = Array.isArray(data.favorites)
+    ? data.favorites.filter((id) => typeof id === 'string')
+    : [];
+  state.onlineFavorites = Array.isArray(data.onlineFavorites)
+    ? data.onlineFavorites.filter((t) => t && t.id)
+    : [];
+  state.sourceMap = data.sourceMap && typeof data.sourceMap === 'object' ? data.sourceMap : {};
+  state.sourcePrefs = data.sourcePrefs && typeof data.sourcePrefs === 'object' ? data.sourcePrefs : {};
+  state.waveStats = data.waveStats && typeof data.waveStats === 'object' ? data.waveStats : {};
+  state.wavePool = data.wavePool && typeof data.wavePool === 'object' ? data.wavePool : {};
+  state.waveDisliked = Array.isArray(data.waveDisliked)
+    ? data.waveDisliked.filter((id) => typeof id === 'string')
+    : [];
+  state.history = Array.isArray(data.history)
+    ? data.history.filter((e) => e && e.id && e.track && typeof e.track === 'object').slice(0, HISTORY_MAX)
+    : [];
+  const syncConfig = data.config && typeof data.config === 'object' ? data.config : {};
+  const nextConfig = { ...(state.config || {}) };
+  for (const key of SYNC_CONFIG_KEYS) {
+    if (syncConfig[key] !== undefined) nextConfig[key] = syncConfig[key];
+  }
+  nextConfig.repeat = normalizeRepeat(nextConfig.repeat);
+  nextConfig.shuffle = !!nextConfig.shuffle;
+  for (const key of ['waveGenres', 'waveMoods', 'waveEras', 'waveSources']) {
+    nextConfig[key] = Array.isArray(nextConfig[key]) ? nextConfig[key].filter((s) => typeof s === 'string') : [];
+  }
+  state.config = nextConfig;
+  return true;
+}

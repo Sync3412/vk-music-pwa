@@ -5,3 +5,9 @@ workers_dev = true
 # Optional: pin a SoundCloud web client_id if scraping is blocked from Cloudflare egress:
 # [vars]
 # SC_CLIENT_ID = "xxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+#
+# Accounts + cloud library KV (`wrangler kv namespace create vkmu-accounts`).
+# Cloudflare free tier: 100k reads/day, 1k writes/day, 1 GB storage.
+[[kv_namespaces]]
+binding = "ACCOUNTS"
+id = "21eff509ddae40dea5ab865d7ccf130e"

@@ -2,6 +2,8 @@
 // Uses only Web-standard APIs (fetch, Request, Response) so both runtimes execute
 // the exact same proxy code.
 
+import { handleAccount } from './accounts.js';
+
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
 const SC_API = 'https://api-v2.soundcloud.com';
@@ -2804,6 +2806,7 @@ export async function handle(request, env = {}, ctx = null) {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
   try {
+    if (url.pathname.startsWith('/account/')) return await handleAccount(request, url, env);
     if (url.pathname === '/health')
       return json(
         {

@@ -36,6 +36,55 @@ function readBody(req) {
   });
 }
 
+// File-backed stand-in for the Cloudflare KV namespace used by the accounts
+// API, so `node server.mjs` can register/login/sync locally too.
+function makeLocalKv() {
+  const file = path.join(ROOT, '.wrangler', 'local-accounts-kv.json');
+  let data = {};
+  try {
+    const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (parsed && typeof parsed === 'object') data = parsed;
+  } catch {
+    data = {};
+  }
+  let saveTimer = null;
+  const flush = () => {
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, JSON.stringify(data));
+    } catch {
+      // local dev cache write failure is non-fatal
+    }
+  };
+  const schedule = () => {
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(flush, 50);
+  };
+  return {
+    async get(key) {
+      const entry = data[key];
+      if (!entry) return null;
+      if (entry.exp && entry.exp < Date.now()) {
+        delete data[key];
+        schedule();
+        return null;
+      }
+      return entry.v;
+    },
+    async put(key, value, opts = {}) {
+      const ttl = Number(opts && opts.expirationTtl) || 0;
+      data[key] = { v: String(value), exp: ttl > 0 ? Date.now() + ttl * 1000 : 0 };
+      schedule();
+    },
+    async delete(key) {
+      delete data[key];
+      schedule();
+    },
+  };
+}
+
+const LOCAL_KV = makeLocalKv();
+
 async function proxy(req, res, pathname, search) {
   const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await readBody(req);
   const headers = new Headers();
@@ -50,7 +99,7 @@ async function proxy(req, res, pathname, search) {
     headers,
     body: body && body.length ? body : undefined,
   });
-  const response = await handle(request, {}, { baseUrl: `http://${host}/api` });
+  const response = await handle(request, { ACCOUNTS: LOCAL_KV }, { baseUrl: `http://${host}/api` });
   res.writeHead(response.status, Object.fromEntries(response.headers.entries()));
   res.end(Buffer.from(await response.arrayBuffer()));
 }
@@ -99,6 +148,7 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, LAN ? '0.0.0.0' : '127.0.0.1', () => {
   console.log(`PWA:     http://localhost:${PORT}/`);
   console.log(`Proxy:   http://localhost:${PORT}/api/health`);
+  console.log(`Account: http://localhost:${PORT}/api/account/me`);
   if (LAN) {
     for (const nets of Object.values(os.networkInterfaces())) {
       for (const net of nets || []) {

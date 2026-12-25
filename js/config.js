@@ -61,4 +61,7 @@ export const PAGES_NEUTRAL = [
 export const PROXY_URLS = [...LEGACY, ...WK_WORKERS, ...PAGES_NEUTRAL];
 export const PROXY_FLEET = PROXY_URLS.slice();
 export const PROXY_STATS_KEY = 'vkmu_proxy_stats_v1';
-export const APP_VERSION = '0.7.4';
+// Accounts + cloud library Worker (worker/wrangler.toml, KV binding ACCOUNTS).
+// A future Windows port talks to this same base URL; see docs/ACCOUNT_API.md.
+export const ACCOUNT_URL = 'https://vkmu-accounts.vkmu-proxy-ru1.workers.dev';
+export const APP_VERSION = '0.8.0';

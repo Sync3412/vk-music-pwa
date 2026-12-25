@@ -1472,7 +1472,8 @@ button.playlist-card {
 }
 
 .guide textarea,
-.guide input[type='text'] {
+.guide input[type='text'],
+.guide input[type='password'] {
   width: 100%;
   margin-top: 6px;
   padding: 10px 12px;
@@ -1488,6 +1489,7 @@ button.playlist-card {
 
 .row > input[type='text'],
 .row > input[type='url'],
+.row > input[type='password'],
 .code-box input[type='text'],
 .code-box textarea {
   flex: 1;
@@ -1503,6 +1505,14 @@ button.playlist-card {
   -webkit-appearance: none;
   appearance: none;
   transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+#accountCard .account-fields > input {
+  flex: 1 1 160px;
+}
+
+#accountCard details.guide {
+  margin-top: 12px;
 }
 
 .code-box textarea {
