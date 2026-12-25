@@ -941,26 +941,86 @@ async function post(path, body) {
   );
 }
 
-// 8/1153 from sendOtpSms keeps the subcode, error_text and rpc name in the
-// error string (the old message hid everything but "код 8: Invalid request")
+const error8153 = {
+  error: { error_code: 8, error_subcode: 1153, error_msg: 'Invalid request', error_text: 'Failed to sign in. Please try again later.' },
+};
+
+// sendOtpPush 8/1153 falls back to SMS from getVerificationMethods instead of
+// dying on the first channel (the PWA never reaches the method-switch screen
+// when the primary send fails)
 {
+  const calls = [];
   await withFetchMock(
     async (url) => {
       const u = String(url);
+      calls.push(u);
       if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
       if (u.includes('/method/auth.validateAccount')) {
-        return jsonResponse({ response: { sid: 'SIDX', next_step: { verification_method: 'sms' } } });
+        return jsonResponse({ response: { sid: 'SIDF1', next_step: { verification_method: 'push', has_another_verification_methods: true } } });
       }
       if (u.includes('/method/ecosystem.getVerificationMethods')) {
         return jsonResponse({
-          error: { error_code: 8, error_subcode: 1153, error_msg: 'Invalid request', error_text: 'Failed to sign in. Please try again later.' },
+          response: { methods: [{ name: 'push', can_fallback: false }, { name: 'sms', can_fallback: true }, { name: 'email', can_fallback: true }] },
         });
       }
-      if (u.includes('/method/ecosystem.sendOtpSms')) {
-        return jsonResponse({
-          error: { error_code: 8, error_subcode: 1153, error_msg: 'Invalid request', error_text: 'Failed to sign in. Please try again later.' },
-        });
+      if (u.includes('/method/ecosystem.sendOtpPush')) return jsonResponse(error8153);
+      if (u.includes('/method/ecosystem.sendOtpSms')) return jsonResponse({ response: { status: 'ok' } });
+      if (u.includes('/method/ecosystem.sendOtpEmail')) return jsonResponse({ response: { status: 'ok' } });
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      assert.equal(start.status, 200);
+      assert.equal(start.body.challenge.type, 'otp');
+      assert.equal(start.body.challenge.method, 'sms');
+      assert.ok(calls.some((c) => c.includes('ecosystem.sendOtpPush')));
+      assert.ok(calls.some((c) => c.includes('ecosystem.sendOtpSms')));
+      assert.ok(!calls.some((c) => c.includes('ecosystem.sendOtpEmail')));
+    }
+  );
+}
+
+// getVerificationMethods fails 8/1153 (empty list) and push fails 8/1153:
+// the built-in channels are tried and SMS still gets through
+{
+  const calls = [];
+  await withFetchMock(
+    async (url) => {
+      const u = String(url);
+      calls.push(u);
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validateAccount')) {
+        return jsonResponse({ response: { sid: 'SIDF2', next_step: { verification_method: 'push' } } });
       }
+      if (u.includes('/method/ecosystem.getVerificationMethods')) return jsonResponse(error8153);
+      if (u.includes('/method/ecosystem.sendOtpPush')) return jsonResponse(error8153);
+      if (u.includes('/method/ecosystem.sendOtpSms')) return jsonResponse({ response: { status: 'ok' } });
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      assert.equal(start.status, 200);
+      assert.equal(start.body.challenge.type, 'otp');
+      assert.equal(start.body.challenge.method, 'sms');
+      assert.ok(calls.some((c) => c.includes('ecosystem.sendOtpSms')));
+    }
+  );
+}
+
+// all send channels fail 8/1153: error keeps subcode, error_text, tried list
+// and the getVerificationMethods diagnostic
+{
+  const calls = [];
+  await withFetchMock(
+    async (url) => {
+      const u = String(url);
+      calls.push(u);
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validateAccount')) {
+        return jsonResponse({ response: { sid: 'SIDX', next_step: { verification_method: 'push' } } });
+      }
+      if (u.includes('/method/ecosystem.getVerificationMethods')) return jsonResponse(error8153);
+      if (u.includes('/method/ecosystem.sendOtp')) return jsonResponse(error8153);
       throw new Error('unexpected ' + u);
     },
     async () => {
@@ -969,7 +1029,9 @@ async function post(path, body) {
       assert.match(start.body.error, /код 8\/1153/);
       assert.match(start.body.error, /Invalid request/);
       assert.match(start.body.error, /Failed to sign in\. Please try again later\./);
-      assert.match(start.body.error, /ecosystem\.sendOtpSms/);
+      assert.match(start.body.error, /ecosystem\.sendOtpPush/);
+      assert.match(start.body.error, /пробовал: push,sms,email/);
+      assert.match(start.body.error, /getVerificationMethods: 8\/1153/);
     }
   );
 }

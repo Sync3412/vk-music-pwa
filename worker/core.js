@@ -1281,24 +1281,38 @@ function vkLoginPasswordChallenge(state) {
   };
 }
 
-function vkLoginSendErrorText(err, method) {
+function vkLoginSendErrorText(err, method, state, tried) {
   const diag = vkLoginErrorDiag(method, err);
   const code = diag.error_code;
   const sub = diag.error_subcode;
   const msg = String((err && (err.error_msg || err.error_text || err.error_description)) || '').trim();
   const text = String((err && err.error_text) || '').trim();
   const where = diag.method ? ` [${diag.method}]` : '';
+  let out;
   if (code === VK_LOGIN_SEND_OTP_FLOOD) {
-    return `VK временно ограничил отправку кода — подожди минуту или выбери другой способ${where}`;
-  }
-  if (code === VK_LOGIN_SEND_OTP_ERROR) {
-    return `VK не смог отправить код этим способом${msg ? `: ${msg}` : ''}${where} — выбери другой способ`;
-  }
-  if (code) {
+    out = `VK временно ограничил отправку кода — подожди минуту или выбери другой способ${where}`;
+  } else if (code === VK_LOGIN_SEND_OTP_ERROR) {
+    out = `VK не смог отправить код этим способом${msg ? `: ${msg}` : ''}${where} — выбери другой способ`;
+  } else if (code) {
     const detail = [msg, text && text !== msg ? text : ''].filter(Boolean).join(' — ') || 'ошибка VK';
-    return `VK не отправил код подтверждения (код ${sub ? `${code}/${sub}` : code}): ${detail}${where}`;
+    out = `VK не отправил код подтверждения (код ${sub ? `${code}/${sub}` : code}): ${detail}${where}`;
+  } else {
+    out = `VK не отправил код подтверждения: ${msg || 'ошибка сети'}${where}`;
   }
-  return `VK не отправил код подтверждения: ${msg || 'ошибка сети'}${where}`;
+  const extras = [];
+  if (Array.isArray(tried) && tried.length > 1) extras.push(`пробовал: ${tried.join(',')}`);
+  const md = state && state.methodsDiag;
+  if (md && md.method) {
+    const mdCode = md.error_code
+      ? md.error_subcode
+        ? `${md.error_code}/${md.error_subcode}`
+        : String(md.error_code)
+      : '';
+    const mdMsg = [mdCode, md.error_msg || md.error_text].filter(Boolean).join(' ');
+    extras.push(`getVerificationMethods: ${mdMsg || 'ошибка'}`);
+  }
+  if (extras.length) out += ` (${extras.join('; ')})`;
+  return out.slice(0, 390);
 }
 
 async function vkLoginSendOtp(state, jar, method, payload) {
@@ -1325,10 +1339,15 @@ async function vkLoginSendOtp(state, jar, method, payload) {
   return { ok: true, rpc };
 }
 
-// Sends the OTP through the method VK picked. On send errors 3615/3616 (or an
-// unsupported primary method) it repeats what the web OTP screen does: pick the
-// first entry with can_fallback && !timeout and either send through it or go to
-// the password screen when that entry is "password".
+// Sends the OTP through the method VK picked. On send errors 3615/3616 it
+// repeats what the web OTP screen does: pick the first entry with can_fallback
+// && !timeout and either send through it or go to the password screen when that
+// entry is "password". Any other non-captcha failure (e.g. 8/1153 from
+// sendOtpPush) falls through the remaining listed channels too, because the
+// PWA never reaches the OTP screen — and its manual "Другой способ" switch —
+// when the very first send dies. When getVerificationMethods failed and the
+// list is empty, the built-in channels are tried once so a push-specific
+// rejection does not hide a working SMS.
 async function vkLoginDeliverOtp(state, jar, methods, preferred, payload, stage) {
   const list = vkLoginStateMethods({ otpMethods: methods });
   const captchaFor = (err) => {
@@ -1340,58 +1359,68 @@ async function vkLoginDeliverOtp(state, jar, methods, preferred, payload, stage)
   };
   let lastErr = null;
   let lastRpc = '';
-  if (preferred && VK_LOGIN_SEND_METHODS[preferred]) {
-    const sent = await vkLoginSendOtp(state, jar, preferred, payload);
-    if (sent.ok) return vkLoginOtpChallenge(state, preferred, list);
+  let primaryErr = null;
+  let primaryRpc = '';
+  const tried = [];
+  const attempt = async (name) => {
+    tried.push(name);
+    const sent = await vkLoginSendOtp(state, jar, name, payload);
+    if (sent.ok) return { ok: true };
     lastErr = sent.error || null;
-    lastRpc = sent.rpc || VK_LOGIN_SEND_METHODS[preferred];
+    lastRpc = sent.rpc || VK_LOGIN_SEND_METHODS[name] || '';
+    if (!primaryRpc) {
+      primaryErr = lastErr;
+      primaryRpc = lastRpc;
+    }
     const code = Number(lastErr && lastErr.error_code) || 0;
     if (code === 14) {
-      state.otpMethod = preferred;
+      state.otpMethod = name;
       state.otpPending = true;
       const cap = captchaFor(lastErr);
-      if (cap) return cap;
+      if (cap) return { challenge: cap };
       state.otpMethod = '';
       state.otpPending = false;
-      throw vkLoginError(vkLoginSendErrorText(lastErr, lastRpc));
     }
-    if (code !== VK_LOGIN_SEND_OTP_ERROR && code !== VK_LOGIN_SEND_OTP_FLOOD && code !== 0) {
-      throw vkLoginError(vkLoginSendErrorText(lastErr, lastRpc));
-    }
+    return { code };
+  };
+  if (preferred && VK_LOGIN_SEND_METHODS[preferred]) {
+    const r = await attempt(preferred);
+    if (r.ok) return vkLoginOtpChallenge(state, preferred, list);
+    if (r.challenge) return r.challenge;
   } else if (preferred) {
     lastErr = { error_msg: `способ «${preferred}» не поддерживается в PWA` };
   }
-  const tried = preferred ? [preferred] : [];
+  // Web fallback order: entries allowed to fall back and not on cooldown.
   for (const m of list) {
     if (!m.canFallback || m.timeout) continue;
     if (tried.includes(m.name)) continue;
     if (m.name === 'password') return vkLoginPasswordChallenge(state);
     if (!VK_LOGIN_SEND_METHODS[m.name]) continue;
-    tried.push(m.name);
-    const sent = await vkLoginSendOtp(state, jar, m.name, payload);
-    if (sent.ok) return vkLoginOtpChallenge(state, m.name, list);
-    lastErr = sent.error || lastErr;
-    lastRpc = sent.rpc || VK_LOGIN_SEND_METHODS[m.name];
-    const code = Number(lastErr && lastErr.error_code) || 0;
-    if (code === 14) {
-      state.otpMethod = m.name;
-      state.otpPending = true;
-      const cap = captchaFor(lastErr);
-      if (cap) return cap;
-      state.otpMethod = '';
-      state.otpPending = false;
-    }
-    if (
-      code === 14 ||
-      code === VK_LOGIN_SEND_OTP_ERROR ||
-      code === VK_LOGIN_SEND_OTP_FLOOD ||
-      code === 0
-    ) {
-      continue;
-    }
-    break;
+    const r = await attempt(m.name);
+    if (r.ok) return vkLoginOtpChallenge(state, m.name, list);
+    if (r.challenge) return r.challenge;
   }
-  throw vkLoginError(vkLoginSendErrorText(lastErr, lastRpc));
+  // Remaining listed channels (web lets the user pick any of them manually).
+  for (const m of list) {
+    if (m.timeout || m.name === 'password' || tried.includes(m.name)) continue;
+    if (!VK_LOGIN_SEND_METHODS[m.name]) continue;
+    const r = await attempt(m.name);
+    if (r.ok) return vkLoginOtpChallenge(state, m.name, list);
+    if (r.challenge) return r.challenge;
+  }
+  // Empty list (getVerificationMethods failed): try the standard channels.
+  if (!list.length) {
+    for (const name of ['sms', 'email', 'callreset', 'push', 'official_messenger']) {
+      if (tried.includes(name) || !VK_LOGIN_SEND_METHODS[name]) continue;
+      const r = await attempt(name);
+      if (r.ok) return vkLoginOtpChallenge(state, name, list);
+      if (r.challenge) return r.challenge;
+    }
+  }
+  // Report the first failure VK gave (the primary channel) so the error names
+  // the RPC that actually got rejected; tried list carries the rest.
+  if (primaryRpc) throw vkLoginError(vkLoginSendErrorText(primaryErr, primaryRpc, state, tried));
+  throw vkLoginError(vkLoginSendErrorText(lastErr, lastRpc, state, tried));
 }
 
 async function vkLoginValidate(state, payload) {

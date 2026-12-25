@@ -1483,9 +1483,11 @@ export class Api {
       const base = String(value || '').trim().replace(/\/+$/, '');
       if (base && !list.includes(base)) list.push(base);
     };
+    // An explicitly configured proxy (Settings → proxy URL) is the user's
+    // escape hatch for VK login: try it before the built-in fleet.
+    add(this.configuredBase());
     add(PROXY_URL);
     add('https://vkmu-proxy-ru1.vkmu-proxy-ru1.workers.dev');
-    add(this.configuredBase());
     add(this.activeBase);
     return list;
   }
