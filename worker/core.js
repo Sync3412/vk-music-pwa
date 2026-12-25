@@ -62,6 +62,12 @@ const VK_LOGIN_SEND_OTP_ERROR = 3615;
 const VK_LOGIN_SEND_OTP_FLOOD = 3616;
 const VK_LOGIN_OTP_WRONG = new Set([9, 11, 1110]);
 const VK_LOGIN_ANON_EXPIRED = 1114;
+// OTP delivery can try several channels and alternate wire shapes when VK
+// answers 8/1153. Everything after the login is validated shares one 12s
+// budget so the Worker always returns a real VK error instead of letting the
+// browser abort the fetch mid-retry. Per-call fetch timeout is capped lower.
+const VK_LOGIN_OTP_BUDGET_MS = 12000;
+const VK_LOGIN_OTP_CALL_TIMEOUT_MS = 6000;
 // VK ID's not-robot captcha page refuses third-party framing (CSP
 // frame-ancestors lists only VK domains) and api.vk.ru answers CORS only for
 // https://id.vk.ru. The Worker mirrors the page under /vklogin/captcha and
@@ -1103,7 +1109,7 @@ async function vkLoginAuthPage(state) {
   const url =
     `${VK_LOGIN_PAGE}?app_id=${VK_LOGIN_APP_ID}&response_type=silent_token&v=1.46.0` +
     `&redirect_uri=${encodeURIComponent(VK_LOGIN_REDIRECT)}&uuid=${uuid}`;
-  const page = await vkLoginFetch(url, { headers: { accept: 'text/html' }, jar });
+  const page = await vkLoginFetch(url, { headers: { accept: 'text/html' }, jar, timeout: 10000 });
   if (page.status < 200 || page.status >= 300) {
     throw vkLoginError(`VK ID не открылся (HTTP ${page.status})`);
   }
@@ -1190,7 +1196,7 @@ function vkLoginErrorDiag(method, err) {
   };
 }
 
-async function vkLoginApiRaw(state, jar, method, urlQuery, body) {
+async function vkLoginApiRaw(state, jar, method, urlQuery, body, timeout = 0) {
   const out = await vkLoginFetch(`${VK_LOGIN_API}${method}?${urlQuery}`, {
     method: 'POST',
     headers: {
@@ -1201,19 +1207,20 @@ async function vkLoginApiRaw(state, jar, method, urlQuery, body) {
     },
     body,
     jar,
+    ...(timeout > 0 ? { timeout } : {}),
   });
   state.cookies = Object.fromEntries(jar);
   return vkLoginParseJson(out.text);
 }
 
-async function vkLoginApi(state, jar, method, params) {
+async function vkLoginApi(state, jar, method, params, timeout = 0) {
   // Same wire shape the VK ID web client builds (module 20909): v and
   // client_id ride in the query string, method parameters go in the body, and
   // access_token is always present (empty for anonymous auth calls, never
   // omitted — VK answers 8/1153 Invalid request when the field is missing).
   const query = `v=${encodeURIComponent(VK_LOGIN_VERSION)}&client_id=${encodeURIComponent(state.appId || '')}`;
   const body = vkLoginFormEncode({ ...(params || {}), access_token: '' });
-  return await vkLoginApiRaw(state, jar, method, query, body);
+  return await vkLoginApiRaw(state, jar, method, query, body, timeout);
 }
 
 // Cookies the browser stored on the proxy host during the VK ID captcha
@@ -1250,7 +1257,7 @@ async function vkLoginMethods(state, jar) {
       sid: state.sid,
       device_id: state.deviceId,
       anonymous_token: state.anonymousToken,
-    });
+    }, 8000);
   } catch (e) {
     state.methodsDiag = {
       method: 'ecosystem.getVerificationMethods',
@@ -1317,7 +1324,7 @@ function vkLoginPasswordChallenge(state) {
   };
 }
 
-function vkLoginSendErrorText(err, method, state, tried) {
+function vkLoginSendErrorText(err, method, state, tried, exhausted = false) {
   const diag = vkLoginErrorDiag(method, err);
   const code = diag.error_code;
   const sub = diag.error_subcode;
@@ -1336,6 +1343,7 @@ function vkLoginSendErrorText(err, method, state, tried) {
     out = `VK не отправил код подтверждения: ${msg || 'ошибка сети'}${where}`;
   }
   const extras = [];
+  if (exhausted) extras.push('лимит времени VK 12 с');
   if (Array.isArray(tried) && tried.length > 1) extras.push(`пробовал: ${tried.join(',')}`);
   if (state && Array.isArray(state.methodsRawNames) && state.methodsRawNames.length) {
     extras.push(`способы VK: ${state.methodsRawNames.join(',')}`);
@@ -1351,10 +1359,16 @@ function vkLoginSendErrorText(err, method, state, tried) {
     extras.push(`getVerificationMethods: ${mdMsg || 'ошибка'}`);
   }
   if (extras.length) out += ` (${extras.join('; ')})`;
-  return out.slice(0, 390);
+  return out.slice(0, 900);
 }
 
-async function vkLoginSendOtp(state, jar, method, payload) {
+function vkLoginBudgetTimeout(deadline, cap = VK_LOGIN_OTP_CALL_TIMEOUT_MS) {
+  const left = deadline - Date.now();
+  if (left <= 400) return 0;
+  return Math.max(400, Math.min(cap, left));
+}
+
+async function vkLoginSendOtp(state, jar, method, payload, deadline = Date.now() + VK_LOGIN_OTP_BUDGET_MS) {
   const rpc = VK_LOGIN_SEND_METHODS[method];
   if (!rpc) return { unsupported: true };
   const params = {
@@ -1368,8 +1382,10 @@ async function vkLoginSendOtp(state, jar, method, payload) {
   else params.service_group = state.serviceGroup || '';
   vkCaptchaRetryParams(params, payload);
   let data = null;
+  const firstTimeout = vkLoginBudgetTimeout(deadline);
+  if (!firstTimeout) return { error: { error_msg: 'время на отправку кода истекло' }, rpc, exhausted: true };
   try {
-    data = await vkLoginApi(state, jar, rpc, params);
+    data = await vkLoginApi(state, jar, rpc, params, firstTimeout);
   } catch (e) {
     return { error: { error_msg: e && e.message ? e.message : String(e) }, rpc };
   }
@@ -1387,8 +1403,10 @@ async function vkLoginSendOtp(state, jar, method, payload) {
         vkLoginFormEncode({ ...params, access_token: state.anonymousToken }),
       ];
       for (const bodyAlt of variants) {
+        const altTimeout = vkLoginBudgetTimeout(deadline);
+        if (!altTimeout) break;
         try {
-          const alt = await vkLoginApiRaw(state, jar, rpc, query, bodyAlt);
+          const alt = await vkLoginApiRaw(state, jar, rpc, query, bodyAlt, altTimeout);
           if (alt && !alt.error) return { ok: true, rpc };
         } catch {
           // try the next shape; the original error is reported below
@@ -1423,9 +1441,16 @@ async function vkLoginDeliverOtp(state, jar, methods, preferred, payload, stage)
   let primaryErr = null;
   let primaryRpc = '';
   const tried = [];
+  const deadline = Date.now() + VK_LOGIN_OTP_BUDGET_MS;
+  let exhausted = false;
   const attempt = async (name) => {
+    if (Date.now() >= deadline - 400) {
+      exhausted = true;
+      return { exhausted: true };
+    }
     tried.push(name);
-    const sent = await vkLoginSendOtp(state, jar, name, payload);
+    const sent = await vkLoginSendOtp(state, jar, name, payload, deadline);
+    if (sent.exhausted) exhausted = true;
     if (sent.ok) return { ok: true };
     lastErr = sent.error || null;
     lastRpc = sent.rpc || VK_LOGIN_SEND_METHODS[name] || '';
@@ -1448,6 +1473,7 @@ async function vkLoginDeliverOtp(state, jar, methods, preferred, payload, stage)
     const r = await attempt(preferred);
     if (r.ok) return vkLoginOtpChallenge(state, preferred, list);
     if (r.challenge) return r.challenge;
+    if (r.exhausted) exhausted = true;
   } else if (preferred) {
     lastErr = { error_msg: `способ «${preferred}» не поддерживается в PWA` };
   }
@@ -1460,6 +1486,7 @@ async function vkLoginDeliverOtp(state, jar, methods, preferred, payload, stage)
     const r = await attempt(m.name);
     if (r.ok) return vkLoginOtpChallenge(state, m.name, list);
     if (r.challenge) return r.challenge;
+    if (r.exhausted) break;
   }
   // Remaining listed channels (web lets the user pick any of them manually).
   for (const m of list) {
@@ -1468,6 +1495,7 @@ async function vkLoginDeliverOtp(state, jar, methods, preferred, payload, stage)
     const r = await attempt(m.name);
     if (r.ok) return vkLoginOtpChallenge(state, m.name, list);
     if (r.challenge) return r.challenge;
+    if (r.exhausted) break;
   }
   // Always try the standard channels that were not attempted yet: when VK's
   // method list is empty or lists only push/codegen/reserve_code, an SMS or
@@ -1478,11 +1506,12 @@ async function vkLoginDeliverOtp(state, jar, methods, preferred, payload, stage)
     const r = await attempt(name);
     if (r.ok) return vkLoginOtpChallenge(state, name, list);
     if (r.challenge) return r.challenge;
+    if (r.exhausted) break;
   }
   // Report the first failure VK gave (the primary channel) so the error names
   // the RPC that actually got rejected; tried list carries the rest.
-  if (primaryRpc) throw vkLoginError(vkLoginSendErrorText(primaryErr, primaryRpc, state, tried));
-  throw vkLoginError(vkLoginSendErrorText(lastErr, lastRpc, state, tried));
+  if (primaryRpc) throw vkLoginError(vkLoginSendErrorText(primaryErr, primaryRpc, state, tried, exhausted));
+  throw vkLoginError(vkLoginSendErrorText(lastErr, lastRpc, state, tried, exhausted));
 }
 
 async function vkLoginValidate(state, payload) {
@@ -1509,7 +1538,7 @@ async function vkLoginValidate(state, payload) {
     anonymous_token: state.anonymousToken,
   };
   vkCaptchaRetryParams(params, payload);
-  const data = await vkLoginApi(state, jar, 'auth.validateAccount', params);
+  const data = await vkLoginApi(state, jar, 'auth.validateAccount', params, 10000);
   if (!data) throw vkLoginError('VK не ответил на проверку логина');
   if (data.error) {
     const captcha = vkCaptchaChallenge(data.error, 'validate', state, jar);

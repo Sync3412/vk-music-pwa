@@ -1255,3 +1255,52 @@ const error8153 = {
     }
   );
 }
+
+
+// OTP channel retries share a 12s budget: when VK answers 8/1153 slowly the
+// Worker stops retrying and returns the diagnostic instead of running past the
+// browser's fetch timeout.
+{
+  const realNow = Date.now;
+  let clock = realNow();
+  Date.now = () => clock;
+  const calls = [];
+  try {
+    await withFetchMock(
+      async (url) => {
+        const u = String(url);
+        calls.push(u);
+        clock += 3000;
+        if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+        if (u.includes('/method/auth.validateAccount')) {
+          return jsonResponse({ response: { sid: 'SIDB', next_step: { verification_method: 'push' } } });
+        }
+        if (u.includes('/method/ecosystem.getVerificationMethods')) {
+          return jsonResponse({ response: { methods: [{ name: 'push', can_fallback: true }, { name: 'sms' }] } });
+        }
+        if (u.includes('/method/ecosystem.sendOtp')) {
+          return jsonResponse({
+            error: { error_code: 8, error_subcode: 1153, error_msg: 'Invalid request', error_text: 'Failed to sign in. Please try again later.' },
+          });
+        }
+        throw new Error('unexpected ' + u);
+      },
+      async () => {
+        const res = await handle(
+          new Request('https://proxy.test/vklogin/start', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ login: '79990000000', state: '' }),
+          })
+        );
+        const body = await res.json();
+        assert.equal(res.status, 400);
+        assert.match(body.error, /лимит времени VK 12 с/);
+      }
+    );
+  } finally {
+    Date.now = realNow;
+  }
+  const sendCalls = calls.filter((u) => u.includes('ecosystem.sendOtp'));
+  assert.ok(sendCalls.length >= 1 && sendCalls.length <= 5, 'sendOtp calls bounded, got ' + sendCalls.length);
+}

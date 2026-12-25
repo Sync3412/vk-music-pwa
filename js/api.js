@@ -11,6 +11,12 @@ const PROXY_DEEP_MAX = 5;
 const PROXY_DEEP_YT_ID = 'kJQP7kiw5Fk';
 const PROXY_DEEP_SC_ID = '337832878';
 const PROXY_HEALTH_ERR_MAX = 60;
+// VK login steps are multi-hop (auth page -> validateAccount ->
+// getVerificationMethods -> sendOtp + fallback channels): the worker can
+// legitimately need 10-20s, so they get their own per-attempt window instead
+// of the 6s short-POST failover budget.
+const VK_LOGIN_TIMEOUT_MS = 70000;
+const VK_LOGIN_ATTEMPT_TIMEOUT_MS = 30000;
 
 function clampNumber(value, min, max) {
   const n = Number(value);
@@ -872,6 +878,7 @@ export class Api {
       hedge = true,
       bases: forcedBases = null,
       credentials = 'same-origin',
+      attemptTimeoutMs = 0,
     } = {}
   ) {
     if (!this.activeBase && this._pendingHealth) {
@@ -897,7 +904,14 @@ export class Api {
     const route = String(path).split('?')[0];
     const canHedge = hedge && (method === 'GET' || method === 'HEAD') && bases.length > 1;
     const maxActive = canHedge ? Math.min(PROXY_MAX_HEDGE, bases.length) : 1;
-    const attemptTimeout = bases.length > 1 ? Math.min(timeoutMs, 6000) : timeoutMs;
+    const customAttempt = Number(attemptTimeoutMs) > 0 ? Number(attemptTimeoutMs) : 0;
+    const attemptTimeout = customAttempt
+      ? timeoutMs > 0
+        ? Math.min(customAttempt, timeoutMs)
+        : customAttempt
+      : bases.length > 1
+        ? Math.min(timeoutMs, 6000)
+        : timeoutMs;
     const globalTimeout = timeoutMs > 0 ? timeoutMs : 0;
     return new Promise((resolve, reject) => {
       let nextIndex = 0;
@@ -1532,6 +1546,8 @@ export class Api {
       method: 'POST',
       bases: this.vkLoginBases(),
       credentials: 'include',
+      timeoutMs: VK_LOGIN_TIMEOUT_MS,
+      attemptTimeoutMs: VK_LOGIN_ATTEMPT_TIMEOUT_MS,
       body: {
         login,
         state,
@@ -1551,6 +1567,8 @@ export class Api {
       method: 'POST',
       bases: this.vkLoginBases(),
       credentials: 'include',
+      timeoutMs: VK_LOGIN_TIMEOUT_MS,
+      attemptTimeoutMs: VK_LOGIN_ATTEMPT_TIMEOUT_MS,
       body: {
         state,
         code,
@@ -1570,6 +1588,8 @@ export class Api {
       method: 'POST',
       bases: this.vkLoginBases(),
       credentials: 'include',
+      timeoutMs: VK_LOGIN_TIMEOUT_MS,
+      attemptTimeoutMs: VK_LOGIN_ATTEMPT_TIMEOUT_MS,
       body: {
         state,
         method,
@@ -1589,6 +1609,8 @@ export class Api {
       method: 'POST',
       bases: this.vkLoginBases(),
       credentials: 'include',
+      timeoutMs: VK_LOGIN_TIMEOUT_MS,
+      attemptTimeoutMs: VK_LOGIN_ATTEMPT_TIMEOUT_MS,
       body: {
         state,
         password,

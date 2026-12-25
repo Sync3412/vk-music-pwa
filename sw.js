@@ -1,10 +1,10 @@
-﻿// Static shell caching only. API calls and audio streams always go to the
+// Static shell caching only. API calls and audio streams always go to the
 // network: SoundCloud/YouTube stream URLs expire within minutes.
 //
 // Strategy is network-first so a deploy is picked up on the next load instead
 // of being pinned behind a stale cache-first shell (that is how old app.js
 // versions kept running for days). The cache is the offline fallback.
-const CACHE = 'vkmu-pwa-v45';
+const CACHE = 'vkmu-pwa-v46';
 const PRECACHE = [
   './',
   './index.html',
