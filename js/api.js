@@ -1052,8 +1052,9 @@ export class Api {
     return Array.isArray(data.collection) ? data.collection : [];
   }
 
-  async scStream(providerId) {
-    return this.request(`/sc/stream?id=${encodeURIComponent(providerId)}`);
+  async scStream(providerId, { progressive = false } = {}) {
+    const suffix = progressive ? '&progressive=1' : '';
+    return this.request(`/sc/stream?id=${encodeURIComponent(providerId)}${suffix}`);
   }
 
   async ytSearch(query, limit = 20) {

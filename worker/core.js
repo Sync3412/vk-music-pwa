@@ -240,17 +240,20 @@ async function handleScRelated(url, env) {
   return json(payload, 200, { 'cache-control': 'public, max-age=120' });
 }
 
-function pickTranscoding(track) {
-  const list = track && track.media && Array.isArray(track.media.transcodings) ? track.media.transcodings.slice() : [];
+function pickTranscoding(track, { progressiveOnly = false } = {}) {
+  const all = track && track.media && Array.isArray(track.media.transcodings) ? track.media.transcodings.slice() : [];
   const mime = (t) => String((t.format && t.format.mime_type) || '');
   const proto = (t) => String((t.format && t.format.protocol) || '');
   const quality = (t) => String(t.quality || '');
+  const list = progressiveOnly ? all.filter((t) => proto(t) === 'progressive') : all;
   const rank = (t) => {
     const p = proto(t);
     const m = mime(t);
     // iOS Safari plays HLS natively; desktop uses hls.js. Progressive mp3 works everywhere.
-    if (p === 'progressive' && /mpeg/.test(m)) return 100;
-    if (p === 'progressive') return 90;
+    // Higher-quality progressive transcodings win ties so downloads keep the best MP3.
+    const q = quality(t) === 'hq' ? 4 : quality(t) === 'sq' ? 2 : 0;
+    if (p === 'progressive' && /mpeg/.test(m)) return 100 + q;
+    if (p === 'progressive') return 90 + q;
     if (p === 'hls' && /mp4/.test(m)) return 80 + (quality(t) === 'sq' ? 5 : quality(t) === 'hq' ? 3 : 0);
     if (p === 'hls' && /mpeg/.test(m)) return 60;
     return 0;
@@ -269,8 +272,9 @@ function scDelay(ms) {
 // the cached track URL and re-resolve fresh; transient 429/5xx or network
 // blips get one short retry. Bounded to two attempts so mobile startup never
 // waits behind a dead mirror.
-async function scFetchWithRetry(id, env, attemptFetch, { attempts = 2 } = {}) {
-  let entry = await resolveScStream(id, env);
+async function scFetchWithRetry(id, env, attemptFetch, { attempts = 2, progressive = false } = {}) {
+  const cacheKey = progressive ? `${id}:p` : id;
+  let entry = await resolveScStream(id, env, { progressive });
   let lastRes = null;
   let lastErr = null;
   for (let attempt = 0; attempt <= attempts; attempt++) {
@@ -294,9 +298,9 @@ async function scFetchWithRetry(id, env, attemptFetch, { attempts = 2 } = {}) {
     const transient = status === 0 || status === 429 || status >= 500;
     if (attempt < attempts && (refresh || transient)) {
       if (refresh) {
-        scStreamCache.delete(id);
+        scStreamCache.delete(cacheKey);
         try {
-          entry = await resolveScStream(id, env);
+          entry = await resolveScStream(id, env, { progressive });
         } catch (e) {
           // The cached URL is dead and no fresh one could be resolved: do not
           // replay the expired URL, surface the resolver/network error instead.
@@ -346,15 +350,21 @@ function encodeScSegmentUrl(origin, absoluteUrl) {
 // SoundCloud switched delivery to signed HLS (fMP4) playlists. Resolve a track
 // id to the upstream stream and cache the signed URL until shortly before it
 // expires so every playlist/segment request does not hammer the API.
-async function resolveScStream(id, env) {
+async function resolveScStream(id, env, { progressive = false } = {}) {
   const now = Date.now();
-  const cached = scStreamCache.get(id);
+  const cacheKey = progressive ? `${id}:p` : id;
+  const cached = scStreamCache.get(cacheKey);
   if (cached && cached.expiresAt > now + 30000) return cached;
   const track = await scApi(env, `/tracks/${id}`);
   if (!track) throw httpError('трек не найден в SoundCloud', 404);
   if (track.policy === 'BLOCK') throw httpError('трек заблокирован SoundCloud', 451);
-  const transcoding = pickTranscoding(track);
-  if (!transcoding) throw httpError('нет доступного потока SoundCloud', 404);
+  const transcoding = pickTranscoding(track, { progressiveOnly: progressive });
+  if (!transcoding) {
+    throw httpError(
+      progressive ? 'нет прогрессивного потока SoundCloud' : 'нет доступного потока SoundCloud',
+      404
+    );
+  }
   const cid = await getClientId(env);
   const sep = transcoding.url.includes('?') ? '&' : '?';
   let resolved = null;
@@ -398,7 +408,7 @@ async function resolveScStream(id, env) {
     quality: transcoding.quality || '',
     expiresAt,
   };
-  scStreamCache.set(id, entry);
+  scStreamCache.set(cacheKey, entry);
   if (scStreamCache.size > 256) scStreamCache.delete(scStreamCache.keys().next().value);
   return entry;
 }
@@ -413,10 +423,15 @@ function scIdFromUrl(url) {
 async function handleScStream(url, env, origin) {
   const id = scIdFromUrl(url);
   if (!id) return fail('bad track id', 400);
+  // progressive=1 is used by downloads: the client needs one seekable file
+  // body it can stream into a Blob, not an HLS playlist.
+  const progressive = url.searchParams.get('progressive') === '1';
   try {
-    const entry = await resolveScStream(id, env);
+    const entry = await resolveScStream(id, env, { progressive });
     const streamUrl =
-      entry.protocol === 'hls' ? `${origin}/sc/hls.m3u8?id=${id}` : `${origin}/sc/audio?id=${id}`;
+      entry.protocol === 'hls'
+        ? `${origin}/sc/hls.m3u8?id=${id}`
+        : `${origin}/sc/audio?id=${id}${progressive ? '&p=1' : ''}`;
     return json({ url: streamUrl, protocol: entry.protocol, quality: entry.quality });
   } catch (e) {
     return fail(e && e.message ? e.message : e, (e && e.status) || 502);
@@ -487,6 +502,7 @@ async function handleScAudio(request, url, env) {
   if (!id) return fail('bad track id', 400);
   if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
   const range = request.headers.get('range') || '';
+  const progressive = url.searchParams.get('p') === '1';
   const fetchAudio = (entry) => {
     const headers = { 'user-agent': UA, accept: '*/*' };
     if (range) headers.range = range;
@@ -494,7 +510,7 @@ async function handleScAudio(request, url, env) {
   };
   let upstream;
   try {
-    const opened = await scFetchWithRetry(id, env, (entry) => fetchAudio(entry));
+    const opened = await scFetchWithRetry(id, env, (entry) => fetchAudio(entry), { progressive });
     upstream = opened.res;
   } catch (e) {
     return fail(e && e.message ? e.message : e, (e && e.status) || 502);

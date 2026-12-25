@@ -9,6 +9,7 @@ import { logEvent, getLogLines, clearLogs, buildDiagnostics } from './log.js';
 import { trackBadges, badgeText, providerLabel } from './source.js';
 import * as Yandex from './yandex.js';
 import * as Vk from './vk.js';
+import { buildFilename, extensionForMime, formatBytes, progressLabel } from './download.js';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) =>
@@ -212,10 +213,12 @@ let searchResults = [];
 let catalogView = { playlistId: null };
 let catalogTracks = [];
 let currentStreamProvider = '';
+let currentStreamProviderId = '';
 let currentStreamEmbed = false;
 let currentStreamYtKind = '';
 let currentStreamScore = 0;
 let currentStreamMatchTitle = '';
+let downloadJob = null;
 let playbackRetry = { trackId: '', token: 0, sameAttempts: 0, errors: 0, resolveTries: 0, triedFallback: false, embedFailed: false, active: false, ytSkipped: [] };
 let searchSeq = 0;
 let searchDebounce = null;
@@ -445,7 +448,211 @@ function updateNowPlayingUI() {
     sourceWrap.hidden = !showSource;
     if (showSource) $('npSource').value = Store.getSourcePref(state, currentTrack.id) || '';
   }
+  renderDownloadButton();
   refreshRowBadges();
+}
+
+function renderDownloadButton() {
+  const btn = $('npDownload');
+  if (!btn) return;
+  const job = downloadJob && currentTrack && downloadJob.trackId === currentTrack.id ? downloadJob : null;
+  if (!job) {
+    btn.textContent = '\u2B07 Скачать';
+    btn.classList.remove('on');
+    btn.setAttribute('aria-busy', 'false');
+    btn.title = 'Сохранить трек файлом (MP3/M4A)';
+    return;
+  }
+  btn.classList.add('on');
+  btn.setAttribute('aria-busy', 'true');
+  btn.title = 'Нажми, чтобы отменить';
+  if (job.phase === 'resolve') btn.textContent = '\u23F3 Поиск потока…';
+  else if (job.phase === 'fetch') btn.textContent = `\u23F3 ${progressLabel(job.loaded, job.total)}`;
+  else btn.textContent = '\u23F3 Сохранение…';
+}
+
+function cancelDownloadJob(job, { silent = false } = {}) {
+  if (!job) return;
+  job.cancelled = true;
+  try {
+    if (job.controller) job.controller.abort();
+  } catch {
+    // ignore
+  }
+  if (!silent) toast('Скачивание отменено', 1400);
+}
+
+/**
+ * Picks a single progressive file the browser can fetch into a Blob:
+ * SoundCloud through the Worker's progressive transcode, YouTube through the
+ * Worker's /yt/stream audio proxy. HLS playlists and embed iframes are not
+ * downloadable as one file, so those are rejected with a readable error.
+ */
+async function resolveDownloadTarget(track) {
+  let provider = '';
+  let providerId = '';
+  if (isOnlineTrack(track)) {
+    provider = track.source === 'youtube' ? 'youtube' : 'soundcloud';
+    providerId = String(track.sourceKey || track.providerId || '');
+  } else if (currentTrack === track && currentStreamProvider && currentStreamProviderId) {
+    provider = currentStreamProvider;
+    providerId = currentStreamProviderId;
+  } else {
+    const stream = await getStream(track);
+    provider = stream.provider || '';
+    providerId = String(stream.providerId || '');
+  }
+  if (provider === 'soundcloud' && /^\d+$/.test(providerId)) {
+    const info = await api.scStream(providerId, { progressive: true });
+    if (!info || !info.url) throw new Error('SoundCloud не вернул URL файла');
+    if (info.protocol === 'hls') throw new Error('SoundCloud отдаёт только HLS, файл не собрать');
+    return { url: info.url, provider: 'soundcloud' };
+  }
+  if (provider === 'youtube' && /^[A-Za-z0-9_-]{11}$/.test(providerId)) {
+    return { url: api.ytStream(providerId).url, provider: 'youtube' };
+  }
+  throw new Error('источник трека не определён');
+}
+
+async function saveBlobFile(blob, filename, title) {
+  const type = blob.type || 'application/octet-stream';
+  const iOS =
+    player.isIOS || /iP(hone|ad|od)/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || '');
+  if (iOS && typeof File !== 'undefined' && navigator.canShare && navigator.share) {
+    try {
+      const file = new File([blob], filename, { type });
+      if (navigator.canShare({ files: [file] })) {
+        await navigator.share({ files: [file], title });
+        return 'shared';
+      }
+    } catch (e) {
+      if (e && e.name === 'AbortError') return 'cancelled';
+      // NotAllowedError or similar: fall through to the anchor download.
+    }
+  }
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.rel = 'noopener';
+  a.style.display = 'none';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => {
+    try {
+      URL.revokeObjectURL(url);
+    } catch {
+      // ignore
+    }
+  }, 60000);
+  return 'downloaded';
+}
+
+async function downloadCurrentTrack() {
+  if (!currentTrack) {
+    toast('Сначала выбери трек');
+    return;
+  }
+  const track = currentTrack;
+  if (downloadJob) {
+    if (downloadJob.trackId === track.id) {
+      const job = downloadJob;
+      downloadJob = null;
+      cancelDownloadJob(job);
+      renderDownloadButton();
+      return;
+    }
+    // Only one download at a time: cancel the stale job before starting another.
+    const previous = downloadJob;
+    downloadJob = null;
+    cancelDownloadJob(previous, { silent: true });
+  }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const job = { trackId: track.id, controller, phase: 'resolve', loaded: 0, total: 0, cancelled: false };
+  downloadJob = job;
+  renderDownloadButton();
+  trace('download', 'start', { track: track.id, title: track.title || '', artist: track.artist || '' });
+  try {
+    const target = await resolveDownloadTarget(track);
+    if (job.cancelled) return;
+    job.phase = 'fetch';
+    renderDownloadButton();
+    const res = await fetch(target.url, {
+      cache: 'no-store',
+      signal: controller ? controller.signal : undefined,
+    });
+    if (!res.ok) {
+      let detail = '';
+      try {
+        detail = (await res.text()).trim().slice(0, 160);
+      } catch {
+        detail = '';
+      }
+      throw new Error(detail || `HTTP ${res.status}`);
+    }
+    const mime = res.headers.get('content-type') || '';
+    job.total = Number(res.headers.get('content-length')) || 0;
+    const chunks = [];
+    if (res.body && typeof res.body.getReader === 'function') {
+      const reader = res.body.getReader();
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (job.cancelled) {
+          try {
+            await reader.cancel();
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        if (value) {
+          chunks.push(value);
+          job.loaded += value.byteLength || 0;
+          renderDownloadButton();
+        }
+      }
+    } else {
+      const buf = await res.arrayBuffer();
+      chunks.push(new Uint8Array(buf));
+      job.loaded = buf.byteLength;
+    }
+    if (job.cancelled) return;
+    const blob = new Blob(chunks, { type: mime.split(';')[0].trim() || 'application/octet-stream' });
+    const ext = extensionForMime(mime, target.provider);
+    const filename = buildFilename(track, ext);
+    job.phase = 'save';
+    renderDownloadButton();
+    const saved = await saveBlobFile(blob, filename, `${track.artist || ''} — ${track.title || 'трек'}`);
+    if (saved === 'cancelled') {
+      toast('Скачивание отменено', 1400);
+      trace('download', 'cancel', { track: track.id });
+    } else {
+      toast(`Сохранено: ${filename} (${formatBytes(blob.size)})`, 3400);
+      trace('download', 'done', {
+        track: track.id,
+        provider: target.provider,
+        filename,
+        bytes: blob.size,
+        mime: mime.split(';')[0].trim(),
+      });
+    }
+  } catch (e) {
+    if (job.cancelled || (e && e.name === 'AbortError')) {
+      toast('Скачивание отменено', 1400);
+      trace('download', 'cancel', { track: track.id });
+    } else {
+      const msg = e && e.message ? e.message : String(e);
+      toast(`Не удалось скачать: ${msg}`, 3400);
+      trace('download', 'fail', { track: track.id, error: msg.slice(0, 240) });
+    }
+  } finally {
+    if (downloadJob === job) {
+      downloadJob = null;
+      renderDownloadButton();
+    }
+  }
 }
 
 function openNowPlaying() {
@@ -692,6 +899,7 @@ async function startStream(track, token, { skip = [], delayMs = 0 } = {}) {
       playbackRetry.triedFallback = false;
     }
     currentStreamProvider = stream.provider || '';
+    currentStreamProviderId = String(stream.providerId || '');
     currentStreamEmbed = !!stream.embed;
     currentStreamYtKind = stream.ytKind || '';
     currentStreamScore = Number(stream.score) || 0;
@@ -985,6 +1193,7 @@ async function playQueue(index, { userGesture = false } = {}) {
   const track = queue.tracks[index];
   currentTrack = track;
   currentStreamProvider = '';
+  currentStreamProviderId = '';
   currentStreamEmbed = false;
   currentStreamYtKind = '';
   currentStreamScore = 0;
@@ -1024,6 +1233,7 @@ async function playQueue(index, { userGesture = false } = {}) {
     // Prefetched stream loads synchronously inside the tap: play() stays in
     // the user gesture, which is what iOS needs.
     currentStreamProvider = ready.provider || '';
+    currentStreamProviderId = String(ready.providerId || '');
     currentStreamEmbed = !!ready.embed;
     currentStreamYtKind = ready.ytKind || '';
     currentStreamScore = Number(ready.score) || 0;
@@ -2337,6 +2547,7 @@ function detachTrack(trackId) {
     loading = false;
     streamLoaded = false;
     currentStreamProvider = '';
+    currentStreamProviderId = '';
     currentStreamEmbed = false;
     currentStreamYtKind = '';
     currentStreamScore = 0;
@@ -3080,6 +3291,8 @@ function wireEvents() {
     if (!currentTrack) return;
     toggleFavTrack(currentTrack);
   });
+  const npDownload = $('npDownload');
+  if (npDownload) npDownload.addEventListener('click', downloadCurrentTrack);
   const npDislike = $('npDislike');
   if (npDislike) {
     npDislike.addEventListener('click', () => {
