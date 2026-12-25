@@ -42,7 +42,7 @@ const CORS_HEADERS = {
 };
 
 const scClientCache = { id: '', at: 0 };
-const SEARCH_CACHE_TTL_MS = 5 * 60 * 1000;
+const SEARCH_CACHE_TTL_MS = 15 * 60 * 1000;
 const scSearchCache = new Map();
 const ytSearchCache = new Map();
 
@@ -58,7 +58,7 @@ function cacheGet(map, key) {
 
 function cacheSet(map, key, data) {
   map.set(key, { at: Date.now(), data });
-  if (map.size > 120) map.delete(map.keys().next().value);
+  if (map.size > 240) map.delete(map.keys().next().value);
 }
 
 function json(data, status = 200, extraHeaders = {}) {
@@ -440,7 +440,7 @@ async function resolveScStream(id, env, { progressive = false } = {}) {
     expiresAt,
   };
   scStreamCache.set(cacheKey, entry);
-  if (scStreamCache.size > 256) scStreamCache.delete(scStreamCache.keys().next().value);
+  if (scStreamCache.size > 512) scStreamCache.delete(scStreamCache.keys().next().value);
   return entry;
 }
 
@@ -1379,7 +1379,7 @@ function ytCacheAudio(videoId, format, profile, ua) {
     expiresAt,
   };
   ytAudioCache.set(videoId, entry);
-  if (ytAudioCache.size > 128) ytAudioCache.delete(ytAudioCache.keys().next().value);
+  if (ytAudioCache.size > 256) ytAudioCache.delete(ytAudioCache.keys().next().value);
   return entry;
 }
 
@@ -1848,7 +1848,7 @@ async function ytResolveInvidious(videoId, { excluded = new Set(), skipped = new
     throw new Error(`Invidious: ${errors.join('; ')}`);
   }
   ytAudioCache.set(videoId, entry);
-  if (ytAudioCache.size > 128) ytAudioCache.delete(ytAudioCache.keys().next().value);
+  if (ytAudioCache.size > 256) ytAudioCache.delete(ytAudioCache.keys().next().value);
   ytStoreEdgeEntryBackground(videoId, entry, ctx);
   return entry;
 }
@@ -1951,7 +1951,7 @@ async function ytResolveAudio(videoId, { excludeUrls = null, skipProfiles = null
       const edge = await ytLoadEdgeEntry(videoId);
       if (ytEntryUsable(edge, excluded, skipped)) {
         ytAudioCache.set(videoId, edge);
-        if (ytAudioCache.size > 128) ytAudioCache.delete(ytAudioCache.keys().next().value);
+        if (ytAudioCache.size > 256) ytAudioCache.delete(ytAudioCache.keys().next().value);
         return edge;
       }
     }

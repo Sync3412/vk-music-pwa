@@ -9,6 +9,8 @@ import {
   isInstrumentalTrack,
   normalizeWaveFilters,
   matchesWaveFilters,
+  waveFilterTiers,
+  pickWaveFilterTier,
 } from '../js/wave.js';
 import * as Store from '../js/store.js';
 
@@ -278,6 +280,83 @@ const enSeeds = pickDiscoverySeeds(data, {
 });
 assert.equal(enSeeds.length, 2);
 assert.ok(enSeeds.every((t) => trackLanguage(t) === 'en'));
+
+// Progressive fallback: an impossible combo (Russian rap + calm) yields [] in
+// strict mode; fallback fills from the nearest relaxed tier so the wave never
+// dead-ends while the selected chips stay untouched.
+{
+  const strictData = {
+    tracks: {
+      ruRap: {
+        id: 'ruRap', title: 'Рэп', artist: 'Рэпер', source: 'vk', durationMs: 190_000,
+        metrics: { genreId: 2 },
+      },
+      ruRock: {
+        id: 'ruRock', title: 'Рок', artist: 'Рокер', source: 'vk', durationMs: 200_000,
+        metrics: { genreId: 4 },
+      },
+      enCalm: {
+        id: 'enCalm', title: 'Calm Night', artist: 'Calm Band', source: 'yandex', durationMs: 210_000,
+        metrics: { genreId: 38 },
+      },
+    },
+    favorites: [],
+    playlists: [],
+    waveStats: {},
+    wavePool: {},
+  };
+  const combo = { language: 'ru', genres: ['rap'], moods: ['calm'], hideRemixes: true };
+  assert.deepEqual(buildWave(strictData, { count: 10, random: rng, filters: combo }), []);
+  assert.deepEqual(
+    buildWave(strictData, { count: 1, random: rng, filters: combo, fallback: true }),
+    ['ruRap'],
+    'fallback drops the impossible mood first and keeps language + genre'
+  );
+  const filled = buildWave(strictData, { count: 5, random: rng, filters: combo, fallback: true });
+  assert.equal(filled.length, 3, 'fallback fills from progressively softened tiers');
+  assert.ok(filled.includes('ruRap') && filled.includes('ruRock') && filled.includes('enCalm'));
+
+  const tiers = waveFilterTiers(combo);
+  assert.deepEqual(
+    tiers.map((t) => t.dropped),
+    [
+      [],
+      ['moods'],
+      ['moods', 'genres'],
+      ['moods', 'genres', 'language'],
+      ['moods', 'genres', 'language', 'hideRemixes'],
+    ]
+  );
+  assert.equal(tiers[1].filter.moods.length, 0);
+  assert.deepEqual(tiers[1].filter.genres, ['rap']);
+  assert.equal(tiers[1].filter.language, 'ru');
+  assert.equal(tiers[1].filter.hideRemixes, true);
+
+  // Strict matches win the batch even when relaxed tiers have many more tracks.
+  const big = { ...strictData, tracks: { ...strictData.tracks } };
+  big.tracks.ruRap = { ...big.tracks.ruRap, metrics: { genreId: 2 }, title: 'Спокойный рэп', durationMs: 190_000 };
+  for (let i = 0; i < 30; i++) {
+    big.tracks[`ruRap${i}`] = {
+      id: `ruRap${i}`, title: `Рэп ${i}`, artist: `Рэпер ${i}`, source: 'vk', durationMs: 180_000,
+      metrics: { genreId: 2 },
+    };
+  }
+  const calmCombo = { language: 'ru', genres: ['rap'], moods: ['calm'], hideRemixes: true };
+  // ruRap carries an explicit calm mood on top of the rap genre signal; the
+  // other 30 tracks are rap-only and fill only after the strict match.
+  big.tracks.ruRap.moods = ['calm'];
+  const prioritized = buildWave(big, { count: 2, random: rng, filters: calmCombo, fallback: true });
+  assert.equal(prioritized.length, 2);
+  assert.ok(prioritized.includes('ruRap'), 'strict match must be picked before relaxed tracks');
+
+  // Tier selection skips a strictly matching track that is disliked when a
+  // relaxed tier has a playable one, and returns the strict tier when empty.
+  const picked = pickWaveFilterTier(strictData.tracks, combo, { dislikes: ['ruRap'] });
+  assert.deepEqual(picked.dropped, ['moods', 'genres']);
+  assert.equal(picked.filter.language, 'ru');
+  assert.deepEqual(pickWaveFilterTier({}, combo).dropped, []);
+  assert.equal(waveFilterTiers({}).length, 1);
+}
 
 // Store defaults + migration expose the wave filter config.
 const defaults = Store.defaultState();

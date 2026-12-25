@@ -1,4 +1,4 @@
-/* VK Music mobile app look for the PWA. Dark theme, VK blue accents. */
+﻿/* VK Music mobile app look for the PWA. Dark theme, VK blue accents. */
 :root {
   --bg: #0b0c10;
   --bg-soft: #101218;
@@ -289,11 +289,14 @@ svg {
   box-shadow: none;
 }
 
-.home-continue-cover {
+/* Scoped so the later .cover rule cannot shrink this 64x64 tile back to 50. */
+.home-continue .home-continue-cover {
   width: 64px;
   height: 64px;
   flex: none;
   border-radius: 14px;
+  background-size: cover;
+  background-position: center;
   font-size: 24px;
   box-shadow: 0 8px 20px rgba(0, 0, 0, 0.35);
 }
@@ -496,22 +499,28 @@ svg {
   transform: scale(0.96);
 }
 
-.artist-cover {
+/* Scoped past .cover (declared later with equal specificity): an unscoped
+   .artist-cover lost width/height/border-radius to .cover and rendered as a
+   50x50 square clipped inside the circular wrapper. */
+.artist-cover-wrap .artist-cover {
   position: absolute;
   inset: 0;
   width: 100%;
   height: 100%;
   border-radius: 50%;
+  background-size: cover;
+  background-position: center;
   font-size: 34px;
   font-weight: 800;
 }
 
-.artist-cover-initial {
+.artist-cover-wrap .artist-cover-initial {
   color: rgba(255, 255, 255, 0.94);
 }
 
 .artist-play {
   position: absolute;
+  z-index: 1;
   right: 6px;
   bottom: 6px;
   width: 32px;
@@ -2526,4 +2535,116 @@ body.has-track .player-bar {
 .toast.show {
   opacity: 1;
   transform: translate(-50%, 0);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Device profile adaptation (html[data-*] set by js/device.js)       */
+/* ------------------------------------------------------------------ */
+html[data-device="desktop"] #app,
+html[data-device="desktop"] .tabbar,
+html[data-device="desktop"] .queue-panel {
+  max-width: 720px;
+}
+
+html[data-device="desktop"] .playlist-grid {
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+html[data-device="desktop"] .home-artists {
+  gap: 14px;
+}
+
+html[data-device="desktop"] .artist-card {
+  width: 140px;
+}
+
+html[data-device="tablet"] #app,
+html[data-device="tablet"] .tabbar,
+html[data-device="tablet"] .queue-panel {
+  max-width: 680px;
+}
+
+@media (min-width: 700px) {
+  html[data-device="tablet"] .playlist-grid {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+
+  html[data-device="tablet"] .artist-card {
+    width: 136px;
+  }
+}
+
+html[data-device="phone"] .artist-card {
+  width: 116px;
+}
+
+html[data-device="phone"] .section-title {
+  font-size: 20px;
+}
+
+@media (max-width: 360px) {
+  html[data-device="phone"] .home-artists {
+    gap: 10px;
+  }
+
+  html[data-device="phone"] .artist-card {
+    width: 104px;
+  }
+}
+
+html[data-device="phone"][data-orientation="landscape"] .topbar {
+  padding-top: calc(env(safe-area-inset-top, 0px) + 6px);
+  padding-bottom: 6px;
+}
+
+@media (hover: hover) {
+  html[data-pointer="fine"] .row-item:hover {
+    background: rgba(255, 255, 255, 0.055);
+  }
+
+  html[data-pointer="fine"] .artist-card:hover .artist-cover-wrap,
+  html[data-pointer="fine"] .playlist-card:hover .playlist-cover-wrap {
+    transform: translateY(-2px);
+  }
+}
+
+/* Low-end / data-saver devices: drop expensive blur compositing. */
+html[data-save-data="true"] .topbar,
+html[data-save-data="true"] .tabbar,
+html[data-save-data="true"] .btn.glass,
+html[data-save-data="true"] .artist-play,
+html[data-save-data="true"] .playlist-play,
+html[data-save-data="true"] .playlist-del,
+html[data-save-data="true"] .queue-backdrop {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+}
+
+html[data-save-data="true"] .topbar,
+html[data-save-data="true"] .tabbar {
+  background: rgba(11, 12, 16, 0.98);
+}
+
+html[data-save-data="true"] .wave-orb {
+  display: none;
+}
+
+html[data-reduced-motion="true"] *,
+html[data-reduced-motion="true"] *::before,
+html[data-reduced-motion="true"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
 }

@@ -50,9 +50,10 @@ function installMemoryStorage() {
   assert.ok(PROXY_FLEET.includes('https://vkmu-proxy-alt12.vkmu-proxy-ru1.workers.dev'));
   assert.ok(PROXY_FLEET.includes('https://wk01.vkmu-proxy-ru1.workers.dev'));
   assert.ok(PROXY_FLEET.includes('https://wk20.vkmu-proxy-ru1.workers.dev'));
+  assert.ok(PROXY_FLEET.includes('https://wk28.vkmu-proxy-ru1.workers.dev'));
   assert.ok(PROXY_FLEET.includes('https://m1x7q.pages.dev'));
   assert.ok(PROXY_FLEET.includes('https://n6x4k.pages.dev'));
-  assert.equal(PROXY_FLEET.length, 53);
+  assert.equal(PROXY_FLEET.length, 61);
   const neutral = PROXY_FLEET.filter((b) => !/proxy/i.test(b));
   assert.ok(neutral.length >= 12, 'at least 12 fleet hosts avoid the word proxy');
 }

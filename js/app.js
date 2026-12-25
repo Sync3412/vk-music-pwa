@@ -1,7 +1,8 @@
 import { Api } from './api.js';
 import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
-import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, MIN_WAVE_DURATION_MS } from './wave.js';
+import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, MIN_WAVE_DURATION_MS } from './wave.js';
+import { detectDevice, applyDeviceProfile, watchDeviceProfile } from './device.js';
 import { buildArtistPlaylists, artistKey } from './artists.js';
 import { Player } from './player.js';
 import { APP_VERSION } from './config.js';
@@ -56,6 +57,8 @@ const api = new Api(
 );
 const searchInternet = createInternetSearch(api);
 const persist = () => Store.saveState(state);
+let deviceProfile = detectDevice();
+applyDeviceProfile(deviceProfile);
 
 /* ------------------------------------------------------------------ */
 /*  Diagnostics                                                        */
@@ -72,8 +75,9 @@ function diagMeta() {
     when: new Date().toISOString(),
     page: typeof location !== 'undefined' ? location.origin + location.pathname : '',
     online: typeof navigator !== 'undefined' && 'onLine' in navigator ? navigator.onLine : '',
-    standalone:
-      typeof matchMedia === 'function' && matchMedia('(display-mode: standalone)').matches ? 'pwa' : 'browser',
+    standalone: deviceProfile.standalone ? 'pwa' : 'browser',
+    device: deviceProfile.label,
+    deviceProfile: deviceProfile.diag,
     proxy: state.config.proxy || 'default',
     proxyActive: api.activeBase || 'unknown',
     proxyFleet: api.proxySummary
@@ -200,7 +204,7 @@ let streamLoaded = false;
 // mobile tab gets suspended after the current audio ends, so auto-advance
 // must be able to load the next track synchronously from memory instead of
 // resolving YouTube/SoundCloud over the network in the background.
-const PREFETCH_AHEAD = 2;
+const PREFETCH_AHEAD = Math.max(2, Number(deviceProfile.prefetchAhead) || 2);
 const PREFETCH_TTL_MS = 10 * 60 * 1000;
 const prefetch = new Map(); // trackId -> { stream, at }
 const prefetching = new Map(); // trackId -> true while resolution is in flight
@@ -275,9 +279,7 @@ const SEARCH_DEBOUNCE_MS = 320;
 function isMobileClient() {
   try {
     if (typeof navigator === 'undefined') return false;
-    if (navigator.userAgentData && navigator.userAgentData.mobile === true) return true;
-    const ua = navigator.userAgent || '';
-    return /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+    return detectDevice().isMobile;
   } catch {
     return false;
   }
@@ -2069,10 +2071,10 @@ async function getStream(track, { skip = [] } = {}) {
         // returns its JSON 502 as soon as every source rejects; leave room for
         // one round-trip so the resolver can switch candidates promptly.
         timeoutMs: /\/yt\/(?:stream|hls)(?:\?|$)/.test(streamUrl)
-          ? 8500
+          ? 7500
           : altHost
-            ? 6500
-            : 8000,
+            ? 5500
+            : 7000,
       });
       trace('probe', 'ok', { ...info, ms: Date.now() - probeStarted });
       return out;
@@ -2453,7 +2455,7 @@ function schedulePrefetchRetry() {
   prefetchRetryTimer = setTimeout(() => {
     prefetchRetryTimer = null;
     if (queue.index >= 0) prefetchNext();
-  }, 4000);
+  }, 1800);
 }
 
 function prefetchNext() {
@@ -2747,6 +2749,39 @@ function waveActiveFilterCount(filters = waveFilters()) {
   return n;
 }
 
+/** Strictest filter tier that still has playable catalog tracks (keeps chips as-is). */
+let waveEffectiveCache = { key: '', value: null };
+function waveEffectiveFilter() {
+  const filters = waveFilters();
+  const catalog = state.catalog || {};
+  const favs = state.onlineFavorites || [];
+  const disliked = (state.waveDisliked || []).map(String);
+  for (const [id, st] of Object.entries(state.waveStats || {})) {
+    if (st && Number(st.dislikes) > 0 && !disliked.includes(String(id))) disliked.push(String(id));
+  }
+  const key = `${JSON.stringify(filters)}|${Object.keys(catalog).length}|${favs.length}|${disliked.join(',')}`;
+  if (waveEffectiveCache.key === key) return waveEffectiveCache.value;
+  const tracks = waveTracksMap();
+  const tier = pickWaveFilterTier(tracks, filters, { dislikes: disliked });
+  const value = { filters, effective: tier.filter, dropped: tier.dropped || [], disliked };
+  waveEffectiveCache = { key, value };
+  return value;
+}
+
+function waveRelaxLabel(keys) {
+  const labels = {
+    moods: 'настроение',
+    eras: 'год',
+    genres: 'жанр',
+    language: 'язык',
+    maxDurationMin: 'длительность',
+    hideRemixes: 'без ремиксов',
+    sources: 'источник',
+    hideExplicit: 'без мата',
+  };
+  return (keys || []).map((k) => labels[k] || k).join(', ');
+}
+
 function waveActiveFilterLabels() {
   const f = waveFilters();
   const out = [];
@@ -2774,6 +2809,9 @@ function waveBuildOptions(count, excludeIds = [], avoid = null) {
     diversity: mode.novelty,
     dislikes: [...disliked],
     filters: waveFilters(),
+    // Never dead-end on an impossible filter combo: strict matches first, then
+    // progressively softened tiers fill the queue while chips stay selected.
+    fallback: true,
   };
 }
 
@@ -2826,7 +2864,7 @@ function wavePoolUnseenCount() {
   const map = waveTracksMap();
   const pool = state.wavePool || {};
   const active = new Set((queue.kind === 'wave' ? queue.tracks : waveQueue).map((t) => t && t.id));
-  const filters = waveFilters();
+  const filters = waveEffectiveFilter().effective;
   const now = Date.now();
   let n = 0;
   for (const id of Object.keys(pool)) {
@@ -2999,7 +3037,7 @@ function waveCandidateFromSearch(r, source, weight) {
 async function discoverForWave(excludeTracks = [], { limit = null } = {}) {
   const data = waveData();
   const mode = waveModeConfig();
-  const filters = waveFilters();
+  const filters = waveEffectiveFilter().effective;
   const wanted = limit !== null ? limit : Math.max(2, Math.min(6, 2 + Math.round(mode.novelty * 4)));
   const seeds = pickDiscoverySeeds(data, { count: 4, filters });
   if (!seeds.length) return [];
@@ -3145,21 +3183,24 @@ function waveHintText() {
   const base = 'Бесконечная: избранное, история, похожие треки из SoundCloud';
   const active = waveActiveFilterLabels();
   const filterLine = active.length ? ` Фильтр: ${active.join(', ')}.` : '';
+  const { dropped } = waveEffectiveFilter();
+  const relaxLine = dropped.length ? ` Слишком строго — смягчено: ${waveRelaxLabel(dropped)}.` : '';
   if (ext.length) {
-    return `${base} и рекомендации ${ext.join(' + ')}.${filterLine} ♥ — нравится, ⊘ — не показывать.`;
+    return `${base} и рекомендации ${ext.join(' + ')}.${filterLine}${relaxLine} ♥ — нравится, ⊘ — не показывать.`;
   }
-  return `${base}.${filterLine} Подключи VK или Яндекс в настройках — подтянутся их рекомендации. ♥ — нравится, ⊘ — не показывать.`;
+  return `${base}.${filterLine}${relaxLine} Подключи VK или Яндекс в настройках — подтянутся их рекомендации. ♥ — нравится, ⊘ — не показывать.`;
 }
 
 function waveEmptyHint() {
   const map = waveTracksMap();
-  const filters = waveFilters();
-  if (Object.keys(map).length && !Object.values(map).some((t) => matchesWaveFilters(t, filters))) {
-    const active = waveActiveFilterLabels();
-    if (active.length) return `Под фильтр (${active.join(', ')}) ничего не подходит — смягчи фильтр или добавь треки.`;
+  const all = Object.values(map).filter((t) => t && typeof t === 'object');
+  if (all.length && !all.some((t) => !isPreviewTrack(t))) {
     return `В каталоге только отрывки короче ${Math.round(MIN_WAVE_DURATION_MS / 1000)} с — добавь полные треки или подключи VK/Яндекс.`;
   }
-  return 'Каталог пуст: добавь треки в избранное, найди их в поиске или импортируй плейлисты в настройках.';
+  if (!all.length) {
+    return 'Каталог пуст: добавь треки в избранное, найди их в поиске или импортируй плейлисты в настройках.';
+  }
+  return 'Волна собирается — нажми «Включить волну» ещё раз.';
 }
 
 function updateWaveModeButtons() {
@@ -3229,7 +3270,7 @@ function updateWaveControls() {
 
 function rebalanceWaveAfterFilterChange() {
   if (queue.kind !== 'wave' || !currentTrack || queue.index < 0) return;
-  const filters = waveFilters();
+  const filters = waveEffectiveFilter().effective;
   const head = queue.tracks.slice(0, queue.index + 1);
   const headIds = new Set(head.map((t) => t && t.id));
   const filteredFuture = queue.tracks
@@ -5310,6 +5351,11 @@ function wireEvents() {
 }
 
 function init() {
+  applyDeviceProfile(deviceProfile);
+  watchDeviceProfile((next) => {
+    deviceProfile = next;
+    applyDeviceProfile(next);
+  });
   $('versionLabel').textContent = `VK Music Uncensored PWA v${APP_VERSION} · поиск SoundCloud + YouTube, воспроизведение как в Windows-приложении`;
   $('proxyInput').value = state.config.proxy || '';
   $('searchHint').textContent = searchHintText();

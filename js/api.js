@@ -1,10 +1,10 @@
 import { PROXY_URL, PROXY_URLS, PROXY_FLEET, PROXY_STATS_KEY } from './config.js';
 
-const PROXY_PROBE_TIMEOUT_MS = 6000;
-const PROXY_DEEP_TIMEOUT_MS = 10000;
+const PROXY_PROBE_TIMEOUT_MS = 4500;
+const PROXY_DEEP_TIMEOUT_MS = 8000;
 const PROXY_PROBE_INTERVAL_MS = 180000;
 const PROXY_STATS_TTL_MS = 12 * 60 * 60 * 1000;
-const PROXY_HEDGE_DELAY_MS = 650;
+const PROXY_HEDGE_DELAY_MS = 220;
 const PROXY_MAX_HEDGE = 3;
 const PROXY_DEEP_TOP = 3;
 const PROXY_DEEP_MAX = 5;
@@ -563,7 +563,7 @@ export class Api {
         results.push(await probeHealth(bases[index]));
       }
     };
-    await Promise.all(Array.from({ length: Math.min(8, bases.length) }, () => worker()));
+    await Promise.all(Array.from({ length: Math.min(12, bases.length) }, () => worker()));
     results.sort((a, b) => bases.indexOf(a.base) - bases.indexOf(b.base));
 
     let aliveHealth = results.filter((r) => r.ok).length;
@@ -760,7 +760,7 @@ export class Api {
         if (this._watchGen === generation) schedule(this._watchIntervalMs);
       }, Math.max(0, delay));
     };
-    schedule(900);
+    schedule(400);
     return () => this.stopProxyWatch();
   }
 
@@ -833,9 +833,9 @@ export class Api {
             })
             .catch((e) => finish(reject, e));
         };
-        // Small stagger keeps the best-ranked candidate ahead when several
-        // proxies are healthy while still reaching a backup fast when it is dark.
-        const delay = index === 0 ? 0 : Math.min(650, index * 65);
+        // Tight stagger keeps the best-ranked candidate ahead when several
+        // proxies are healthy while still reaching a backup within ~350 ms.
+        const delay = index === 0 ? 0 : Math.min(360, index * 35);
         if (delay === 0) start();
         else startTimers.push(setTimeout(start, delay));
       });

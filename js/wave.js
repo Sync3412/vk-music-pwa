@@ -352,6 +352,56 @@ export function matchesWaveFilters(track, filters, { now = Date.now() } = {}) {
   return passesWaveFilters(track, normalizeWaveFilters(filters), now);
 }
 
+// Progressive fallback tiers for "Моя волна". Mood is the softest signal, then
+// era, genre, language, duration and the quality/source flags. Every tier keeps
+// the constraints above it, so an impossible combination (rap + calm) still
+// yields rap tracks instead of an empty queue, while the selected chips stay
+// untouched in the UI and the hint names what was softened.
+const WAVE_RELAX_STEPS = [
+  { key: 'moods', active: (f) => f.moods.length > 0, clear: { moods: [] } },
+  { key: 'eras', active: (f) => f.eras.length > 0, clear: { eras: [] } },
+  { key: 'genres', active: (f) => f.genres.length > 0, clear: { genres: [] } },
+  { key: 'language', active: (f) => f.language !== 'any', clear: { language: 'any' } },
+  { key: 'maxDurationMin', active: (f) => f.maxDurationMin > 0, clear: { maxDurationMin: 0 } },
+  { key: 'hideRemixes', active: (f) => f.hideRemixes, clear: { hideRemixes: false } },
+  { key: 'sources', active: (f) => f.sources.length > 0, clear: { sources: [] } },
+  { key: 'hideExplicit', active: (f) => f.hideExplicit, clear: { hideExplicit: false } },
+];
+
+/** Ordered filter relaxation tiers: index 0 is strict, each next drops one constraint. */
+export function waveFilterTiers(filters) {
+  const base = normalizeWaveFilters(filters);
+  const tiers = [{ filter: base, dropped: [] }];
+  let current = base;
+  for (const step of WAVE_RELAX_STEPS) {
+    if (!step.active(current)) continue;
+    current = { ...current, ...step.clear };
+    tiers.push({ filter: current, dropped: [...tiers[tiers.length - 1].dropped, step.key] });
+  }
+  return tiers;
+}
+
+/**
+ * Choose the strictest tier that can play at least one non-disliked track.
+ * Falls back to the first non-empty tier when every match is disliked, and to
+ * the strict tier when the catalog has no playable tracks at all.
+ */
+export function pickWaveFilterTier(tracks, filters, { now = Date.now(), dislikes = [] } = {}) {
+  const list = (Array.isArray(tracks) ? tracks : Object.values(tracks || {}))
+    .filter((t) => t && typeof t === 'object')
+    .map((t, i) => (t.id || t.id === 0 ? t : { ...t, id: `__idx_${i}` }));
+  const disliked = new Set((dislikes || []).map(String));
+  const tiers = waveFilterTiers(filters);
+  let firstNonEmpty = null;
+  for (const tier of tiers) {
+    const matching = list.filter((t) => passesWaveFilters(t, tier.filter, now));
+    if (!matching.length) continue;
+    if (!firstNonEmpty) firstNonEmpty = tier;
+    if (matching.some((t) => !disliked.has(String(t.id)))) return tier;
+  }
+  return firstNonEmpty || tiers[0];
+}
+
 /** 0..1 logarithmic normalization; values <= 0 give 0. */
 function logNorm(value, scale) {
   const v = Number(value) || 0;
@@ -539,6 +589,7 @@ export function buildWave(data, {
   diversity = null,
   dislikes = null,
   filters = null,
+  fallback = false,
 } = {}) {
   const tracks = (data && data.tracks) || {};
   const stats = (data && data.waveStats) || {};
@@ -554,7 +605,31 @@ export function buildWave(data, {
     .map(([id, t]) => ({ ...t, id: t.id || id }));
   if (!all.length || count <= 0) return [];
 
-  const filteredAll = all.filter((t) => passesWaveFilters(t, filter, now));
+  let filteredAll = all.filter((t) => passesWaveFilters(t, filter, now));
+  // Tier rank per track: strict matches are rank 0, each relaxed tier one more.
+  // Sampling always drains the lowest rank present before touching the next,
+  // so strict matches fill the queue first and fallback only tops it up.
+  const tierRank = new Map(filteredAll.map((t) => [String(t.id), 0]));
+  if (fallback && filteredAll.length < count) {
+    const seen = new Set(filteredAll.map((t) => String(t.id)));
+    let tierIndex = 0;
+    for (const tier of waveFilterTiers(filter).slice(1)) {
+      tierIndex++;
+      const added = [];
+      for (const t of all) {
+        if (seen.has(String(t.id))) continue;
+        if (!passesWaveFilters(t, tier.filter, now)) continue;
+        added.push(t);
+      }
+      if (!added.length) continue;
+      for (const t of added) {
+        seen.add(String(t.id));
+        tierRank.set(String(t.id), tierIndex);
+        filteredAll.push(t);
+      }
+      if (filteredAll.length >= count) break;
+    }
+  }
   if (!filteredAll.length) return [];
   const excluded = new Set((exclude || []).map(String));
   const usable = filteredAll.filter((t) => !disliked.has(t.id));
@@ -583,7 +658,13 @@ export function buildWave(data, {
       if (!st.plays && !favorites.has(t.id) && !m.sourceLiked && !m.vkLike && !m.recommended) {
         weight += 0.25 + nov * 1.35;
       }
-      return { id: t.id, artist: artistKey(t), genre: genreKey(t), weight };
+      return {
+        id: t.id,
+        artist: artistKey(t),
+        genre: genreKey(t),
+        rank: tierRank.get(String(t.id)) || 0,
+        weight,
+      };
     })
     // Descending order makes the RNG behaviour predictable for tests and tie-breaks stable.
     .sort((a, b) => b.weight - a.weight || String(a.id).localeCompare(String(b.id)));
@@ -600,8 +681,17 @@ export function buildWave(data, {
     while (local.length < limit && list.length) {
       let total = 0;
       const effective = new Array(list.length);
+      let minRank = Infinity;
+      for (const c of list) {
+        const rank = c.rank || 0;
+        if (rank < minRank) minRank = rank;
+      }
       for (let i = 0; i < list.length; i++) {
         const c = list[i];
+        if ((c.rank || 0) !== minRank) {
+          effective[i] = 0;
+          continue;
+        }
         let w = c.weight;
         if (lastArtist && c.artist === lastArtist) w *= 0.08;
         if ((artistCounts.get(c.artist) || 0) >= artistCap) w *= 0.05;

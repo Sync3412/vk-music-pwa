@@ -7,7 +7,7 @@
 //
 // Names deliberately mix three families:
 //   - vkmu-proxy-alt*  original Pages/Worker projects (first 21 entries)
-//   - wk01..wk20        Workers on the same account, neutral hostnames
+//   - wk01..wk28        Workers on the same account, neutral hostnames
 //   - short Pages names + vkmu-app  neutral hostnames that do not contain
 //                                   "proxy", for carriers filtering by keyword
 export const PROXY_URL = 'https://vkmu-proxy.pages.dev';
@@ -36,7 +36,7 @@ const LEGACY = [
   'https://vkmu-proxy-alt12.vkmu-proxy-ru1.workers.dev',
 ];
 
-const WK_WORKERS = Array.from({ length: 20 }, (_, i) => {
+const WK_WORKERS = Array.from({ length: 28 }, (_, i) => {
   const n = String(i + 1).padStart(2, '0');
   return `https://wk${n}.vkmu-proxy-ru1.workers.dev`;
 });
@@ -61,4 +61,4 @@ export const PAGES_NEUTRAL = [
 export const PROXY_URLS = [...LEGACY, ...WK_WORKERS, ...PAGES_NEUTRAL];
 export const PROXY_FLEET = PROXY_URLS.slice();
 export const PROXY_STATS_KEY = 'vkmu_proxy_stats_v1';
-export const APP_VERSION = '0.7.3';
+export const APP_VERSION = '0.7.4';

@@ -300,12 +300,12 @@ const YT_KIND_SKIP = {
 // Invidious HLS fallback is started in parallel. A fast proxy answer avoids
 // the extra public API round-trip; a slow or failing Worker is hedged before
 // its timeout instead of serialising two multi-second waits on iOS.
-const YT_HLS_ALT_HEDGE_MS = 1000;
+const YT_HLS_ALT_HEDGE_MS = 550;
 // Even when the public Invidious companion answers first, give our Worker's
 // own /yt/hls a short grace window: the companion stream is relayed through
 // the service worker, which iOS suspends while the app is hidden, so it can
 // stall a background auto-transition that the Worker stream would have started.
-const YT_HLS_PROXY_GRACE_MS = 1400;
+const YT_HLS_PROXY_GRACE_MS = 900;
 
 /** Skip token that disables one native YouTube candidate kind. */
 export function ytKindSkipToken(kind) {
@@ -448,8 +448,8 @@ function ytProxyHlsAttempt(api, providerId, meta = {}, skipped = new Set(), prob
     }
     // Probe the configured proxy origins together (slight stagger keeps the
     // primary ahead). If the active origin is blackholed on mobile, the backup
-    // answers in ~200 ms instead of waiting out the first 8.5 s timeout.
-    const stagger = 180;
+    // answers in ~100 ms instead of waiting out the first 7.5 s timeout.
+    const stagger = 90;
     const startTimers = [];
     const started = list.slice(0, 3).map(
       (candidate, index) =>
