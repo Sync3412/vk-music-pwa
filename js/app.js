@@ -9,7 +9,14 @@ import { logEvent, getLogLines, clearLogs, buildDiagnostics } from './log.js';
 import { trackBadges, badgeText, providerLabel } from './source.js';
 import * as Yandex from './yandex.js';
 import * as Vk from './vk.js';
-import { buildFilename, extensionForMime, formatBytes, progressLabel } from './download.js';
+import {
+  batchSummary,
+  buildFilename,
+  extensionForMime,
+  formatBytes,
+  partitionDownloads,
+  progressLabel,
+} from './download.js';
 import * as Offline from './offline.js';
 
 const $ = (id) => document.getElementById(id);
@@ -220,6 +227,10 @@ let currentStreamYtKind = '';
 let currentStreamScore = 0;
 let currentStreamMatchTitle = '';
 let downloadJob = null;
+let playlistDownload = null; // active playlist batch: queue, index, totals, current job
+let playlistDownloadRunning = false;
+let batchPaintAt = 0;
+let batchPaintTimer = null;
 let offlineTracks = new Map(); // trackId -> meta (IndexedDB, loaded on init)
 const offlineUrls = new Map(); // trackId -> { url, mime, size }
 const offlineBypass = new Set(); // tracks whose local blob failed and should resolve online
@@ -542,6 +553,7 @@ function renderDownloads() {
   const tracks = metas.map((m) => m.track).filter((t) => t && t.id);
   if (!tracks.length) {
     root.innerHTML =
+      `<div id="downloadsBatch">${batchHtml()}</div>` +
       '<div class="section-title">Скачанные</div>' +
       `<div class="empty">${offlineLoaded ? 'Пока пусто.' : 'Загрузка…'}<br>Открой трек, нажми «⬇ Скачать» — он сохранится в приложение и будет играть здесь без интернета.</div>`;
     return;
@@ -551,6 +563,7 @@ function renderDownloads() {
     .map((t, i) => rowHtml(t, i, { deletable: true, exportable: true }))
     .join('');
   root.innerHTML = `
+    <div id="downloadsBatch">${batchHtml()}</div>
     <div class="section-head">
       <div>
         <div class="section-title">Скачанные</div>
@@ -640,7 +653,14 @@ async function exportDownloadedTrack(track) {
 function renderDownloadButton() {
   const btn = $('npDownload');
   if (!btn) return;
-  const job = downloadJob && currentTrack && downloadJob.trackId === currentTrack.id ? downloadJob : null;
+  const job =
+    (downloadJob && currentTrack && downloadJob.trackId === currentTrack.id ? downloadJob : null) ||
+    (playlistDownload &&
+    playlistDownload.job &&
+    currentTrack &&
+    String(playlistDownload.job.trackId) === String(currentTrack.id)
+      ? playlistDownload.job
+      : null);
   if (!job) {
     if (currentTrack && isDownloaded(currentTrack.id)) {
       btn.textContent = '\u2713 Скачано';
@@ -741,42 +761,31 @@ async function saveBlobFile(blob, filename, title) {
   return 'downloaded';
 }
 
-async function downloadCurrentTrack() {
-  if (!currentTrack) {
-    toast('Сначала выбери трек');
-    return;
-  }
-  const track = currentTrack;
-  if (!downloadJob && isDownloaded(track.id)) {
-    toast('Трек уже скачан — он во вкладке «Скачанные»', 2200);
-    return;
-  }
-  if (downloadJob) {
-    if (downloadJob.trackId === track.id) {
-      const job = downloadJob;
-      downloadJob = null;
-      cancelDownloadJob(job);
-      renderDownloadButton();
-      return;
-    }
-    // Only one download at a time: cancel the stale job before starting another.
-    const previous = downloadJob;
-    downloadJob = null;
-    cancelDownloadJob(previous, { silent: true });
-  }
-  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const job = { trackId: track.id, controller, phase: 'resolve', loaded: 0, total: 0, cancelled: false };
-  downloadJob = job;
-  renderDownloadButton();
-  trace('download', 'start', { track: track.id, title: track.title || '', artist: track.artist || '' });
+function makeAbortError() {
+  const err = new Error('cancelled');
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * Resolves, fetches, and stores one track. Shared by the single-track button
+ * and the playlist batch. Never toasts; callers own user messaging.
+ * `fallbackToFile` keeps the "save to Files" fallback for a single download,
+ * while playlist batches fail the item and continue with the rest.
+ */
+async function runTrackDownload(track, job, { fallbackToFile = false, onProgress = null } = {}) {
+  const notify = () => {
+    if (typeof onProgress === 'function') onProgress(job);
+    else renderDownloadButton();
+  };
   try {
     const target = await resolveDownloadTarget(track);
-    if (job.cancelled) return;
+    if (job.cancelled) throw makeAbortError();
     job.phase = 'fetch';
-    renderDownloadButton();
+    notify();
     const res = await fetch(target.url, {
       cache: 'no-store',
-      signal: controller ? controller.signal : undefined,
+      signal: job.controller ? job.controller.signal : undefined,
     });
     if (!res.ok) {
       let detail = '';
@@ -801,64 +810,126 @@ async function downloadCurrentTrack() {
           } catch {
             // ignore
           }
-          return;
+          throw makeAbortError();
         }
         if (value) {
           chunks.push(value);
           job.loaded += value.byteLength || 0;
-          renderDownloadButton();
+          notify();
         }
       }
     } else {
       const buf = await res.arrayBuffer();
       chunks.push(new Uint8Array(buf));
       job.loaded = buf.byteLength;
+      notify();
     }
-    if (job.cancelled) return;
+    if (job.cancelled) throw makeAbortError();
     const blob = new Blob(chunks, { type: mime.split(';')[0].trim() || 'application/octet-stream' });
     const ext = extensionForMime(mime, target.provider);
     const filename = buildFilename(track, ext);
     job.phase = 'save';
-    renderDownloadButton();
-    let stored = false;
+    notify();
+    const meta = Offline.buildOfflineMeta(track, {
+      filename,
+      mime: blob.type,
+      size: blob.size,
+      provider: target.provider,
+      downloadedAt: Date.now(),
+    });
     try {
       if (!Offline.offlineSupported()) throw new Error('IndexedDB недоступен');
-      const meta = Offline.buildOfflineMeta(track, {
-        filename,
-        mime: blob.type,
-        size: blob.size,
-        provider: target.provider,
-        downloadedAt: Date.now(),
-      });
       await Offline.putDownload(meta, blob);
       offlineTracks.set(meta.id, meta);
       offlineBypass.delete(meta.id);
       invalidateOfflineUrl(meta.id);
       prefetchDrop(meta.id);
-      stored = true;
-      toast(`Скачано: ${filename} (${formatBytes(blob.size)})`, 3400);
-      trace('download', 'done', {
-        track: track.id,
-        provider: target.provider,
-        filename,
-        bytes: blob.size,
-        mime: blob.type,
-        stored: 'indexeddb',
-      });
+      return { filename, size: blob.size, mime: blob.type, provider: target.provider, stored: true };
     } catch (storeError) {
+      if (!fallbackToFile) throw storeError;
       const reason =
         storeError && storeError.name === 'QuotaExceededError'
           ? 'мало места в хранилище'
           : (storeError && storeError.message) || String(storeError);
       trace('download', 'store-failed', { track: track.id, error: reason });
       const saved = await saveBlobFile(blob, filename, `${track.artist || ''} — ${track.title || 'трек'}`);
-      if (saved === 'cancelled') {
-        toast('Скачивание отменено', 1400);
-      } else {
-        toast(`В приложение не сохранилось (${reason}) — сохранено в Файлы: ${filename}`, 3800);
-      }
+      if (saved === 'cancelled') throw makeAbortError();
+      return {
+        filename,
+        size: blob.size,
+        mime: blob.type,
+        provider: target.provider,
+        stored: false,
+        fallbackReason: reason,
+      };
     }
-    if (stored) {
+  } catch (e) {
+    if (job.cancelled && !(e && e.name === 'AbortError')) throw makeAbortError();
+    throw e;
+  }
+}
+
+async function downloadCurrentTrack() {
+  if (!currentTrack) {
+    toast('Сначала выбери трек');
+    return;
+  }
+  const track = currentTrack;
+  if (!downloadJob && isDownloaded(track.id)) {
+    toast('Трек уже скачан — он во вкладке «Скачанные»', 2200);
+    return;
+  }
+  const batchJob =
+    playlistDownload && playlistDownload.job && String(playlistDownload.job.trackId) === String(track.id)
+      ? playlistDownload.job
+      : null;
+  if (!downloadJob && batchJob) {
+    toast('Трек скачивается вместе с плейлистом', 1800);
+    return;
+  }
+  if (downloadJob) {
+    if (downloadJob.trackId === track.id) {
+      const job = downloadJob;
+      downloadJob = null;
+      cancelDownloadJob(job);
+      renderDownloadButton();
+      return;
+    }
+    // Only one single-track download at a time: cancel the stale job before starting another.
+    const previous = downloadJob;
+    downloadJob = null;
+    cancelDownloadJob(previous, { silent: true });
+  }
+  const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const job = { trackId: track.id, controller, phase: 'resolve', loaded: 0, total: 0, cancelled: false };
+  downloadJob = job;
+  renderDownloadButton();
+  trace('download', 'start', { track: track.id, title: track.title || '', artist: track.artist || '' });
+  try {
+    const result = await runTrackDownload(track, job, {
+      fallbackToFile: true,
+      onProgress: () => renderDownloadButton(),
+    });
+    if (result.stored) {
+      toast(`Скачано: ${result.filename} (${formatBytes(result.size)})`, 3400);
+      trace('download', 'done', {
+        track: track.id,
+        provider: result.provider,
+        filename: result.filename,
+        bytes: result.size,
+        mime: result.mime,
+        stored: 'indexeddb',
+      });
+    } else {
+      toast(`В приложение не сохранилось (${result.fallbackReason}) — сохранено в Файлы: ${result.filename}`, 3800);
+      trace('download', 'done', {
+        track: track.id,
+        stored: 'file',
+        filename: result.filename,
+        bytes: result.size,
+      });
+    }
+    if (result.stored) {
       renderDownloads();
       refreshRowBadges();
       if (currentTrack) updateNowPlayingUI();
@@ -878,6 +949,217 @@ async function downloadCurrentTrack() {
       renderDownloadButton();
     }
   }
+}
+
+function downloadAllButtonText() {
+  const b = playlistDownload;
+  if (!b) return '\u2B07 Скачать';
+  return `\u23F3 ${Math.min(b.index, b.total)}/${b.total} · Отмена`;
+}
+
+function batchHtml() {
+  const b = playlistDownload;
+  if (!b) return '';
+  const cur = b.currentTotal > 0 ? Math.min(1, b.currentLoaded / b.currentTotal) : 0;
+  const pct = b.total > 0 ? Math.min(100, Math.floor(((b.index + cur) / b.total) * 100)) : 0;
+  const oneBased = Math.min(b.index + 1, b.total);
+  const phase = b.job ? b.job.phase : '';
+  const state =
+    phase === 'resolve'
+      ? 'поиск потока…'
+      : phase === 'save'
+        ? 'сохранение…'
+        : b.currentTotal > 0
+          ? progressLabel(b.currentLoaded, b.currentTotal)
+          : '';
+  return `<div class="dl-batch card">
+    <div class="dl-batch-head">
+      <div class="dl-batch-info">
+        <div class="dl-batch-title">Скачивание плейлиста «${esc(b.label)}»</div>
+        <div class="dl-batch-sub">${oneBased} из ${b.total}${b.currentTitle ? ` · ${esc(b.currentTitle)}` : ''}${state ? ` · ${state}` : ''}${b.failed ? ` · ошибок: ${b.failed}` : ''}</div>
+      </div>
+      <button class="btn ghost" data-act="cancelBatch" type="button">Отменить</button>
+    </div>
+    <div class="dl-batch-bar"><span style="width:${pct}%"></span></div>
+  </div>`;
+}
+
+function updatePlaylistDownloadButtons() {
+  if (typeof document === 'undefined' || !document.querySelectorAll) return;
+  document.querySelectorAll('[data-act="downloadPlaylist"], [data-act="favDownloadAll"]').forEach((btn) => {
+    btn.textContent = downloadAllButtonText();
+    btn.classList.toggle('on', !!playlistDownload);
+    btn.title = playlistDownload
+      ? 'Нажми, чтобы отменить скачивание плейлиста'
+      : 'Скачать все треки плейлиста в приложение';
+  });
+}
+
+function renderBatchStatus(force = false) {
+  const now = Date.now();
+  if (!force && now - batchPaintAt < 120) {
+    if (!batchPaintTimer) {
+      batchPaintTimer = setTimeout(() => {
+        batchPaintTimer = null;
+        renderBatchStatus(true);
+      }, 130);
+    }
+    return;
+  }
+  batchPaintAt = now;
+  const slot = $('downloadsBatch');
+  if (slot) slot.innerHTML = batchHtml();
+  updatePlaylistDownloadButtons();
+  renderDownloadButton();
+}
+
+function cancelPlaylistDownload() {
+  const b = playlistDownload;
+  if (!b) return;
+  b.cancelled = true;
+  if (b.job) {
+    b.job.cancelled = true;
+    try {
+      if (b.job.controller) b.job.controller.abort();
+    } catch {
+      // ignore
+    }
+  }
+  toast('Отмена скачивания плейлиста…', 1600);
+}
+
+function enqueuePlaylistDownload(tracks, label) {
+  if (playlistDownload) {
+    cancelPlaylistDownload();
+    return;
+  }
+  const { queue, skipped } = partitionDownloads(tracks, offlineTracks);
+  if (!queue.length) {
+    toast(skipped ? `Все треки плейлиста уже скачаны (${skipped})` : 'В плейлисте нет треков', 2400);
+    return;
+  }
+  const batch = {
+    label: String(label || 'плейлист'),
+    queue,
+    index: 0,
+    total: queue.length,
+    ok: 0,
+    failed: 0,
+    skipped,
+    failedTitles: [],
+    cancelled: false,
+    finished: false,
+    currentTitle: queue[0].title || '',
+    currentLoaded: 0,
+    currentTotal: 0,
+    job: null,
+  };
+  playlistDownload = batch;
+  trace('download', 'batch-start', { label: batch.label, total: batch.total, skipped });
+  toast(
+    `Скачивание плейлиста «${batch.label}»: ${batch.total} ${batch.total === 1 ? 'трек' : batch.total < 5 ? 'трека' : 'треков'}`,
+    2600
+  );
+  renderBatchStatus(true);
+  runPlaylistDownload(batch).catch(() => {});
+}
+
+async function runPlaylistDownload(batch) {
+  if (playlistDownloadRunning) return;
+  playlistDownloadRunning = true;
+  try {
+    while (playlistDownload === batch && !batch.cancelled && batch.index < batch.queue.length) {
+      const track = batch.queue[batch.index];
+      batch.currentTitle = track.title || '';
+      batch.currentLoaded = 0;
+      batch.currentTotal = 0;
+      const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      const job = { trackId: track.id, controller, phase: 'resolve', loaded: 0, total: 0, cancelled: false };
+      batch.job = job;
+      renderBatchStatus(true);
+      let stop = false;
+      try {
+        const result = await runTrackDownload(track, job, {
+          fallbackToFile: false,
+          onProgress: (j) => {
+            batch.currentLoaded = j.loaded;
+            batch.currentTotal = j.total;
+            renderBatchStatus();
+          },
+        });
+        batch.ok++;
+        trace('download', 'batch-item', {
+          track: track.id,
+          provider: result.provider,
+          filename: result.filename,
+          bytes: result.size,
+        });
+      } catch (e) {
+        if (batch.cancelled || job.cancelled || (e && e.name === 'AbortError')) {
+          stop = true;
+        } else {
+          batch.failed++;
+          batch.failedTitles.push(`${track.artist ? `${track.artist} — ` : ''}${track.title || 'Без названия'}`);
+          trace('download', 'batch-item-failed', { track: track.id, error: e && e.message ? e.message : String(e) });
+        }
+      }
+      batch.job = null;
+      if (stop) break;
+      batch.index++;
+      renderDownloads();
+      refreshRowBadges();
+      if (currentTrack) updateNowPlayingUI();
+      renderBatchStatus(true);
+      await new Promise((resolve) => setTimeout(resolve, 30));
+    }
+  } finally {
+    playlistDownloadRunning = false;
+    batch.finished = true;
+    batch.job = null;
+    if (playlistDownload === batch) playlistDownload = null;
+    const summary = batchSummary({
+      ok: batch.ok,
+      failed: batch.failed,
+      skipped: batch.skipped,
+      cancelled: batch.cancelled,
+      total: batch.total,
+    });
+    toast(`Плейлист «${batch.label}»: ${summary}`, 4200);
+    trace('download', 'batch-done', {
+      label: batch.label,
+      total: batch.total,
+      ok: batch.ok,
+      failed: batch.failed,
+      skipped: batch.skipped,
+      cancelled: batch.cancelled,
+      failedTitles: batch.failedTitles.slice(0, 20),
+    });
+    renderDownloads();
+    refreshRowBadges();
+    if (currentTrack) updateNowPlayingUI();
+    renderBatchStatus(true);
+  }
+}
+
+function togglePlaylistDownload(playlistId) {
+  if (playlistDownload) {
+    cancelPlaylistDownload();
+    return;
+  }
+  const pl = getPlaylist(playlistId);
+  if (!pl) return;
+  const label = String(pl.title || 'плейлист')
+    .replace(/^[\u2665\u2B07]\s*/, '')
+    .trim() || 'плейлист';
+  enqueuePlaylistDownload(playlistTracks(pl), label);
+}
+
+function toggleFavoritesDownload() {
+  if (playlistDownload) {
+    cancelPlaylistDownload();
+    return;
+  }
+  enqueuePlaylistDownload(Store.favoriteTracks(state), 'Избранное');
 }
 
 function openNowPlaying() {
@@ -2657,7 +2939,10 @@ function renderFavorites() {
         <div class="section-title">Избранное</div>
         <div class="section-sub">${tracks.length} ${tracks.length === 1 ? 'трек' : tracks.length < 5 ? 'трека' : 'треков'}</div>
       </div>
-      <button class="btn primary" data-act="favPlayAll">\u25B6 Играть всё</button>
+      <div class="row wrap" style="justify-content:flex-end">
+        <button class="btn primary" data-act="favPlayAll" type="button">\u25B6 Играть всё</button>
+        <button class="btn" data-act="favDownloadAll" type="button">${downloadAllButtonText()}</button>
+      </div>
     </div>
     <div class="list" id="favoritesList">${tracks
       .map((t, i) => rowHtml(t, i))
@@ -2701,6 +2986,7 @@ function renderCatalog() {
           <div class="t-sub">${catalogTracks.length} треков${pl.source === 'yandex' ? ' · Яндекс' : pl.source === 'vk' ? ' · VK' : ''}</div>
           <div class="playlist-hero-actions">
             <button class="btn primary" data-act="playAll" ${catalogTracks.length ? '' : 'disabled'}>\u25B6 Играть всё</button>
+            <button class="btn" data-act="downloadPlaylist" data-playlist="${esc(pl.id)}" type="button" ${catalogTracks.length ? '' : 'disabled'}>${downloadAllButtonText()}</button>
             ${delPlBtn}
           </div>
         </div>
@@ -3456,6 +3742,10 @@ function wireEvents() {
       if (Store.favoriteTracks(state).length) playFavoritesAt(0);
       return;
     }
+    if (e.target.closest('[data-act="favDownloadAll"]')) {
+      toggleFavoritesDownload();
+      return;
+    }
     const favBtn = e.target.closest('[data-act="fav"]');
     const row = e.target.closest('.row-item');
     if (!row) return;
@@ -3472,6 +3762,10 @@ function wireEvents() {
   const downloadsRoot = $('downloadsRoot');
   if (downloadsRoot) {
     downloadsRoot.addEventListener('click', (e) => {
+      if (e.target.closest('[data-act="cancelBatch"]')) {
+        cancelPlaylistDownload();
+        return;
+      }
       if (e.target.closest('[data-act="downloadsPlayAll"]')) {
         if (offlineTrackList().length) playDownloadsAt(0);
         return;
@@ -3503,6 +3797,12 @@ function wireEvents() {
 
   // catalog
   $('catalogRoot').addEventListener('click', (e) => {
+    const dlPl = e.target.closest('[data-act="downloadPlaylist"]');
+    if (dlPl) {
+      e.stopPropagation();
+      togglePlaylistDownload(dlPl.dataset.playlist || (catalogView && catalogView.playlistId));
+      return;
+    }
     const delPl = e.target.closest('[data-act="delPlaylist"]');
     if (delPl) {
       e.stopPropagation();

@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import { buildFilename, extensionForMime, formatBytes, progressLabel, sanitizeFilenamePart } from '../js/download.js';
+import {
+  batchSummary,
+  buildFilename,
+  extensionForMime,
+  formatBytes,
+  partitionDownloads,
+  progressLabel,
+  sanitizeFilenamePart,
+} from '../js/download.js';
 import { handle } from '../worker/core.js';
 
 // --- pure helpers ---------------------------------------------------------
@@ -26,6 +34,41 @@ assert.equal(formatBytes(1536), '2 КБ');
 assert.equal(formatBytes(5 * 1024 * 1024), '5,0 МБ');
 assert.equal(progressLabel(512, 1024), '50% · 512 Б');
 assert.equal(progressLabel(0, 0), '0 Б');
+
+// Playlist queue partitioning: skip already downloaded, collapse duplicate ids.
+{
+  const tracks = [
+    { id: 'a', title: 'A' },
+    { id: 'b', title: 'B' },
+    { id: 'a', title: 'A dup' },
+    { id: 'c', title: 'C' },
+    null,
+    { title: 'no id' },
+  ];
+  const withMap = partitionDownloads(tracks, new Map([['b', {}]]));
+  assert.deepEqual(
+    withMap.queue.map((t) => t.id),
+    ['a', 'c']
+  );
+  assert.equal(withMap.skipped, 1);
+  const withSet = partitionDownloads(tracks, new Set(['a', 'c']));
+  assert.deepEqual(
+    withSet.queue.map((t) => t.id),
+    ['b']
+  );
+  assert.equal(withSet.skipped, 2);
+  const none = partitionDownloads(tracks, null);
+  assert.deepEqual(
+    none.queue.map((t) => t.id),
+    ['a', 'b', 'c']
+  );
+  assert.equal(none.skipped, 0);
+  assert.deepEqual(partitionDownloads([], new Map()), { queue: [], skipped: 0 });
+}
+
+assert.equal(batchSummary({ ok: 10, failed: 0, skipped: 0, total: 10 }), 'скачано 10');
+assert.equal(batchSummary({ ok: 8, failed: 1, skipped: 2, total: 9 }), 'скачано 8, уже были 2, ошибок 1');
+assert.equal(batchSummary({ ok: 3, failed: 0, skipped: 1, cancelled: true, total: 10 }), 'Отменено: скачано 3 из 10');
 
 // --- Worker progressive SoundCloud route ----------------------------------
 

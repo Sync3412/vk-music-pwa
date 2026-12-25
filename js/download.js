@@ -51,3 +51,37 @@ export function progressLabel(loaded, total) {
   }
   return formatBytes(got);
 }
+
+function hasId(setLike, id) {
+  if (!setLike) return false;
+  if (typeof setLike.has === 'function') return setLike.has(id);
+  if (Array.isArray(setLike)) return setLike.includes(id);
+  return false;
+}
+
+/**
+ * Splits a playlist into tracks still needing a download and how many were
+ * already stored locally. Duplicate ids inside one playlist are collapsed.
+ */
+export function partitionDownloads(tracks = [], downloadedIds = null) {
+  const seen = new Set();
+  const queue = [];
+  let skipped = 0;
+  for (const t of Array.isArray(tracks) ? tracks : []) {
+    if (!t || !t.id) continue;
+    const id = String(t.id);
+    if (seen.has(id)) continue;
+    seen.add(id);
+    if (hasId(downloadedIds, id)) skipped++;
+    else queue.push(t);
+  }
+  return { queue, skipped };
+}
+
+export function batchSummary({ ok = 0, failed = 0, skipped = 0, cancelled = false, total = 0 } = {}) {
+  if (cancelled) return `Отменено: скачано ${ok} из ${total}`;
+  const parts = [`скачано ${ok}`];
+  if (skipped) parts.push(`уже были ${skipped}`);
+  if (failed) parts.push(`ошибок ${failed}`);
+  return parts.join(', ');
+}
