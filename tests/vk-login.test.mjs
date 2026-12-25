@@ -61,7 +61,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(start.status, 200);
       assert.equal(start.body.challenge.type, 'password');
       assert.ok(start.body.challenge.state);
@@ -69,7 +69,7 @@ async function post(path, body) {
       assert.match(authCall.url, /app_id=7913379/);
       const validateCall = calls[1];
       const vp = new URLSearchParams(validateCall.body);
-      assert.equal(vp.get('login'), '79990000000');
+      assert.equal(vp.get('login'), 'legacy@example.com');
       assert.equal(vp.get('auth_token'), 'AT1');
       assert.equal(vp.get('client_id'), '7913379');
       assert.match(validateCall.opts.headers.cookie, /remixstid=stid1/);
@@ -84,7 +84,7 @@ async function post(path, body) {
       assert.equal(pw.body.userId, '777');
       const pwCall = calls.find((c) => c.url === 'https://login.vk.ru/?act=connect_authorize');
       const pp = new URLSearchParams(pwCall.body);
-      assert.equal(pp.get('username'), '79990000000');
+      assert.equal(pp.get('username'), 'legacy@example.com');
       assert.equal(pp.get('password'), 'hunter2');
       assert.equal(pp.get('sid'), 'SID1');
       assert.equal(pp.get('auth_token'), 'AT1');
@@ -135,7 +135,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       const pw = await post('/vklogin/password', {
         state: start.body.challenge.state,
         password: 'hunter2',
@@ -169,7 +169,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       const pw = await post('/vklogin/password', { state: start.body.challenge.state, password: 'pw' });
       assert.equal(pw.status, 400);
       assert.match(pw.body.error, /не выдал cookies сессии/);
@@ -207,7 +207,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       const pw = await post('/vklogin/password', { state: start.body.challenge.state, password: 'pw' });
       assert.equal(pw.status, 200);
       assert.equal(pw.body.ok, true);
@@ -255,7 +255,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       const pw = await post('/vklogin/password', { state: start.body.challenge.state, password: 'secret' });
       assert.equal(pw.status, 200);
       assert.equal(pw.body.challenge.type, 'otp');
@@ -314,7 +314,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       const first = await post('/vklogin/password', { state: start.body.challenge.state, password: 'secret' });
       assert.equal(first.status, 200);
       assert.equal(first.body.challenge.type, 'captcha');
@@ -356,7 +356,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       const pw = await post('/vklogin/password', {
         state: start.body.challenge.state,
         password: 'wrong',
@@ -396,7 +396,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const first = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const first = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(first.body.challenge.type, 'captcha');
       assert.equal(first.body.challenge.stage, 'validate');
       assert.equal(first.body.challenge.redirectUri, 'https://id.vk.ru/not_robot_captcha?domain=vk.com&session_token=CAP');
@@ -406,7 +406,7 @@ async function post(path, body) {
       assert.equal(first.body.challenge.captchaAttempt, '1');
 
       const second = await post('/vklogin/start', {
-        login: '79990000000',
+        login: 'legacy@example.com',
         state: first.body.challenge.state,
         successToken: 'SUCCESS-TOKEN',
         remixstlid: 'RLS1',
@@ -466,10 +466,10 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const first = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const first = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(first.body.challenge.type, 'captcha');
       const second = await post('/vklogin/start', {
-        login: '79990000000',
+        login: 'legacy@example.com',
         state: first.body.challenge.state,
         successToken: 'SPENT-TOKEN',
         remixstlid: 'RLS2',
@@ -524,7 +524,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(start.body.challenge.type, 'otp');
       assert.equal(start.body.challenge.method, 'push');
       assert.deepEqual(start.body.challenge.methods, [
@@ -635,7 +635,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(start.body.challenge.type, 'otp');
       assert.equal(start.body.challenge.method, 'sms');
       const validateCall = calls.find((c) => c.url.includes('/method/auth.validateAccount'));
@@ -694,7 +694,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(start.status, 200);
       assert.equal(start.body.challenge.type, 'otp');
       assert.equal(start.body.challenge.method, 'email');
@@ -732,7 +732,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(start.status, 200);
       assert.equal(start.body.challenge.type, 'password');
       assert.equal(start.body.challenge.canSkipPassword, false);
@@ -762,7 +762,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(start.body.challenge.type, 'otp');
       assert.equal(start.body.challenge.method, 'sms');
 
@@ -824,7 +824,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(start.body.challenge.type, 'otp');
       const bad = await post('/vklogin/otp', { state: start.body.challenge.state, code: '000000' });
       assert.equal(bad.status, 400);
@@ -857,7 +857,7 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       const otp = await post('/vklogin/otp', { state: start.body.challenge.state, code: '123456' });
       assert.equal(otp.status, 200);
       assert.equal(otp.body.challenge.type, 'password');
@@ -910,13 +910,13 @@ async function post(path, body) {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(start.status, 200);
       assert.equal(start.body.challenge.type, 'captcha');
       assert.equal(start.body.challenge.stage, 'validate');
       assert.equal(sendCount, 1);
       const retry = await post('/vklogin/start', {
-        login: '79990000000',
+        login: 'legacy@example.com',
         state: start.body.challenge.state,
         successToken: 'SEND-OK',
         remixstlid: 'RLC1',
@@ -969,7 +969,7 @@ const error8153 = {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(start.status, 200);
       assert.equal(start.body.challenge.type, 'otp');
       assert.equal(start.body.challenge.method, 'sms');
@@ -998,7 +998,7 @@ const error8153 = {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(start.status, 200);
       assert.equal(start.body.challenge.type, 'otp');
       assert.equal(start.body.challenge.method, 'sms');
@@ -1024,7 +1024,7 @@ const error8153 = {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(start.status, 400);
       assert.match(start.body.error, /код 8\/1153/);
       assert.match(start.body.error, /Invalid request/);
@@ -1050,10 +1050,237 @@ const error8153 = {
       throw new Error('unexpected ' + u);
     },
     async () => {
-      const start = await post('/vklogin/start', { login: '79990000000', state: '' });
+      const start = await post('/vklogin/start', { login: 'legacy@example.com', state: '' });
       assert.equal(start.status, 400);
       assert.match(start.body.error, /код 8\/1153/);
       assert.match(start.body.error, /Failed to sign in/);
+    }
+  );
+}
+
+// phone login: auth.validatePhone sends the code itself (the web client does
+// not call ecosystem.sendOtp* for a phone login), auth.validatePhoneConfirm
+// checks the code, then connect_authorize issues the session cookies.
+{
+  const calls = [];
+  await withFetchMock(
+    async (url, opts) => {
+      const u = String(url);
+      const body = opts.body ? String(opts.body) : '';
+      calls.push({ url: u, body, opts });
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validatePhone?')) {
+        return jsonResponse({
+          response: {
+            type: 'general',
+            sid: 'PHONE1',
+            delay: 30,
+            validation_type: 'max_code',
+            validation_resend: 'sms',
+            code_length: 6,
+          },
+        });
+      }
+      if (u.includes('/method/auth.validatePhoneConfirm')) {
+        return jsonResponse({
+          response: {
+            sid: 'PHONE2',
+            profile_exist: true,
+            profile: { id: 42, first_name: 'Ivan', last_name: 'Petrov' },
+            next_step: 'auth',
+            auth_hash: 'AUTHHASH1',
+          },
+        });
+      }
+      if (u === 'https://login.vk.ru/?act=connect_authorize') {
+        return jsonResponse(
+          { type: 'okay', data: { user_id: 42 } },
+          200,
+          ['p=PP1; Path=/; Domain=.vk.ru; HttpOnly', 'remixsid=RR1; Path=/; Domain=.vk.ru; HttpOnly']
+        );
+      }
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const start = await post('/vklogin/start', { login: '89996441786', state: '' });
+      assert.equal(start.status, 200);
+      assert.equal(start.body.challenge.type, 'otp');
+      assert.equal(start.body.challenge.method, 'max_code');
+      assert.deepEqual(start.body.challenge.methods, []);
+      assert.equal(start.body.challenge.fallback, false);
+      assert.equal(start.body.challenge.codeLength, 6);
+
+      const vpCall = calls.find((c) => c.url.includes('/method/auth.validatePhone?'));
+      const vpUrl = new URL(vpCall.url);
+      assert.equal(vpUrl.searchParams.get('v'), '5.280');
+      assert.equal(vpUrl.searchParams.get('client_id'), '7913379');
+      const vp = new URLSearchParams(vpCall.body);
+      assert.equal(vp.get('phone'), '+79996441786');
+      assert.equal(vp.get('supported_ways'), 'messenger,max_messenger,max_code,push,email,passkey');
+      assert.equal(vp.get('supported_ways_settings'), 'callreset_preview_enabled');
+      assert.equal(vp.get('sid'), '');
+      assert.equal(vp.get('super_app_token'), '');
+      assert.equal(vp.get('device_id').length, 21);
+      assert.equal(vp.get('external_device_id'), '');
+      assert.equal(vp.get('service_group'), '');
+      assert.equal(vp.get('lang'), 'ru');
+      assert.equal(vp.get('auth_token'), 'AT1');
+      assert.equal(vp.get('allow_callreset'), '1');
+      assert.equal(vp.get('access_token'), null);
+      assert.doesNotMatch(vpCall.body, /(^|&)access_token=/);
+
+      const otp = await post('/vklogin/otp', { state: start.body.challenge.state, code: '123456' });
+      assert.equal(otp.status, 200);
+      assert.equal(otp.body.challenge.type, 'password');
+      assert.equal(otp.body.challenge.canSkipPassword, true);
+
+      const confirmCall = calls.find((c) => c.url.includes('/method/auth.validatePhoneConfirm'));
+      const confirmUrl = new URL(confirmCall.url);
+      assert.equal(confirmUrl.searchParams.get('v'), '5.280');
+      assert.equal(confirmUrl.searchParams.get('client_id'), '7913379');
+      const cf = new URLSearchParams(confirmCall.body);
+      assert.equal(cf.get('device_id'), vp.get('device_id'));
+      assert.equal(cf.get('sid'), 'PHONE1');
+      assert.equal(cf.get('phone'), '+79996441786');
+      assert.equal(cf.get('code'), '123456');
+      assert.equal(cf.get('auth_token'), 'AT1');
+      assert.equal(cf.get('service_group'), '');
+      assert.equal(cf.get('verification_type'), 'max_code');
+      assert.equal(cf.get('access_token'), null);
+      assert.doesNotMatch(confirmCall.body, /(^|&)access_token=/);
+
+      const pw = await post('/vklogin/password', { state: otp.body.challenge.state, password: '' });
+      assert.equal(pw.status, 200);
+      assert.equal(pw.body.ok, true);
+      assert.deepEqual(pw.body.cookies, { p: 'PP1', remixsid: 'RR1', remixnsid: '' });
+      const authCall = calls.find((c) => c.url === 'https://login.vk.ru/?act=connect_authorize');
+      const ap = new URLSearchParams(authCall.body);
+      assert.equal(ap.get('username'), '+79996441786');
+      assert.equal(ap.get('password'), '');
+      assert.equal(ap.get('sid'), 'PHONE2');
+      assert.equal(ap.get('auth_token'), 'AT1');
+    }
+  );
+}
+
+// phone OTP resend calls auth.validatePhone with phone:'' and the existing sid;
+// a wrong code from auth.validatePhoneConfirm (1110) is reported as such
+{
+  const calls = [];
+  let validateCount = 0;
+  await withFetchMock(
+    async (url, opts) => {
+      const u = String(url);
+      const body = opts.body ? String(opts.body) : '';
+      calls.push({ url: u, body });
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validatePhone?')) {
+        validateCount++;
+        if (validateCount === 1) {
+          return jsonResponse({
+            response: { type: 'general', sid: 'PHONE1', validation_type: 'max_code', code_length: 6, delay: 30 },
+          });
+        }
+        return jsonResponse({
+          response: { type: 'general', sid: 'PHONE1B', validation_type: 'max_code', code_length: 6, delay: 30 },
+        });
+      }
+      if (u.includes('/method/auth.validatePhoneConfirm')) {
+        return jsonResponse({ error: { error_code: 1110, error_msg: 'Incorrect code: invalid code for phone' } });
+      }
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const start = await post('/vklogin/start', { login: '+7 999 644-17-86', state: '' });
+      assert.equal(start.body.challenge.type, 'otp');
+      assert.equal(new URLSearchParams(calls.find((c) => c.url.includes('auth.validatePhone?')).body).get('phone'), '+79996441786');
+      const resend = await post('/vklogin/otp/send', {
+        state: start.body.challenge.state,
+        method: 'max_code',
+      });
+      assert.equal(resend.status, 200);
+      assert.equal(resend.body.challenge.type, 'otp');
+      const validations = calls.filter((c) => c.url.includes('/method/auth.validatePhone?'));
+      assert.equal(validations.length, 2);
+      const rp = new URLSearchParams(validations[1].body);
+      assert.equal(rp.get('phone'), '');
+      assert.equal(rp.get('sid'), 'PHONE1');
+      assert.equal(rp.get('support_ways'), null);
+      assert.equal(rp.get('supported_ways'), 'messenger,max_messenger,max_code,push,email,passkey');
+      assert.equal(rp.get('access_token'), null);
+
+      const bad = await post('/vklogin/otp', { state: resend.body.challenge.state, code: '000000' });
+      assert.equal(bad.status, 400);
+      assert.match(bad.body.error, /Неверный код подтверждения/);
+      const confirm = calls.find((c) => c.url.includes('auth.validatePhoneConfirm'));
+      const cf = new URLSearchParams(confirm.body);
+      assert.equal(cf.get('sid'), 'PHONE1B');
+      assert.equal(cf.get('code'), '000000');
+    }
+  );
+}
+
+// captcha on auth.validatePhone: retry repeats validatePhone with
+// success_token + captcha_* and still returns the OTP challenge
+{
+  const calls = [];
+  let validateCount = 0;
+  await withFetchMock(
+    async (url, opts) => {
+      const u = String(url);
+      const body = opts.body ? String(opts.body) : '';
+      calls.push({ url: u, body });
+      if (u.startsWith('https://id.vk.ru/auth?')) return authPage();
+      if (u.includes('/method/auth.validatePhone?')) {
+        validateCount++;
+        if (validateCount === 1) {
+          return jsonResponse({
+            error: {
+              error_code: 14,
+              error_msg: 'Captcha needed',
+              redirect_uri: 'https://id.vk.ru/not_robot_captcha?domain=vk.com&session_token=PCAP',
+              remixstlid: 'RLP1',
+              captcha_sid: 'CSP1',
+              captcha_ts: 1798200010,
+              captcha_attempt: 1,
+            },
+          });
+        }
+        return jsonResponse({
+          response: { type: 'general', sid: 'PHONE1', validation_type: 'max_code', code_length: 6, delay: 30 },
+        });
+      }
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const first = await post('/vklogin/start', { login: '9996441786', state: '' });
+      assert.equal(first.status, 200);
+      assert.equal(first.body.challenge.type, 'captcha');
+      assert.equal(first.body.challenge.stage, 'validate');
+      assert.equal(first.body.challenge.remixstlid, 'RLP1');
+      assert.equal(first.body.challenge.captchaSid, 'CSP1');
+      const second = await post('/vklogin/start', {
+        login: '9996441786',
+        state: first.body.challenge.state,
+        successToken: 'TOK1',
+        remixstlid: 'RLP1',
+        captchaSid: 'CSP1',
+        captchaTs: '1798200010',
+        captchaAttempt: '1',
+      });
+      assert.equal(second.status, 200);
+      assert.equal(second.body.challenge.type, 'otp');
+      const validations = calls.filter((c) => c.url.includes('/method/auth.validatePhone?'));
+      assert.equal(validations.length, 2);
+      assert.match(validations[0].body, /phone=%2B79996441786/);
+      const retry = new URLSearchParams(validations[1].body);
+      assert.equal(retry.get('phone'), '+79996441786');
+      assert.equal(retry.get('success_token'), 'TOK1');
+      assert.equal(retry.get('remixstlid'), 'RLP1');
+      assert.equal(retry.get('captcha_sid'), 'CSP1');
+      assert.equal(retry.get('captcha_ts'), '1798200010');
+      assert.equal(retry.get('captcha_attempt'), '1');
+      assert.equal(retry.get('access_token'), null);
     }
   );
 }
@@ -1203,7 +1430,7 @@ const error8153 = {
             origin: 'https://sync3412.github.io',
             cookie: 'remixstlid=FRESH123; other=skipme',
           },
-          body: JSON.stringify({ login: '79990000000', state: '' }),
+          body: JSON.stringify({ login: 'legacy@example.com', state: '' }),
         })
       );
       assert.equal(res.status, 200);
@@ -1290,7 +1517,7 @@ const error8153 = {
           new Request('https://proxy.test/vklogin/start', {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body: JSON.stringify({ login: '79990000000', state: '' }),
+            body: JSON.stringify({ login: 'legacy@example.com', state: '' }),
           })
         );
         const body = await res.json();

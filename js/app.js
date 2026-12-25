@@ -3741,6 +3741,8 @@ const VK_OTP_LABELS = {
   email: 'на почту',
   callreset: 'звонком',
   official_messenger: 'в официальном мессенджере VK',
+  max_code: 'в чате «Коды подтверждения» MAX',
+  max_messenger: 'в мессенджере MAX',
   telegram: 'в Telegram',
   viber: 'в Viber',
   whatsapp: 'в WhatsApp',
@@ -3753,6 +3755,8 @@ const VK_OTP_METHOD_BUTTONS = {
   email: 'На почту',
   callreset: 'Звонок',
   official_messenger: 'VK Messenger',
+  max_code: 'MAX',
+  max_messenger: 'MAX',
   telegram: 'Telegram',
   viber: 'Viber',
   whatsapp: 'WhatsApp',
@@ -3784,7 +3788,9 @@ function vkRenderOtpMethods(challenge) {
   }
   // getVerificationMethods can return nothing when VK keeps the list private;
   // keep manual fallbacks so a push-only or failed SMS send is never a dead end.
-  if (!names.length) {
+  // The phone flow (auth.validatePhone) sets fallback:false — VK itself chose
+  // where to send the code, and its resend goes through validatePhone again.
+  if (!names.length && challenge.fallback !== false) {
     for (const name of ['sms', 'email', 'callreset', 'push', 'password']) {
       if (name !== current) names.push(name);
     }
