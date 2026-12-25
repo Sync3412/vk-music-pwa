@@ -129,13 +129,15 @@ export function pickBest(track, candidates, threshold = 0.7, opts = {}) {
   let best = null;
   let rejectedVersion = 0;
   let rejectedDuration = 0;
+  let rejectedPreview = 0;
   for (const cand of candidates || []) {
+    if (cand && cand.preview === true) { rejectedPreview++; continue; }
     if (isBadVersion(track.title, cand.title || '')) { rejectedVersion++; continue; }
     if (!durationFits(track.durationMs, cand.durationSec)) { rejectedDuration++; continue; }
     const s = scoreCandidate(track, cand, opts);
     if (!best || s.score > best.s.score) best = { candidate: cand, s };
   }
-  const rejected = { version: rejectedVersion, duration: rejectedDuration };
+  const rejected = { version: rejectedVersion, duration: rejectedDuration, preview: rejectedPreview };
   if (!best) return { best: null, score: 0, rejected };
   return { best: best.s.score >= threshold ? best.candidate : null, score: best.s.score, detail: best.s, rejected };
 }

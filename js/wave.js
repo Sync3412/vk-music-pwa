@@ -14,6 +14,23 @@ const MAX_WEIGHT = 60;
 const WAVE_FILTER_LANGS = new Set(['any', 'ru', 'en', 'other']);
 const WAVE_FILTER_SOURCES = new Set(['vk', 'yandex', 'soundcloud', 'youtube']);
 const REMIX_TITLE_RE = /\b(remix|rmx|mashup|slowed|sped\s*up|speed\s*up|nightcore|bass\s*boosted|8d(?:\s+audio)?|reverb|karaoke)\b/i;
+// 30-second SoundCloud SNIP previews and VK/Yandex snippets are shorter than
+// any real track the wave should play; discovery already uses the same floor.
+export const MIN_WAVE_DURATION_MS = 45_000;
+
+/**
+ * True for preview/snippet entries: explicit preview flag, a duration that is
+ * far below the full length, or a clip shorter than MIN_WAVE_DURATION_MS.
+ * Unknown duration (0) stays eligible so old imported catalogs keep working.
+ */
+export function isPreviewTrack(track) {
+  if (!track || typeof track !== 'object') return false;
+  if (track.preview === true || (track.metrics && track.metrics.preview === true)) return true;
+  const ms = Number(track.durationMs) || 0;
+  const full = Number(track.fullDurationMs) || 0;
+  if (full > 0 && ms > 0 && full - ms > 5000) return true;
+  return ms > 0 && ms < MIN_WAVE_DURATION_MS;
+}
 
 function clamp(n, lo, hi) {
   return Math.min(hi, Math.max(lo, n));
@@ -96,6 +113,7 @@ export function normalizeWaveFilters(raw) {
 
 function passesWaveFilters(track, filters) {
   if (!track) return false;
+  if (isPreviewTrack(track)) return false;
   if (filters.language !== 'any' && trackLanguage(track) !== filters.language) return false;
   if (filters.hideExplicit) {
     const title = String(track.title || '');

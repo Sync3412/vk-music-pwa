@@ -1,7 +1,7 @@
 import { Api } from './api.js';
 import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
-import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters } from './wave.js';
+import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, MIN_WAVE_DURATION_MS } from './wave.js';
 import { Player } from './player.js';
 import { APP_VERSION } from './config.js';
 import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js';
@@ -1753,6 +1753,8 @@ function trackFromSearch(r) {
     artist: r.artist || '',
     album: '',
     durationMs: (Number(r.durationSec) || 0) * 1000,
+    fullDurationMs: (Number(r.fullDurationSec) || 0) * 1000,
+    preview: r.preview === true,
     cover: r.cover || '',
     permalink: r.permalink || '',
   };
@@ -2588,7 +2590,7 @@ async function runWaveExternalFetch() {
       const list = Array.isArray(r.value.tracks) ? r.value.tracks : [];
       notes.push(`${r.value.provider}:${list.length}${r.value.offset ? '@' + r.value.offset : ''}`);
       for (const t of list) {
-        if (!t || !t.id) continue;
+        if (!t || !t.id || isPreviewTrack(t)) continue;
         found.push({
           ...t,
           metrics: { ...(t.metrics || {}), recommended: (t.metrics && t.metrics.recommended) || r.value.provider },
@@ -2680,6 +2682,7 @@ function waveKnownIds(extraIds = []) {
 
 function discoveryDurationOk(r, { minSec = 45, maxSec = 900 } = {}) {
   if (!r || !r.providerId) return false;
+  if (r.preview === true) return false;
   const sec = Number(r.durationSec) || 0;
   if (!(sec >= minSec && sec <= maxSec)) return false;
   return !!(String(r.title || '').trim() && String(r.artist || '').trim());
@@ -2876,6 +2879,7 @@ function waveEmptyHint() {
   if (Object.keys(map).length && !Object.values(map).some((t) => matchesWaveFilters(t, filters))) {
     const active = waveActiveFilterLabels();
     if (active.length) return `Под фильтр (${active.join(', ')}) ничего не подходит — смягчи фильтр или добавь треки.`;
+    return `В каталоге только отрывки короче ${Math.round(MIN_WAVE_DURATION_MS / 1000)} с — добавь полные треки или подключи VK/Яндекс.`;
   }
   return 'Каталог пуст: добавь треки в избранное, найди их в поиске или импортируй плейлисты в настройках.';
 }

@@ -59,7 +59,9 @@ export function trackBadges(
     (track.source === 'soundcloud' || track.source === 'youtube') &&
     !!String(track.sourceKey || track.providerId || '');
   if (online) {
-    return [badge(track.source)];
+    const out = [badge(track.source)];
+    if (track.preview === true) out.push({ provider: '', kind: 'preview', prefix: '', label: 'превью' });
+    return out;
   }
   const live = streamProvider(liveProvider);
   const mappedEntry = sourceMap && track.id ? sourceMap[track.id] : null;
@@ -78,6 +80,7 @@ export function trackBadges(
     const origin = track.source === 'vk' ? 'vk' : track.source === 'yandex' ? 'yandex' : '';
     if (origin) out.push(badge(origin));
   }
+  if (track.preview === true) out.push({ provider: '', kind: 'preview', prefix: '', label: 'превью' });
   return out;
 }
 

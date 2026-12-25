@@ -181,6 +181,17 @@ function pickCover(track) {
   return /^https:\/\//i.test(cover) ? cover : '';
 }
 
+function scSnippetInfo(t, sec) {
+  const full = Number(t.full_duration) || 0;
+  const transcodings = t.media && Array.isArray(t.media.transcodings) ? t.media.transcodings : [];
+  const snipped = transcodings.length > 0 && transcodings.every((x) => x && x.snipped === true);
+  const preview = t.policy === 'SNIP' || snipped || (full > 0 && sec > 0 && full - sec > 5000);
+  return {
+    preview,
+    fullSec: full > sec && sec > 0 ? Math.round(full / 1000) : 0,
+  };
+}
+
 function normalizeScCollection(raw, lim) {
   const seen = new Set();
   const collection = [];
@@ -191,12 +202,15 @@ function normalizeScCollection(raw, lim) {
     if (t.streamable === false || t.policy === 'BLOCK') continue;
     seen.add(id);
     const sec = Number(t.duration) || 0;
+    const snippet = scSnippetInfo(t, sec);
     collection.push({
       provider: 'soundcloud',
       providerId: id,
       title: String(t.title || ''),
       artist: String((t.user && (t.user.username || t.user.full_name)) || ''),
       durationSec: sec > 0 ? Math.round(sec / 1000) : 0,
+      preview: snippet.preview,
+      fullDurationSec: snippet.fullSec || undefined,
       cover: pickCover(t),
       permalink: String(t.permalink_url || ''),
       streamable: true,
@@ -258,7 +272,11 @@ function pickTranscoding(track, { progressiveOnly = false } = {}) {
     if (p === 'hls' && /mpeg/.test(m)) return 60;
     return 0;
   };
-  return list.filter((t) => t.url && rank(t) > 0).sort((a, b) => rank(b) - rank(a))[0] || null;
+  return (
+    list
+      .filter((t) => t.url && rank(t) > 0)
+      .sort((a, b) => Number(!!a.snipped) - Number(!!b.snipped) || rank(b) - rank(a))[0] || null
+  );
 }
 
 const SC_STREAM_HOST_RE = /(^|\.)(soundcloud\.cloud|sndcdn\.com)$/i;
@@ -2574,6 +2592,8 @@ export async function handle(request, env = {}, ctx = null) {
 export const __test__ = {
   pickTranscoding,
   pickCover,
+  scSnippetInfo,
+  normalizeScCollection,
   rewriteScPlaylist,
   base64UrlEncode,
   base64UrlDecode,
