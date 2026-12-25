@@ -1225,3 +1225,33 @@ const error8153 = {
     }
   );
 }
+
+
+// Preflight for /vklogin/* must carry credentialed CORS (the generic wildcard
+// OPTIONS branch would strip cookies from the captcha session).
+{
+  await withFetchMock(
+    async () => {
+      throw new Error('preflight must not reach upstream');
+    },
+    async () => {
+      const res = await handle(
+        new Request('https://proxy.test/vklogin/start', {
+          method: 'OPTIONS',
+          headers: {
+            origin: 'https://sync3412.github.io',
+            'access-control-request-method': 'POST',
+            'access-control-request-headers': 'content-type',
+          },
+        })
+      );
+      assert.equal(res.status, 204);
+      assert.equal(res.headers.get('access-control-allow-origin'), 'https://sync3412.github.io');
+      assert.equal(res.headers.get('access-control-allow-credentials'), 'true');
+      const other = await handle(
+        new Request('https://proxy.test/health', { method: 'OPTIONS' })
+      );
+      assert.equal(other.headers.get('access-control-allow-origin'), '*');
+    }
+  );
+}

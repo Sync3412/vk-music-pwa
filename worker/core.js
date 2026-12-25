@@ -3656,7 +3656,9 @@ async function handleYtHlsInit(request, url, ctx = null) {
 
 export async function handle(request, env = {}, ctx = null) {
   const url = new URL(request.url);
-  if (request.method === 'OPTIONS') {
+  // /vklogin/* answers its own preflight with credentialed CORS; the generic
+  // wildcard headers below would break cookies for the captcha session.
+  if (request.method === 'OPTIONS' && !url.pathname.startsWith('/vklogin/')) {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
   try {
