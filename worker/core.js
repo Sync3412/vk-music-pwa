@@ -40,6 +40,15 @@ const VK_LOGIN_VERSION = '5.207';
 const VK_LOGIN_REDIRECT = 'https://vk.com/feed';
 const VK_LOGIN_WAYS = 'push,email,qr_code,codegen,sms,callreset,password,reserve_code,passkey';
 const VK_LOGIN_COOKIE_MAX = 16 * 1024;
+// VK ID's not-robot captcha page refuses third-party framing (CSP
+// frame-ancestors lists only VK domains) and api.vk.ru answers CORS only for
+// https://id.vk.ru. The Worker mirrors the page under /vklogin/captcha and
+// its API under /method/*, same-origin with the iframe: CSP is dropped,
+// apiDomain points at the Worker host, and Set-Cookie loses Domain= so the
+// browser stores VK cookies on this proxy and ships them back to /method/*.
+const VK_CAPTCHA_PAGE = 'https://id.vk.ru/not_robot_captcha';
+const VK_CAPTCHA_API = 'https://api.vk.ru';
+const VK_CAPTCHA_BODY_MAX = 256 * 1024;
 // Cache web_token per cookie set inside the isolate. VK binds the token to the
 // egress IP that exchanged it, so it must be minted and used by this Worker.
 const vkWebTokenCache = new Map();
@@ -961,14 +970,49 @@ function vkLoginParseJson(text) {
   }
 }
 
+function vkCaptchaRetryParams(params, payload) {
+  if (!payload || !payload.successToken) return;
+  params.success_token = String(payload.successToken);
+  // VK's web client replays the captcha answer with the original captcha
+  // timestamp/attempt/sid; auth.validateAccount asks for captcha again if the
+  // retry only carries success_token.
+  params.captcha_key = '';
+  params.is_sound_captcha = '0';
+  if (payload.captchaSid) params.captcha_sid = String(payload.captchaSid);
+  if (payload.captchaTs !== undefined && payload.captchaTs !== null && payload.captchaTs !== '') {
+    params.captcha_ts = String(payload.captchaTs);
+  }
+  if (payload.captchaAttempt !== undefined && payload.captchaAttempt !== null && payload.captchaAttempt !== '') {
+    params.captcha_attempt = String(payload.captchaAttempt);
+  }
+  if (payload.remixstlid) params.remixstlid = String(payload.remixstlid);
+}
+
 function vkCaptchaChallenge(error, stage, state, jar) {
   if (!error || Number(error.error_code) !== 14) return null;
   const redirectUri = String(error.redirect_uri || '');
-  const remixstlid = String(error.remixstlid || (jar && jar.get('remixstlid')) || '');
+  // error.remixstlid arrives as a 19-digit JSON number and loses precision in
+  // JS; the cookie holds the full value (<number>_<hash>) VK expects back.
+  const errRemix = error.remixstlid;
+  const remixstlid = String(
+    (typeof errRemix === 'string' && errRemix) ||
+      (jar && jar.get('remixstlid')) ||
+      (errRemix != null && errRemix !== '' ? errRemix : '') ||
+      ''
+  );
   if (!redirectUri) {
     return { type: 'captcha', stage, unsupported: true, state: encodeVkLoginState(state) };
   }
-  return { type: 'captcha', stage, redirectUri, remixstlid, state: encodeVkLoginState(state) };
+  return {
+    type: 'captcha',
+    stage,
+    redirectUri,
+    remixstlid,
+    captchaSid: String(error.captcha_sid || ''),
+    captchaTs: error.captcha_ts !== undefined && error.captcha_ts !== null ? String(error.captcha_ts) : '',
+    captchaAttempt: error.captcha_attempt !== undefined && error.captcha_attempt !== null ? String(error.captcha_attempt) : '',
+    state: encodeVkLoginState(state),
+  };
 }
 
 async function vkLoginAuthPage(state) {
@@ -1026,10 +1070,7 @@ async function vkLoginValidate(state, payload) {
     is_registration: '',
     access_token: '',
   };
-  if (payload.successToken) {
-    params.success_token = String(payload.successToken);
-    params.remixstlid = String(payload.remixstlid || state.remixstlid || jar.get('remixstlid') || '');
-  }
+  vkCaptchaRetryParams(params, payload);
   const data = await vkLoginApi(state, jar, 'auth.validateAccount', params);
   if (!data) throw vkLoginError('VK не ответил на проверку логина');
   if (data.error) {
@@ -1148,10 +1189,7 @@ async function handleVkLoginOtp(payload) {
     anonymous_token: state.anonymousToken,
     access_token: '',
   };
-  if (payload.successToken) {
-    params.success_token = String(payload.successToken);
-    params.remixstlid = String(payload.remixstlid || state.remixstlid || jar.get('remixstlid') || '');
-  }
+  vkCaptchaRetryParams(params, payload);
   const data = await vkLoginApi(state, jar, 'ecosystem.checkOtp', params);
   if (!data) throw vkLoginError('VK не ответил на проверку кода');
   if (data.error) {
@@ -1196,10 +1234,7 @@ async function handleVkLoginPassword(payload) {
     save_user: '1',
     version: '1',
   };
-  if (payload.successToken) {
-    params.success_token = String(payload.successToken);
-    params.remixstlid = String(payload.remixstlid || state.remixstlid || jar.get('remixstlid') || '');
-  }
+  vkCaptchaRetryParams(params, payload);
   const out = await vkLoginFetch(`${VK_LOGIN_ACTION}connect_authorize`, {
     method: 'POST',
     headers: {
@@ -1215,11 +1250,20 @@ async function handleVkLoginPassword(payload) {
   const data = vkLoginParseJson(out.text);
   if (!data) throw vkLoginError(`VK вернул неожиданный ответ (HTTP ${out.status})`);
   if (data.type === 'captcha') {
+    const rawRemix = data.remixstlid;
     const captcha = {
       type: 'captcha',
       stage: 'password',
       redirectUri: String(data.redirect_uri || ''),
-      remixstlid: String(data.remixstlid || jar.get('remixstlid') || ''),
+      remixstlid: String(
+        (typeof rawRemix === 'string' && rawRemix) ||
+          jar.get('remixstlid') ||
+          (rawRemix != null && rawRemix !== '' ? rawRemix : '') ||
+          ''
+      ),
+      captchaSid: String(data.captcha_sid || ''),
+      captchaTs: data.captcha_ts !== undefined && data.captcha_ts !== null ? String(data.captcha_ts) : '',
+      captchaAttempt: data.captcha_attempt !== undefined && data.captcha_attempt !== null ? String(data.captcha_attempt) : '',
       state: encodeVkLoginState(state),
     };
     if (!captcha.redirectUri) captcha.unsupported = true;
@@ -1246,6 +1290,82 @@ async function handleVkLoginPassword(payload) {
     cookies: { p, remixsid, remixnsid },
     userId: result.user_id ? String(result.user_id) : '',
   });
+}
+
+function vkRelaySetCookies(outHeaders, upstreamHeaders) {
+  let list = [];
+  if (typeof upstreamHeaders.getSetCookie === 'function') list = upstreamHeaders.getSetCookie();
+  else {
+    const single = upstreamHeaders.get('set-cookie');
+    if (single) list = [single];
+  }
+  for (const raw of list) {
+    // Domain=.vk.ru is rejected for a Pages/Workers host; host-only cookies
+    // keep the VK captcha session bound to this proxy and /method/* receives
+    // them back through the browser Cookie header.
+    const cookie = String(raw || '').replace(/;\s*domain=[^;]*/gi, '');
+    if (cookie) outHeaders.append('set-cookie', cookie);
+  }
+}
+
+async function handleVkCaptchaPage(request, url) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
+  const res = await fetchWithTimeout(
+    `${VK_CAPTCHA_PAGE}${url.search}`,
+    {
+      headers: {
+        'user-agent': request.headers.get('user-agent') || VK_WEB_UA,
+        accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+        'accept-language': request.headers.get('accept-language') || 'ru-RU,ru;q=0.9,en;q=0.7',
+      },
+    },
+    20000
+  );
+  const html = await res.text();
+  if (!res.ok) {
+    return new Response(html.slice(0, 4000), {
+      status: res.status,
+      headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+    });
+  }
+  // Only API calls are same-origin-rewritten; static assets on id.vk.ru stay
+  // cross-origin script/link/img loads, which browsers permit without CORS.
+  const patched = html.replace(/("apiDomain"\s*:\s*")[^"]*(")/g, `$1${url.host}$2`);
+  const headers = new Headers({
+    'content-type': 'text/html; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  vkRelaySetCookies(headers, res.headers);
+  return new Response(patched, { status: 200, headers });
+}
+
+async function handleVkCaptchaApi(request, url) {
+  if (request.method !== 'POST') return fail('POST required', 405);
+  if (!/^\/method\/[A-Za-z0-9_.]{1,80}$/.test(url.pathname)) return fail('bad method', 400);
+  const raw = await readBodyText(request);
+  if (raw.length > VK_CAPTCHA_BODY_MAX) return fail('captcha request too large', 413);
+  const headers = {
+    'content-type': request.headers.get('content-type') || 'application/x-www-form-urlencoded',
+    'user-agent': request.headers.get('user-agent') || VK_WEB_UA,
+    'accept-language': request.headers.get('accept-language') || 'ru-RU,ru;q=0.9,en;q=0.7',
+    accept: 'application/json',
+    origin: 'https://id.vk.ru',
+    referer: 'https://id.vk.ru/',
+  };
+  const cookie = request.headers.get('cookie');
+  if (cookie) headers.cookie = cookie;
+  const res = await fetchWithTimeout(
+    `${VK_CAPTCHA_API}${url.pathname}${url.search}`,
+    { method: 'POST', headers, body: raw },
+    20000
+  );
+  const text = await res.text();
+  const outHeaders = new Headers({
+    'content-type': res.headers.get('content-type') || 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+  });
+  vkRelaySetCookies(outHeaders, res.headers);
+  return new Response(text, { status: res.status, headers: outHeaders });
 }
 
 async function handleVkLogin(request, url) {
@@ -2969,6 +3089,8 @@ export async function handle(request, env = {}, ctx = null) {
     if (url.pathname === '/yt/hls' || url.pathname === '/yt/hls.m3u8') return await handleYtHls(request, url, ctx);
     if (url.pathname === '/yt/hls-init') return await handleYtHlsInit(request, url, ctx);
     if (url.pathname === '/yt/stream') return await handleYtStream(request, url, ctx);
+    if (url.pathname === '/vklogin/captcha') return await handleVkCaptchaPage(request, url);
+    if (url.pathname.startsWith('/method/')) return await handleVkCaptchaApi(request, url);
     if (url.pathname.startsWith('/vklogin/')) return await handleVkLogin(request, url);
     if (url.pathname.startsWith('/vkweb/')) return await handleVkWeb(request, url);
     if (url.pathname.startsWith('/vk/') || url.pathname.startsWith('/vklegacy/') || url.pathname.startsWith('/vkkate/')) {

@@ -1490,11 +1490,33 @@ export class Api {
     return list;
   }
 
+  // The VK ID captcha iframe must load from the same proxy that answered
+  // /vklogin/start: id.vk.ru's CSP blocks third-party framing, so the Worker
+  // serves the page under /vklogin/captcha with its API under /method/*.
+  vkLoginCaptchaUrl(redirectUri) {
+    const raw = String(redirectUri || '');
+    const base = String(this.activeBase || this.configuredBase() || PROXY_URL).replace(/\/+$/, '');
+    try {
+      const source = new URL(raw);
+      return `${base}/vklogin/captcha${source.search}`;
+    } catch {
+      return raw;
+    }
+  }
+
   async vkLoginStart(login, state = '', opts = {}) {
     return this.request('/vklogin/start', {
       method: 'POST',
       bases: this.vkLoginBases(),
-      body: { login, state, successToken: opts.successToken || '', remixstlid: opts.remixstlid || '' },
+      body: {
+        login,
+        state,
+        successToken: opts.successToken || '',
+        remixstlid: opts.remixstlid || '',
+        captchaSid: opts.captchaSid || '',
+        captchaTs: opts.captchaTs || '',
+        captchaAttempt: opts.captchaAttempt || '',
+      },
     });
   }
 
@@ -1502,7 +1524,15 @@ export class Api {
     return this.request('/vklogin/otp', {
       method: 'POST',
       bases: this.vkLoginBases(),
-      body: { state, code, successToken: opts.successToken || '', remixstlid: opts.remixstlid || '' },
+      body: {
+        state,
+        code,
+        successToken: opts.successToken || '',
+        remixstlid: opts.remixstlid || '',
+        captchaSid: opts.captchaSid || '',
+        captchaTs: opts.captchaTs || '',
+        captchaAttempt: opts.captchaAttempt || '',
+      },
     });
   }
 
@@ -1510,7 +1540,15 @@ export class Api {
     return this.request('/vklogin/password', {
       method: 'POST',
       bases: this.vkLoginBases(),
-      body: { state, password, successToken: opts.successToken || '', remixstlid: opts.remixstlid || '' },
+      body: {
+        state,
+        password,
+        successToken: opts.successToken || '',
+        remixstlid: opts.remixstlid || '',
+        captchaSid: opts.captchaSid || '',
+        captchaTs: opts.captchaTs || '',
+        captchaAttempt: opts.captchaAttempt || '',
+      },
     });
   }
 

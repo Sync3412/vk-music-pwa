@@ -139,6 +139,9 @@ async function post(path, body) {
               error_msg: 'Captcha needed',
               redirect_uri: 'https://id.vk.ru/not_robot_captcha?domain=vk.com&session_token=CAP',
               remixstlid: 'RLS1',
+              captcha_sid: 'CAPSID1',
+              captcha_ts: 1798200001.5,
+              captcha_attempt: 1,
             },
           });
         }
@@ -152,18 +155,29 @@ async function post(path, body) {
       assert.equal(first.body.challenge.stage, 'validate');
       assert.equal(first.body.challenge.redirectUri, 'https://id.vk.ru/not_robot_captcha?domain=vk.com&session_token=CAP');
       assert.equal(first.body.challenge.remixstlid, 'RLS1');
+      assert.equal(first.body.challenge.captchaSid, 'CAPSID1');
+      assert.equal(first.body.challenge.captchaTs, '1798200001.5');
+      assert.equal(first.body.challenge.captchaAttempt, '1');
 
       const second = await post('/vklogin/start', {
         login: '79990000000',
         state: first.body.challenge.state,
         successToken: 'SUCCESS-TOKEN',
         remixstlid: 'RLS1',
+        captchaSid: 'CAPSID1',
+        captchaTs: '1798200001.5',
+        captchaAttempt: '1',
       });
       assert.equal(second.body.challenge.type, 'password');
       assert.equal(validateCount, 2);
       const retry = new URLSearchParams(validateBodies[1]);
       assert.equal(retry.get('success_token'), 'SUCCESS-TOKEN');
       assert.equal(retry.get('remixstlid'), 'RLS1');
+      assert.equal(retry.get('captcha_sid'), 'CAPSID1');
+      assert.equal(retry.get('captcha_ts'), '1798200001.5');
+      assert.equal(retry.get('captcha_attempt'), '1');
+      assert.equal(retry.get('captcha_key'), '');
+      assert.equal(retry.get('is_sound_captcha'), '0');
       assert.equal(retry.get('auth_token'), 'AT1');
     }
   );
@@ -219,4 +233,103 @@ async function post(path, body) {
   assert.match(bad.body.error, /Сессия входа/);
   const missing = await post('/vklogin/unknown', {});
   assert.equal(missing.status, 404);
+}
+
+// captcha proxy page: CSP stripped, apiDomain rewritten to the proxy host,
+// VK cookies relayed host-only so the iframe can live on the proxy origin
+{
+  const calls = [];
+  await withFetchMock(
+    async (url, opts) => {
+      const u = String(url);
+      calls.push({ url: u, opts });
+      if (u.startsWith('https://id.vk.ru/not_robot_captcha?')) {
+        return new Response(
+          '<html><script>window.vk={apiConfigDomains:{"apiDomain":"api.vk.ru","connectDomain":"id.vk.ru"},x:1};</script></html>',
+          {
+            status: 200,
+            headers: {
+              'content-type': 'text/html; charset=utf-8',
+              'content-security-policy': 'frame-ancestors vk.com',
+              'set-cookie': 'remixstlid=CAPSTLID; Path=/; Domain=vk.ru; Secure; SameSite=None',
+            },
+          }
+        );
+      }
+      throw new Error('unexpected ' + u);
+    },
+    async () => {
+      const res = await handle(
+        new Request(
+          'https://proxy.test/vklogin/captcha?domain=vk.com&session_token=CAP&variant=popup&origin=https%3A%2F%2Fsync3412.github.io',
+          { method: 'GET', headers: { 'user-agent': 'TestBrowser/1.0' } }
+        )
+      );
+      assert.equal(res.status, 200);
+      assert.equal(res.headers.get('content-security-policy'), null);
+      const cookie = res.headers.get('set-cookie') || '';
+      assert.match(cookie, /remixstlid=CAPSTLID/);
+      assert.doesNotMatch(cookie, /Domain=/i);
+      const html = await res.text();
+      assert.match(html, /"apiDomain":"proxy\.test"/);
+      assert.doesNotMatch(html, /"apiDomain":"api\.vk\.ru"/);
+      assert.match(calls[0].url, /^https:\/\/id\.vk\.ru\/not_robot_captcha\?domain=vk\.com&session_token=CAP/);
+      assert.equal(calls[0].opts.headers['user-agent'], 'TestBrowser/1.0');
+    }
+  );
+}
+
+// captcha API proxy: same-origin POST from the proxied iframe goes to
+// api.vk.ru with VK's Origin, passes cookies and relays Set-Cookie host-only
+{
+  const calls = [];
+  await withFetchMock(
+    async (url, opts) => {
+      calls.push({ url: String(url), opts });
+      if (String(url) === 'https://api.vk.ru/method/captchaNotRobot.check') {
+        return jsonResponse(
+          { response: { status: 'OK', success_token: 'TOK1' } },
+          200,
+          ['remixstlid=NEW; Path=/; Domain=.vk.ru; Secure']
+        );
+      }
+      throw new Error('unexpected ' + url);
+    },
+    async () => {
+      const res = await handle(
+        new Request('https://proxy.test/method/captchaNotRobot.check', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/x-www-form-urlencoded',
+            cookie: 'remixstlid=OLD',
+            'user-agent': 'TestBrowser/1.0',
+            origin: 'https://proxy.test',
+          },
+          body: 'v=5.276&session_token=CAP&domain=vk.com',
+        })
+      );
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { response: { status: 'OK', success_token: 'TOK1' } });
+      assert.equal(res.headers.get('set-cookie'), 'remixstlid=NEW; Path=/; Secure');
+      assert.equal(calls.length, 1);
+      assert.equal(calls[0].opts.headers.origin, 'https://id.vk.ru');
+      assert.equal(calls[0].opts.headers.referer, 'https://id.vk.ru/');
+      assert.equal(calls[0].opts.headers.cookie, 'remixstlid=OLD');
+      assert.equal(calls[0].opts.method, 'POST');
+      assert.equal(String(calls[0].opts.body), 'v=5.276&session_token=CAP&domain=vk.com');
+    }
+  );
+  const getRes = await handle(new Request('https://proxy.test/method/captchaNotRobot.check'));
+  assert.equal(getRes.status, 405);
+  const big = await handle(
+    new Request('https://proxy.test/method/captchaNotRobot.check', {
+      method: 'POST',
+      body: 'x'.repeat(300 * 1024),
+    })
+  );
+  assert.equal(big.status, 413);
+  const badName = await handle(
+    new Request('https://proxy.test/method/bad-method-name', { method: 'POST', body: '' })
+  );
+  assert.equal(badName.status, 400);
 }

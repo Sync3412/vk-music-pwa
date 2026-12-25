@@ -3684,10 +3684,11 @@ function vkLoadCaptchaSdk() {
 
 async function vkSolveCaptcha(challenge) {
   const sdk = await vkLoadCaptchaSdk();
+  const captchaUrl = api.vkLoginCaptchaUrl(challenge.redirectUri);
   const checked = sdk.checkCaptchaError({
     responseHeaders: new Headers(),
     url: location.origin + '/vklogin',
-    responseError: { error_code: 14, redirect_uri: challenge.redirectUri },
+    responseError: { error_code: 14, redirect_uri: captchaUrl },
     withWidget: true,
   });
   if (!checked || !checked.captchaWidget) throw new Error('капча VK не поддерживается этим браузером');
@@ -3712,7 +3713,13 @@ async function vkRunLoginStep(call, initialOpts = {}) {
       }
       vkLoginStatus('VK просит подтвердить, что ты не робот…');
       const token = await vkSolveCaptcha(ch);
-      opts = { successToken: token, remixstlid: ch.remixstlid || '' };
+      opts = {
+        successToken: token,
+        remixstlid: ch.remixstlid || '',
+        captchaSid: ch.captchaSid || '',
+        captchaTs: ch.captchaTs || '',
+        captchaAttempt: ch.captchaAttempt || '',
+      };
       vkLoginStatus('Проверяю подтверждение…');
       continue;
     }
