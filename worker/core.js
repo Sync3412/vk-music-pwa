@@ -1550,6 +1550,97 @@ function ytStoreEdgeEntryBackground(videoId, entry, ctx) {
   }
 }
 
+// Signed stream descriptors let HLS init/segment requests open the resolved
+// googlevideo URL directly. Without this each Worker isolate that receives a
+// range request has to re-run YouTube extraction on its own egress IP, where
+// profiles are bot-checked unpredictably and answer 502 after ~6 s.
+const YT_STREAM_TOKEN_SECRET = 'vkmu-yt-hls-stream-token-v1:7c1f2a9d4e6b8053f1a2c4d6e8b9a0c2';
+const YT_STREAM_TOKEN_MAX_LEN = 12288;
+let ytStreamTokenKey = null;
+
+function ytProfileUa(profile) {
+  const hit = YT_PROFILES.find((p) => p.name === profile);
+  return hit ? hit.ua : YT_CHROME_UA;
+}
+
+function ytTokenKey() {
+  if (!ytStreamTokenKey) {
+    const raw = new TextEncoder().encode(YT_STREAM_TOKEN_SECRET);
+    ytStreamTokenKey = globalThis.crypto.subtle
+      .importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+      .catch((e) => {
+        ytStreamTokenKey = null;
+        throw e;
+      });
+  }
+  return ytStreamTokenKey;
+}
+
+async function ytTokenSignature(payload) {
+  const key = await ytTokenKey();
+  const sig = await globalThis.crypto.subtle.sign('HMAC', key, new TextEncoder().encode(payload));
+  return ytBytesToBase64(new Uint8Array(sig).slice(0, 16))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+
+function ytSafeEqual(a, b) {
+  const x = String(a || '');
+  const y = String(b || '');
+  if (x.length !== y.length) return false;
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x.charCodeAt(i) ^ y.charCodeAt(i);
+  return diff === 0;
+}
+
+async function ytMakeStreamToken(videoId, entry) {
+  const expiresAt = Number(entry && entry.expiresAt) || Date.now() + 10 * 60 * 1000;
+  const payload = base64UrlEncode(
+    JSON.stringify({
+      v: 1,
+      i: String(videoId),
+      u: String((entry && entry.url) || ''),
+      m: String((entry && entry.mimeType) || 'audio/mp4'),
+      p: String((entry && entry.profile) || ''),
+      h: String((entry && entry.host) || ''),
+      l: Math.max(0, Number(entry && entry.contentLength) || 0),
+      e: Math.floor(expiresAt / 1000),
+    })
+  );
+  return `${payload}.${await ytTokenSignature(payload)}`;
+}
+
+async function ytVerifyStreamToken(token, videoId) {
+  const raw = String(token || '');
+  if (!raw || raw.length > YT_STREAM_TOKEN_MAX_LEN) return null;
+  const dot = raw.lastIndexOf('.');
+  if (dot <= 0 || dot === raw.length - 1) return null;
+  const payload = raw.slice(0, dot);
+  const sig = raw.slice(dot + 1);
+  const expected = await ytTokenSignature(payload);
+  if (!ytSafeEqual(sig, expected)) return null;
+  let data = null;
+  try {
+    data = JSON.parse(base64UrlDecode(payload));
+  } catch {
+    return null;
+  }
+  if (!data || data.v !== 1 || data.i !== String(videoId)) return null;
+  if (!(Number(data.e) * 1000 > Date.now() + 30000)) return null;
+  if (typeof data.u !== 'string' || !/^https:\/\//i.test(data.u)) return null;
+  const profile = typeof data.p === 'string' && data.p ? data.p : 'TOKEN';
+  return {
+    url: data.u,
+    mimeType: typeof data.m === 'string' && data.m ? data.m : 'audio/mp4',
+    ua: ytProfileUa(profile),
+    profile,
+    host: typeof data.h === 'string' ? data.h : '',
+    contentLength: Math.max(0, Number(data.l) || 0),
+    expiresAt: Number(data.e) * 1000,
+  };
+}
+
 function ytInvidiousCandidates(host, data, videoId) {
   const formats = Array.isArray(data && data.adaptiveFormats) ? data.adaptiveFormats : [];
   const mp4 = [];
@@ -1986,6 +2077,10 @@ async function ytResolveAudio(videoId, { excludeUrls = null, skipProfiles = null
     try {
       const entry = await ytRaceWithTimeout([innerTubeTask, invidiousTask], YT_RESOLVE_TOTAL_TIMEOUT_MS);
       ytNegativeCache.delete(videoId);
+      // Every winner must land in the colo edge cache, not just Invidious:
+      // HLS playlist/init/segment requests arrive in fresh isolates where the
+      // in-memory map is empty, and InnerTube URLs are the current fast path.
+      await ytStoreEdgeEntry(videoId, entry);
       return entry;
     } catch (agg) {
       const errors = ytCollectErrors(agg);
@@ -2090,10 +2185,16 @@ async function handleYtStream(request, url, ctx = null) {
   if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
   const parsedRange = ytParseByteRange(request.headers.get('range'));
   if (!parsedRange) return ytRange416(0);
+  const rawToken = url.searchParams.get('t');
+  let tokenEntry = null;
+  if (rawToken) {
+    tokenEntry = await ytVerifyStreamToken(rawToken, id);
+    if (!tokenEntry) return fail('YouTube stream: некорректный токен', 403);
+  }
 
   const excluded = new Set();
   const skipProfiles = new Set();
-  let entry = null;
+  let entry = tokenEntry;
 
   async function openChunk(rangeStart, rangeEnd, { allowSwitchProfile = true, tries = 0 } = {}) {
     const maxTries = tries || YT_PROFILES.length + 1;
@@ -2146,7 +2247,7 @@ async function handleYtStream(request, url, ctx = null) {
   }
 
   try {
-    entry = await ytResolveAudio(id, { excludeUrls: excluded, skipProfiles, ctx });
+    if (!entry) entry = await ytResolveAudio(id, { excludeUrls: excluded, skipProfiles, ctx });
   } catch (e) {
     return fail(`YouTube stream: ${e && e.message ? e.message : e}`, 502);
   }
@@ -2441,10 +2542,11 @@ function ytParseSidx(bytes, sidx) {
   return refs;
 }
 
-async function ytFetchFirstBytes(id, end, ctx = null) {
+async function ytFetchFirstBytes(id, end, ctx = null, seedEntry = null) {
   const excluded = new Set();
   const skipped = new Set();
   let lastErr = null;
+  let preset = seedEntry || null;
   const skipEntry = (entry) => {
     excluded.add(entry.url);
     if (entry.profile === 'INVIDIOUS' && entry.host) skipped.add('INVIDIOUS:' + entry.host);
@@ -2452,7 +2554,13 @@ async function ytFetchFirstBytes(id, end, ctx = null) {
     ytAudioCache.delete(id);
   };
   for (let attempt = 0; attempt < 4; attempt++) {
-    const entry = await ytResolveAudio(id, { excludeUrls: excluded, skipProfiles: skipped, ctx });
+    let entry;
+    if (preset) {
+      entry = preset;
+      preset = null;
+    } else {
+      entry = await ytResolveAudio(id, { excludeUrls: excluded, skipProfiles: skipped, ctx });
+    }
     if (entry.firstBytes && entry.firstBytes.length > end) {
       return { entry, bytes: entry.firstBytes.slice(0, end + 1) };
     }
@@ -2486,9 +2594,10 @@ async function ytFetchFirstBytes(id, end, ctx = null) {
       }
       if (bytes.length > end + 1) bytes = bytes.slice(0, end + 1);
       // Keep the fetched prefix on the cached entry so the player's first
-      // /yt/stream or /yt/hls-init request is served from memory.
+      // /yt/stream or /yt/hls-init request is served from memory/edge cache.
       entry.firstBytes = bytes;
       entry.firstEnd = bytes.length - 1;
+      ytStoreEdgeEntryBackground(id, entry, ctx);
       return { entry, bytes };
     }
     if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
@@ -2543,8 +2652,9 @@ async function handleYtHls(request, url, ctx = null) {
   const origin = (
     ctx && typeof ctx.baseUrl === 'string' && ctx.baseUrl ? ctx.baseUrl : url.origin
   ).replace(/\/+$/, '');
-  const streamUri = `${origin}/yt/stream?id=${encodeURIComponent(id)}`;
-  const initUri = `${origin}/yt/hls-init?id=${encodeURIComponent(id)}&n=${initEnd}`;
+  const token = await ytMakeStreamToken(id, opened.entry);
+  const streamUri = `${origin}/yt/stream?id=${encodeURIComponent(id)}&t=${token}`;
+  const initUri = `${origin}/yt/hls-init?id=${encodeURIComponent(id)}&n=${initEnd}&t=${token}`;
   const lines = [
     '#EXTM3U',
     '#EXT-X-VERSION:7',
@@ -2575,9 +2685,15 @@ async function handleYtHlsInit(request, url, ctx = null) {
   if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return fail('bad video id', 400);
   if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
   const requested = Math.max(8, Math.min(65536, Number(url.searchParams.get('n')) || 0));
+  const rawToken = url.searchParams.get('t');
+  let tokenEntry = null;
+  if (rawToken) {
+    tokenEntry = await ytVerifyStreamToken(rawToken, id);
+    if (!tokenEntry) return fail('YouTube HLS: некорректный токен', 403);
+  }
   let opened;
   try {
-    opened = await ytFetchFirstBytes(id, requested - 1, ctx);
+    opened = await ytFetchFirstBytes(id, requested - 1, ctx, tokenEntry);
   } catch (e) {
     return fail(e && e.message ? e.message : e, 502);
   }
@@ -3780,6 +3896,8 @@ export const __test__ = {
   ytInvidiousExpiresAt,
   ytLoadEdgeEntry,
   ytStoreEdgeEntry,
+  ytMakeStreamToken,
+  ytVerifyStreamToken,
   ytAudioCache,
   ytFindInitAndSidx,
   ytParseSidx,

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { handle } from '../worker/core.js';
+import { handle, __test__ } from '../worker/core.js';
 
 const jsonResponse = (data, status = 200) =>
   new Response(JSON.stringify(data), { status, headers: { 'content-type': 'application/json' } });
@@ -126,7 +126,12 @@ await withFetchMock(
     ]);
     const uris = lines.filter((l) => l.startsWith('https://proxy.test/yt/stream?id='));
     assert.equal(uris.length, 2);
-    assert.equal(uris[0], `https://proxy.test/yt/stream?id=${ID}`);
+    const tokenMatch = mapLine.match(/[?&]t=([A-Za-z0-9_.-]+)/);
+    assert.ok(tokenMatch, 'playlist URLs carry a signed stream token');
+    const token = tokenMatch[1];
+    const streamUri = `https://proxy.test/yt/stream?id=${ID}&t=${token}`;
+    assert.equal(uris[0], streamUri);
+    assert.ok(uris.every((u) => u === streamUri));
 
     const initRes = await handle(new Request(`https://proxy.test/yt/hls-init?id=${ID}&n=${initLength}`));
     assert.equal(initRes.status, 200);
@@ -134,6 +139,26 @@ await withFetchMock(
     const initBytes = new Uint8Array(await initRes.arrayBuffer());
     assert.equal(initBytes.length, initLength);
     assert.deepEqual(initBytes, sample.slice(0, initLength));
+
+    // Tokenized init/segment requests must work on a cold isolate with no
+    // resolved entry in memory and without re-running YouTube extraction.
+    __test__.ytAudioCache.delete(ID);
+    const tokenInit = await handle(
+      new Request(`https://proxy.test/yt/hls-init?id=${ID}&n=${initLength}&t=${token}`)
+    );
+    assert.equal(tokenInit.status, 200);
+    assert.deepEqual(new Uint8Array(await tokenInit.arrayBuffer()), sample.slice(0, initLength));
+    const tokenSeg = await handle(
+      new Request(streamUri, { headers: { range: `bytes=${firstOffset}-${firstOffset + 999}` } })
+    );
+    assert.equal(tokenSeg.status, 206);
+    assert.equal(tokenSeg.headers.get('content-type'), 'audio/mp4');
+    assert.deepEqual(
+      new Uint8Array(await tokenSeg.arrayBuffer()),
+      sample.slice(firstOffset, firstOffset + 1000)
+    );
+    const forged = await handle(new Request(`https://proxy.test/yt/stream?id=${ID}&t=bad`));
+    assert.equal(forged.status, 403);
 
     const bad = await handle(new Request('https://proxy.test/yt/hls?id=bad'));
     assert.equal(bad.status, 400);

@@ -855,7 +855,7 @@ export class Api {
             const data = await res.json().catch(() => null);
             return !!(data && typeof data.url === 'string' && data.url);
           }),
-          fetchProbe(`${base}/yt/hls?id=${PROXY_DEEP_YT_ID}`, async (res) => {
+          fetchProbe(`${base}/yt/hls.m3u8?id=${PROXY_DEEP_YT_ID}`, async (res) => {
             if (!res.ok) return false;
             const text = await res.text();
             return text.startsWith('#EXTM3U');
@@ -1515,7 +1515,7 @@ export class Api {
     const id = String(videoId || '').trim();
     if (!/^[A-Za-z0-9_-]{11}$/.test(id)) throw new Error('некорректный YouTube id');
     return {
-      url: `${this.base()}/yt/hls?id=${encodeURIComponent(id)}`,
+      url: `${this.base()}/yt/hls.m3u8?id=${encodeURIComponent(id)}`,
       protocol: 'hls',
       mimeType: 'application/vnd.apple.mpegurl',
       alt: 'proxy-hls',
@@ -1541,7 +1541,7 @@ export class Api {
     add(this.activeBase);
     for (const base of this.rankedBases()) add(base);
     return bases.map((base) => ({
-      url: `${base}/yt/hls?id=${encodeURIComponent(id)}`,
+      url: `${base}/yt/hls.m3u8?id=${encodeURIComponent(id)}`,
       protocol: 'hls',
       mimeType: 'application/vnd.apple.mpegurl',
       alt: 'proxy-hls',

@@ -340,7 +340,7 @@ function fakeApi(overrides = {}) {
 {
   const api = new Api(() => 'https://proxy.test');
   const stream = api.ytProxyHls('kJQP7kiw5Fk');
-  assert.equal(stream.url, 'https://proxy.test/yt/hls?id=kJQP7kiw5Fk');
+  assert.equal(stream.url, 'https://proxy.test/yt/hls.m3u8?id=kJQP7kiw5Fk');
   assert.equal(stream.protocol, 'hls');
   assert.equal(stream.ytKind, 'proxy-hls');
   assert.throws(() => api.ytProxyHls('bad id!'), /YouTube id/);

@@ -87,7 +87,7 @@ function installMemoryStorage() {
         deepCalls.push({ url: u, base });
         return fakeJson({ url: `${base}/sc/audio?id=337832878`, protocol: 'progressive' });
       }
-      if (u.includes('/yt/hls?')) {
+      if (u.includes('/yt/hls.m3u8?')) {
         deepCalls.push({ url: u, base });
         return fakeText('#EXTM3U\n#EXT-X-VERSION:7\n');
       }
@@ -105,7 +105,7 @@ function installMemoryStorage() {
     assert.equal(api.base(), fast);
     assert.ok(calls.some((u) => u === `${dead}/health`));
     assert.ok(deepCalls.some((c) => c.base === fast && c.url.includes('/sc/stream?id=337832878')));
-    assert.ok(deepCalls.some((c) => c.base === fast && c.url.includes('/yt/hls?id=kJQP7kiw5Fk')));
+    assert.ok(deepCalls.some((c) => c.base === fast && c.url.includes('/yt/hls.m3u8?id=kJQP7kiw5Fk')));
     assert.ok(deepCalls.length <= 6, 'deep readiness probe should only test top candidates');
     const saved = JSON.parse(globalThis.localStorage.getItem(PROXY_STATS_KEY));
     assert.equal(saved[fast].healthOk, true);
@@ -143,7 +143,7 @@ function installMemoryStorage() {
         return fakeJson({ error: 'YouTube stream: bot check' }, 502);
       }
       if (u.includes('/sc/stream?')) return fakeJson({ url: `${base}/sc/audio?id=1`, protocol: 'progressive' });
-      if (u.includes('/yt/hls?')) return fakeText('#EXTM3U\n');
+      if (u.includes('/yt/hls.m3u8?')) return fakeText('#EXTM3U\n');
       throw new TypeError('unexpected fetch ' + u);
     };
     const api = new Api(() => '');
@@ -252,7 +252,7 @@ function installMemoryStorage() {
       if (base === winnerBase && u.includes('/sc/stream?')) {
         return Promise.resolve(fakeJson({ url: `${base}/sc/audio?id=1`, protocol: 'progressive' }));
       }
-      if (base === winnerBase && u.includes('/yt/hls?')) {
+      if (base === winnerBase && u.includes('/yt/hls.m3u8?')) {
         return Promise.resolve(fakeText('#EXTM3U\n'));
       }
       return Promise.resolve(fakeJson({ error: 'nope' }, 404));

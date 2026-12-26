@@ -574,4 +574,116 @@ function youtubeFailMock(calls) {
   }
 }
 
+// InnerTube winners are also persisted to the colo edge cache: a fresh
+// isolate serving /yt/hls reuses the resolved URL instead of re-extracting
+// YouTube on another egress IP, and the signed stream token serves init and
+// byte-range segments even when both memory and edge caches are gone.
+{
+  const id = 'edgeInt0001';
+  const upstreamUrl = 'https://rr1.googlevideo.com/videoplayback?expire=4102444800&x=edge';
+  const store = new Map();
+  const fakeCache = {
+    async match(request) {
+      const hit = store.get(String(request.url));
+      return hit ? hit.clone() : undefined;
+    },
+    async put(request, response) {
+      store.set(String(request.url), response.clone());
+    },
+  };
+  const saved = Object.getOwnPropertyDescriptor(globalThis, 'caches');
+  Object.defineProperty(globalThis, 'caches', {
+    value: { default: fakeCache },
+    configurable: true,
+    writable: true,
+  });
+  const calls = { player: 0, upstream: 0 };
+  try {
+    const mock = async (url, opts = {}) => {
+      const u = String(url);
+      if (u === 'https://www.youtube.com/') {
+        return new Response('<html>"visitorData":"vd-edge"</html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html' },
+        });
+      }
+      if (u === 'https://www.youtube.com/youtubei/v1/player?prettyPrint=false') {
+        calls.player++;
+        return jsonResponse({
+          playabilityStatus: { status: 'OK' },
+          streamingData: {
+            adaptiveFormats: [
+              {
+                itag: 140,
+                mimeType: 'audio/mp4; codecs="mp4a.40.2"',
+                bitrate: 128000,
+                contentLength: sample.length,
+                url: upstreamUrl,
+              },
+            ],
+          },
+        });
+      }
+      if (u.startsWith(upstreamUrl)) {
+        calls.upstream++;
+        const range = opts.headers && (opts.headers.range || opts.headers.Range);
+        return sliceResponse(sample, range);
+      }
+      if (u.startsWith('https://www.youtube.com/watch?')) {
+        return new Response('<html>LOGIN_REQUIRED</html>', { status: 200, headers: { 'content-type': 'text/html' } });
+      }
+      if (u.includes(INVIDIOUS_API) || u.includes('/latest_version')) {
+        return jsonResponse({ error: 'unavailable' }, 404);
+      }
+      throw new Error('unexpected fetch ' + u);
+    };
+    await withFetchMock(mock, async () => {
+      const first = await handle(new Request(`https://proxy.test/yt/hls?id=${id}`));
+      assert.equal(first.status, 200);
+      const firstPlaylist = await first.text();
+      assert.ok(store.has(`https://yt-audio.vkmu.internal/v2/${id}`), 'InnerTube entry stored in edge cache');
+      await new Promise((resolve) => setTimeout(resolve, 20));
+
+      const playerBefore = calls.player;
+      __test__.ytAudioCache.delete(id);
+      const second = await handle(new Request(`https://proxy.test/yt/hls?id=${id}`));
+      assert.equal(second.status, 200);
+      const playlist = await second.text();
+      assert.ok(playlist.includes('&t='), 'edge-cached playlist carries signed stream URLs');
+      assert.equal(calls.player, playerBefore, 'edge-cached playlist reuses the resolved URL without extraction');
+
+      const token = (playlist.match(/\/yt\/hls-init\?id=[^"&]+&n=\d+&t=([A-Za-z0-9_.-]+)/) || [])[1];
+      assert.ok(token, 'init URL has a stream token');
+      const firstSeg = playlist.match(/#EXT-X-BYTERANGE:(\d+)@(\d+)\n([^\n]+)/);
+      assert.ok(firstSeg);
+      const segStart = Number(firstSeg[2]);
+      const segEnd = segStart + Number(firstSeg[1]) - 1;
+
+      // Cold isolate with no memory cache and no edge cache: token URLs must
+      // open upstream directly without touching YouTube extraction.
+      __test__.ytAudioCache.delete(id);
+      store.clear();
+      const playerBeforeToken = calls.player;
+      const initRes = await handle(
+        new Request(`https://proxy.test/yt/hls-init?id=${id}&n=${initLength}&t=${token}`)
+      );
+      assert.equal(initRes.status, 200);
+      assert.deepEqual(new Uint8Array(await initRes.arrayBuffer()), sample.slice(0, initLength));
+      const segUri = `https://proxy.test/yt/stream?id=${id}&t=${token}`;
+      const segRes = await handle(
+        new Request(segUri, { headers: { range: `bytes=${segStart}-${segEnd}` } })
+      );
+      assert.equal(segRes.status, 206);
+      assert.deepEqual(new Uint8Array(await segRes.arrayBuffer()), sample.slice(segStart, segEnd + 1));
+      assert.equal(calls.player, playerBeforeToken, 'tokenized init/segment never re-resolve YouTube');
+      assert.ok(firstPlaylist.includes('&t='));
+    });
+    assert.ok(calls.upstream > 0, 'upstream stream was fetched');
+  } finally {
+    __test__.ytAudioCache.delete(id);
+    if (saved) Object.defineProperty(globalThis, 'caches', saved);
+    else delete globalThis.caches;
+  }
+}
+
 console.log('yt-invidious.test.mjs: PASS');

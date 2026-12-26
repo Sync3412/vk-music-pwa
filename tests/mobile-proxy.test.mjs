@@ -195,7 +195,7 @@ async function withFetchMock(mock, fn) {
         if (u.includes('/sc/stream?')) {
           return fakeJson({ url: `${base}/sc/audio?id=337832878`, protocol: 'progressive' });
         }
-        if (u.includes('/yt/hls?')) return fakeText('#EXTM3U\n#EXT-X-VERSION:7\n');
+        if (u.includes('/yt/hls.m3u8?')) return fakeText('#EXTM3U\n#EXT-X-VERSION:7\n');
         throw new TypeError('unexpected ' + u);
       },
       async () => {
