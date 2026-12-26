@@ -71,14 +71,15 @@ function fakeApi(overrides = {}) {
   }
 }
 
-// Online YouTube track: the direct latest_version URL wins immediately and no
-// proxy stream, API call or SoundCloud search is even started.
+// Online YouTube track on desktop without VPN: the unverified direct mirror
+// is probed instead of returned instantly. When that public host is blocked,
+// the Worker /yt/stream (or Invidious API) wins the race and playback works.
 {
   const api = fakeApi({
     ytAltDirect: (id) => ({ url: `https://direct.test/latest_version?id=${id}&itag=140`, protocol: 'http', alt: 'invidious', ytKind: 'direct' }),
     ytAltStream: async () => {
       api.calls.push({ fn: 'ytAltStream' });
-      return { url: 'https://alt.test/audio', protocol: 'http' };
+      throw new Error('YouTube (резерв): сеть недоступна');
     },
   });
   const track = {
@@ -89,14 +90,93 @@ function fakeApi(overrides = {}) {
     artist: 'Luis Fonsi',
     durationMs: 282000,
   };
-  const res = await resolveTrackStream(api, track, { probe: async () => { throw new Error('probe must not run'); } });
+  const probed = [];
+  const res = await resolveTrackStream(api, track, {
+    probe: async (stream) => {
+      probed.push(stream.url);
+      if (stream.url.startsWith('https://direct.test/')) throw new Error('public mirror blocked');
+      return stream;
+    },
+  });
+  assert.equal(res.provider, 'youtube');
+  assert.equal(res.providerId, 'kJQP7kiw5Fk');
+  assert.equal(res.stream.url, 'https://proxy.test/yt/stream?id=kJQP7kiw5Fk');
+  assert.equal(res.stream.ytKind, 'worker');
+  assert.equal(res.stream.embed, undefined);
+  assert.ok(probed.includes('https://direct.test/latest_version?id=kJQP7kiw5Fk&itag=140'));
+  assert.ok(probed.includes('https://proxy.test/yt/stream?id=kJQP7kiw5Fk'));
+  assert.ok(api.calls.some((c) => c.fn === 'ytAltStream'));
+  assert.ok(!api.calls.some((c) => c.fn === 'scSearch'));
+}
+
+// Online YouTube track: a reachable public Invidious API can return a blocked
+// googlevideo URL. The API result is probed too, so it cannot win the race with
+// a dead audio URL while the Worker stream is healthy.
+{
+  const api = fakeApi({
+    ytAltDirect: (id) => ({ url: `https://direct.test/${id}`, protocol: 'http', ytKind: 'direct' }),
+    ytAltStream: async () => {
+      api.calls.push({ fn: 'ytAltStream' });
+      return { url: 'https://api-audio.test/dead', protocol: 'http' };
+    },
+  });
+  const track = {
+    id: 'online:youtube:kJQP7kiw5Fk',
+    source: 'youtube',
+    sourceKey: 'kJQP7kiw5Fk',
+    title: 'Despacito',
+    artist: 'Luis Fonsi',
+  };
+  const probed = [];
+  const res = await resolveTrackStream(api, track, {
+    probe: async (stream) => {
+      probed.push(stream.url);
+      if (stream.url.includes('direct.test') || stream.url.includes('api-audio.test')) {
+        throw new Error('public mirror blocked');
+      }
+      return stream;
+    },
+  });
+  assert.equal(res.provider, 'youtube');
+  assert.equal(res.stream.url, 'https://proxy.test/yt/stream?id=kJQP7kiw5Fk');
+  assert.equal(res.stream.ytKind, 'worker');
+  assert.ok(probed.includes('https://direct.test/kJQP7kiw5Fk'));
+  assert.ok(probed.includes('https://api-audio.test/dead'));
+  assert.ok(probed.includes('https://proxy.test/yt/stream?id=kJQP7kiw5Fk'));
+}
+
+// Online YouTube track: a reachable direct mirror still plays natively after
+// passing the probe, even while the other native candidates race beside it.
+{
+  const api = fakeApi({
+    ytAltDirect: (id) => ({ url: `https://direct.test/latest_version?id=${id}&itag=140`, protocol: 'http', alt: 'invidious', ytKind: 'direct' }),
+    ytAltStream: async () => {
+      api.calls.push({ fn: 'ytAltStream' });
+      throw new Error('YouTube (резерв): HTTP 503');
+    },
+  });
+  const track = {
+    id: 'online:youtube:kJQP7kiw5Fk',
+    source: 'youtube',
+    sourceKey: 'kJQP7kiw5Fk',
+    title: 'Despacito',
+    artist: 'Luis Fonsi',
+  };
+  const probed = [];
+  const res = await resolveTrackStream(api, track, {
+    probe: async (stream) => {
+      probed.push(stream.url);
+      if (stream.url.includes('/yt/stream')) throw new Error('worker bot-checked');
+      return stream;
+    },
+  });
   assert.equal(res.provider, 'youtube');
   assert.equal(res.providerId, 'kJQP7kiw5Fk');
   assert.equal(res.stream.url, 'https://direct.test/latest_version?id=kJQP7kiw5Fk&itag=140');
   assert.equal(res.stream.ytKind, 'direct');
   assert.equal(res.fromAlt, true);
   assert.equal(res.stream.embed, undefined);
-  assert.deepEqual(api.calls, []);
+  assert.ok(probed.includes('https://direct.test/latest_version?id=kJQP7kiw5Fk&itag=140'));
 }
 
 // Online YouTube track retry: when the direct candidate is already marked
@@ -189,8 +269,8 @@ function fakeApi(overrides = {}) {
   assert.ok(!api.calls.some((c) => c.fn === 'ytStream'));
 }
 
-// Catalog track matched on YouTube: the direct stream is returned without any
-// proxy extraction request.
+// Catalog track matched on YouTube: a blocked direct mirror now falls through
+// to the probed proxy stream instead of handing <audio> a dead public URL.
 {
   const ytCand = { provider: 'youtube', providerId: 'kJQP7kiw5Fk', title: 'Song A', artist: 'Artist', durationSec: 148 };
   const api = fakeApi({
@@ -201,17 +281,25 @@ function fakeApi(overrides = {}) {
     ytAltDirect: (id) => ({ url: `https://direct.test/${id}`, protocol: 'http', ytKind: 'direct' }),
   });
   const track = { id: 'vk:7', source: 'vk', title: 'Song A', artist: 'Artist', durationMs: 148000 };
-  const res = await resolveCatalogTrack(api, track, { probe: async () => { throw new Error('probe must not run'); } });
+  const probed = [];
+  const res = await resolveCatalogTrack(api, track, {
+    probe: async (stream) => {
+      probed.push(stream.url);
+      if (stream.url.startsWith('https://direct.test/')) throw new Error('direct blocked');
+      return stream;
+    },
+  });
   assert.equal(res.provider, 'youtube');
   assert.equal(res.providerId, 'kJQP7kiw5Fk');
-  assert.equal(res.stream.url, 'https://direct.test/kJQP7kiw5Fk');
-  assert.equal(res.stream.ytKind, 'direct');
-  assert.equal(res.fromAlt, true);
-  assert.ok(!api.calls.some((c) => c.fn === 'ytStream'));
+  assert.equal(res.stream.url, 'https://proxy.test/yt/stream?id=kJQP7kiw5Fk');
+  assert.equal(res.stream.ytKind, 'worker');
+  assert.ok(probed.includes('https://direct.test/kJQP7kiw5Fk'));
+  assert.ok(probed.includes('https://proxy.test/yt/stream?id=kJQP7kiw5Fk'));
+  assert.ok(api.calls.some((c) => c.fn === 'ytStream'));
 }
 
-// Catalog track with a cached YouTube sourceMap entry: direct stream keeps the
-// cache metadata and asks no proxy for extraction.
+// Catalog track with a cached YouTube sourceMap entry: the direct mirror races
+// the proxy stream, passes the probe, and keeps the cache metadata.
 {
   const api = fakeApi({
     ytAltDirect: (id) => ({ url: `https://direct.test/${id}`, protocol: 'http', ytKind: 'direct' }),
@@ -219,6 +307,10 @@ function fakeApi(overrides = {}) {
   const track = { id: 'vk:8', source: 'vk', title: 'T', artist: 'A', durationMs: 120000 };
   const res = await resolveCatalogTrack(api, track, {
     sourceMap: { 'vk:8': { provider: 'youtube', providerId: 'kJQP7kiw5Fk', score: 0.9, matchTitle: 'T', matchArtist: 'A' } },
+    probe: async (stream) => {
+      if (stream.url.includes('/yt/stream')) throw new Error('worker bot-checked');
+      return stream;
+    },
   });
   assert.equal(res.provider, 'youtube');
   assert.equal(res.providerId, 'kJQP7kiw5Fk');
@@ -226,7 +318,7 @@ function fakeApi(overrides = {}) {
   assert.equal(res.fromAlt, true);
   assert.equal(res.stream.url, 'https://direct.test/kJQP7kiw5Fk');
   assert.equal(res.stream.ytKind, 'direct');
-  assert.deepEqual(api.calls, []);
+  assert.ok(api.calls.some((c) => c.fn === 'ytStream'));
 }
 
 assert.equal(ytKindSkipToken('direct'), 'yt-direct');

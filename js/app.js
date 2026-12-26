@@ -119,7 +119,7 @@ function diagMeta() {
           deepOk: api.proxySummary.deepOk,
           deepTested: api.proxySummary.deepTested,
         }
-      : api.probeBases().length,
+      : api.sweepBases().length,
     mode: player.mode || '',
     playing: currentTrack ? currentTrack.id : '',
     userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : '',
@@ -4831,7 +4831,7 @@ function renderProxyFleet() {
 
 async function runProxyTest() {
   const st = $('proxyState');
-  const total = api.probeBases().length;
+  const total = api.sweepBases().length;
   st.textContent = `Проверяю прокси (${total})…`;
   st.className = 'status';
   renderProxyFleet();
@@ -6484,9 +6484,10 @@ function init() {
   }
   renderProxyFleet();
   checkHealth();
-  // Let the first search/play request use the radio before the full fleet
-  // sweep starts; health() has already picked a reachable origin.
-  api.startProxyWatch({ onUpdate: onProxyProbe, initialDelayMs: 3500 });
+  // Let the first search/play request use the radio before the fleet sweep
+  // starts; health() has already picked a reachable origin. Mobile links wait
+  // longer so the startup health answer is not competing with a 24-host sweep.
+  api.startProxyWatch({ onUpdate: onProxyProbe, initialDelayMs: IS_MOBILE ? 9000 : 3500 });
   renderAccountUI();
   initAccountSync();
   initSpotifySettings();

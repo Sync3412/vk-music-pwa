@@ -11,6 +11,14 @@ const PROXY_DEEP_MAX = 5;
 const PROXY_DEEP_YT_ID = 'kJQP7kiw5Fk';
 const PROXY_DEEP_SC_ID = '337832878';
 const PROXY_HEALTH_ERR_MAX = 60;
+// Mobile links should not sweep every deployed origin on each background
+// check: cellular carriers filter hostnames independently and a full 100+
+// request sweep saturates the radio for tens of seconds. Non-fast profiles
+// test a bounded, family-diverse subset and remember the winner.
+const PROXY_MOBILE_SWEEP_LIMIT = 24;
+// Keep the startup health race bounded too: a wide race fires dozens of
+// parallel TLS handshakes on a slow radio when the carrier blackholes hosts.
+const PROXY_HEALTH_RACE_MAX = 36;
 
 function clampNumber(value, min, max) {
   const n = Number(value);
@@ -319,11 +327,13 @@ export class Api {
     this.probeConcurrency = 12;
     this.maxHedge = PROXY_MAX_HEDGE;
     this.networkClass = 'fast';
+    this.sweepLimit = 0;
     this.netMemory = loadNetMemory();
     this._probePromise = null;
     this._watchTimer = null;
     this._watchIntervalMs = PROXY_PROBE_INTERVAL_MS;
     this._watchOnUpdate = null;
+    this._watchShouldRun = null;
     this._lastProbeAt = 0;
     this._statsSaveTimer = null;
   }
@@ -371,6 +381,12 @@ export class Api {
         : profile.isMobile
           ? 'cellular'
           : 'fast';
+    this.sweepLimit =
+      Number.isFinite(Number(profile.sweepLimit)) && Number(profile.sweepLimit) > 0
+        ? Math.round(clampNumber(profile.sweepLimit, 4, 128))
+        : this.networkClass === 'fast'
+          ? 0
+          : PROXY_MOBILE_SWEEP_LIMIT;
   }
 
   _rememberNetBase(base) {
@@ -418,7 +434,11 @@ export class Api {
   /**
    * HTTP proxy origins (fleet + user override + same-origin) sorted by measured
    * health/latency and stream readiness. Unknown origins keep fleet order so the
-   * first request works before the background sweep has any data.
+   * first request works before the background sweep has any data. On mobile
+   * links pages.dev and workers.dev are filtered independently by carriers, so
+   * cellular profiles prefer the worker family and demote a family whose recent
+   * health probes all failed (external evidence says workers.dev survives some
+   * RU carriers that drop pages.dev).
    */
   rankedBases() {
     const configured = this.configuredBase();
@@ -436,12 +456,32 @@ export class Api {
     add(PROXY_URL);
     for (const url of this.httpCandidates()) add(url);
     const netBest = this.netMemory && this.netMemory[this.networkClass];
+    const cellular = this.networkClass !== 'fast';
+    const families = {};
+    for (const base of list) {
+      const stat = this.proxyStats[base];
+      if (!stat) continue;
+      const family = baseFamily(base);
+      const row = (families[family] = families[family] || { ok: 0, fail: 0, deepOk: 0 });
+      if (stat.healthOk === true) row.ok++;
+      else if (stat.healthOk === false) row.fail++;
+      if (stat.scOk === true || stat.ytOk === true) row.deepOk++;
+    }
     return list
-      .map((base, index) => ({
-        base,
-        index,
-        score: proxyScore(base, this.proxyStats[base], configured, index) - (base === netBest ? 160 : 0),
-      }))
+      .map((base, index) => {
+        const family = baseFamily(base);
+        let score = proxyScore(base, this.proxyStats[base], configured, index);
+        if (base === netBest) score -= 160;
+        const userConfigured = !!configured && base === configured;
+        if (userConfigured) score -= 140;
+        if (cellular && !userConfigured) {
+          if (family === 'workers') score -= 120;
+          else if (family === 'pages') score += 120;
+        }
+        const row = families[family];
+        if (row && row.fail >= 3 && row.ok === 0 && row.deepOk === 0) score += 4500;
+        return { base, index, score };
+      })
       .sort((a, b) => a.score - b.score || a.index - b.index)
       .map((entry) => entry.base);
   }
@@ -475,6 +515,63 @@ export class Api {
       add(location.origin);
     }
     return list;
+  }
+
+  /**
+   * Bounded set of origins for one automatic sweep. Fast desktop profiles
+   * test the whole fleet; cellular/slow/save-data profiles test a curated,
+   * family-diverse subset (remembered winner, active, primary, then ranked
+   * round-robin across pages/workers families). Keeps mobile data bounded
+   * while still covering both Cloudflare hostname families a carrier may
+   * filter differently.
+   */
+  sweepBases(allBases = this.probeBases()) {
+    const all = Array.isArray(allBases) ? allBases : [];
+    const limit = Math.max(0, Math.floor(Number(this.sweepLimit) || 0));
+    if (!limit || all.length <= limit) return all.slice();
+    const allowed = new Set(all);
+    const picked = [];
+    const add = (value) => {
+      const base = String(value || '').trim().replace(/\/+$/, '');
+      if (!base || picked.length >= limit) return;
+      if (!allowed.has(base) || picked.includes(base)) return;
+      picked.push(base);
+    };
+    add(this.netMemory && this.netMemory[this.networkClass]);
+    add(this.activeBase);
+    add(this.configuredBase());
+    for (const base of diversifyBases(this.rankedBases())) add(base);
+    for (const base of all) add(base);
+    return picked;
+  }
+
+  /**
+   * Bounded, family-diverse candidates for the startup health race. Racing the
+   * whole 114-host fleet at once saturates a mobile radio when the carrier
+   * blackholes one hostname family; the remembered/active origin still goes
+   * first, then the diversified ranked list (workers before pages on cellular).
+   */
+  raceBases(allBases = this.rankedBases()) {
+    const all = Array.isArray(allBases) ? allBases : [];
+    const limit =
+      this.networkClass === 'fast'
+        ? PROXY_HEALTH_RACE_MAX
+        : Math.min(this.sweepLimit || PROXY_MOBILE_SWEEP_LIMIT, PROXY_HEALTH_RACE_MAX);
+    if (!limit || all.length <= limit) return all.slice();
+    const allowed = new Set(all);
+    const picked = [];
+    const add = (value) => {
+      const base = String(value || '').trim().replace(/\/+$/, '');
+      if (!base || picked.length >= limit) return;
+      if (!allowed.has(base) || picked.includes(base)) return;
+      picked.push(base);
+    };
+    add(this.activeBase);
+    add(this.netMemory && this.netMemory[this.networkClass]);
+    add(this.configuredBase());
+    for (const base of diversifyBases(all)) add(base);
+    for (const base of all) add(base);
+    return picked;
   }
 
   _saveStats() {
@@ -606,7 +703,10 @@ export class Api {
   }
 
   async _probeFleetInner() {
-    const bases = this.probeBases();
+    // Fast desktops sweep the whole fleet; mobile/slow profiles sweep a bounded
+    // family-diverse subset so a blocked pages.dev/workers.dev family cannot
+    // turn one background probe into 100+ radio-waking timeouts.
+    const bases = this.sweepBases();
     if (!bases.length) {
       return {
         tested: 0,
@@ -908,7 +1008,7 @@ export class Api {
   }
 
   async _raceHealth(timeoutMs = 4000) {
-    const bases = this.rankedBases();
+    const bases = this.raceBases();
     if (!bases.length) throw new Error('список прокси пуст');
     const startedAt = Date.now();
     const controllers = [];
@@ -989,7 +1089,11 @@ export class Api {
   }
 
   async health() {
-    const pending = this._raceHealth();
+    const timeoutMs =
+      this.networkClass === 'fast'
+        ? 4000
+        : Math.min(4000, Math.max(1800, Number(this.probeTimeoutMs) || 4000));
+    const pending = this._raceHealth(timeoutMs);
     this._pendingHealth = pending;
     try {
       const winner = await pending;

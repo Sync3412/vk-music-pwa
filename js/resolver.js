@@ -439,11 +439,12 @@ function ytDirectResult(api, providerId, meta = {}, skipped = new Set()) {
 }
 
 /**
- * Verified direct latest_version candidates for mobile networks. The instant
- * desktop path trusts the redirector and lets <audio> surface a dead host as
- * MediaError; on mobile a blackholed host would stall the tap for seconds, so
- * every mirror is probed in parallel against the Worker stream and the first
- * playable one wins.
+ * Verified direct latest_version candidates. The unverified redirector can
+ * point at a public Invidious host or googlevideo edge that is blocked on the
+ * listener's network (no-VPN desktop and Russian mobile carriers), which lets
+ * a dead URL reach <audio> and fail only after the fetch does. Probing every
+ * mirror in parallel lets a reachable direct URL win fast while the Worker
+ * stream and API candidates race beside it.
  */
 function ytDirectProbedAttempts(api, providerId, meta = {}, skipped = new Set(), probe = null) {
   if (!api || skipYtKind(skipped, 'direct')) return [];
@@ -469,12 +470,16 @@ function ytDirectProbedAttempts(api, providerId, meta = {}, skipped = new Set(),
 /**
  * Invidious API format pick (itag 140/139 AAC through the public instance).
  * Covers videos without itag 140 and networks where latest_version is refused.
+ * Like the direct mirrors, the returned audio URL is probed before it can win
+ * the race: a reachable API host can still hand out a blocked googlevideo URL.
  */
-function ytAltApiAttempt(api, providerId, meta = {}, skipped = new Set()) {
+function ytAltApiAttempt(api, providerId, meta = {}, skipped = new Set(), probe = null) {
   if (!api || typeof api.ytAltStream !== 'function') return null;
   if (skipYtKind(skipped, 'api')) return null;
   return (async () => {
-    const raw = await api.ytAltStream(String(providerId));
+    let raw = await api.ytAltStream(String(providerId));
+    if (!raw || !raw.url) throw new Error('YouTube (резерв): пустой URL');
+    if (typeof probe === 'function') raw = await probe(raw);
     if (!raw || !raw.url) throw new Error('YouTube (резерв): пустой URL');
     return youtubeAltResult(raw, providerId, meta, 'api');
   })();
@@ -656,7 +661,56 @@ function ytHlsAttempt(api, providerId, meta = {}, skipped = new Set(), probe = n
   })();
 }
 
-/** Single best client-side fallback (HLS for iOS, otherwise direct then API). */
+function ytAttemptErrors(error) {
+  if (error && Array.isArray(error.errors)) return error.errors;
+  return [error];
+}
+
+async function awaitYtAttempts(attempts) {
+  if (!attempts.length) throw new Error('все варианты потока пропущены');
+  if (attempts.length === 1) return await attempts[0];
+  return await Promise.any(attempts);
+}
+
+/**
+ * Every native YouTube candidate for the current platform, all in flight at
+ * once:
+ *  - iOS/WebKit (preferHls): proxy-generated HLS raced with public Invidious
+ *    HLS; DASH fMP4 stalls AVPlayer so nothing else is tried.
+ *  - desktop/Android: probed direct mirrors, the Invidious API pick, the
+ *    proxy Worker's /yt/stream, and (when requested) public audio HLS.
+ * The old desktop shortcut returned the first unverified Invidious URL before
+ * the proxy Worker was ever asked; with that public host blocked without a VPN
+ * the track stalled even though the Worker stream was reachable.
+ */
+function ytAttemptsFor(api, providerId, meta = {}, skipped = new Set(), probe = null, opts = {}) {
+  const { preferHls = false, fromSourceMap = false, includeAltHls = false } = opts;
+  if (!api || skipped.has('youtube')) return [];
+  if (preferHls) {
+    const hlsAttempt = ytHlsAttempt(api, providerId, meta, skipped, probe);
+    return hlsAttempt ? [hlsAttempt] : [];
+  }
+  const attempts = [];
+  attempts.push(...ytDirectProbedAttempts(api, providerId, meta, skipped, probe));
+  const altApi = ytAltApiAttempt(api, providerId, meta, skipped, probe);
+  if (altApi) attempts.push(altApi);
+  attempts.push(...ytWorkerAttempts(api, providerId, meta, skipped, probe, fromSourceMap));
+  if (includeAltHls) {
+    const altHls = ytAltHlsAttempt(api, providerId, meta, skipped);
+    if (altHls) attempts.push(altHls);
+  }
+  return attempts;
+}
+
+/** Wraps the all-failed aggregate in one readable Error with per-attempt errors. */
+function ytAttemptsFailure(error) {
+  const errors = ytAttemptErrors(error);
+  const err = new Error(errors.map(errorText).join('; ') || 'YouTube: все варианты недоступны');
+  err.errors = errors;
+  return err;
+}
+
+/** Single best client-side fallback (HLS for iOS, otherwise all native paths). */
 function altYoutubeAttempt(
   api,
   providerId,
@@ -665,19 +719,21 @@ function altYoutubeAttempt(
 ) {
   if (
     preferHls &&
-    (typeof api.ytProxyHls === 'function' ||
-      typeof api.ytProxyHlsCandidates === 'function' ||
-      typeof api.ytAltHls === 'function')
+    (typeof api?.ytProxyHls === 'function' ||
+      typeof api?.ytProxyHlsCandidates === 'function' ||
+      typeof api?.ytAltHls === 'function')
   ) {
     return ytHlsAttempt(api, providerId, meta, skipped, probe);
   }
-  // On mobile the direct mirrors were already probed in the main attempt set;
-  // re-offering the synchronous unverified redirect here would let a dead host
-  // reach <audio> and stall instead of staying on verified candidates.
-  if (mobile) return ytAltApiAttempt(api, providerId, meta, skipped);
-  const direct = ytDirectResult(api, providerId, meta, skipped);
-  if (direct) return Promise.resolve(direct);
-  return ytAltApiAttempt(api, providerId, meta, skipped);
+  const attempts = ytAttemptsFor(api, providerId, meta, skipped, probe, {
+    preferHls: false,
+    includeAltHls: true,
+  });
+  if (!attempts.length) return null;
+  if (attempts.length === 1) return attempts[0];
+  return Promise.any(attempts).catch((e) => {
+    throw ytAttemptsFailure(e);
+  });
 }
 
 /**
@@ -765,42 +821,19 @@ export async function resolveTrackStream(
       // match and finally to the embed iframe.
       const meta = { score: 1, matchTitle: track.title || '', matchArtist: track.artist || '' };
       let ytErrors = [];
-      if (
-    preferHls &&
-    (typeof api.ytProxyHls === 'function' ||
-      typeof api.ytProxyHlsCandidates === 'function' ||
-      typeof api.ytAltHls === 'function')
-  ) {
-        const hlsAttempt = ytHlsAttempt(api, providerId, meta, skipped, probe);
-        if (hlsAttempt) {
-          try {
-            return await hlsAttempt;
-          } catch (e) {
-            ytErrors = [e];
-          }
-        }
-      } else {
-        const youtubeAttempts = [];
-        if (!skipped.has('youtube')) {
-          // Desktop trusts latest_version synchronously for the instant play
-          // inside the tap. On mobile the host may be blackholed, so all
-          // direct mirrors are probed in parallel against the Worker stream.
-          if (!mobile) {
-            const direct = ytDirectResult(api, providerId, meta, skipped);
-            if (direct) return direct;
-          } else {
-            youtubeAttempts.push(...ytDirectProbedAttempts(api, providerId, meta, skipped, probe));
-          }
-          const altApi = ytAltApiAttempt(api, providerId, meta, skipped);
-          if (altApi) youtubeAttempts.push(altApi);
-          youtubeAttempts.push(...ytWorkerAttempts(api, providerId, meta, skipped, probe, false));
-        }
-        if (youtubeAttempts.length) {
-          try {
-            return await Promise.any(youtubeAttempts);
-          } catch (agg) {
-            ytErrors = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
-          }
+      // Same race on every platform: probe direct mirrors, Invidious API and
+      // the Worker /yt/stream together (HLS-only on iOS). Whichever native
+      // stream validates first wins, so a blocked public mirror on a no-VPN
+      // network cannot hold playback while the proxy answer is ready.
+      const youtubeAttempts = ytAttemptsFor(api, providerId, meta, skipped, probe, {
+        preferHls,
+        fromSourceMap: false,
+      });
+      if (youtubeAttempts.length) {
+        try {
+          return await awaitYtAttempts(youtubeAttempts);
+        } catch (e) {
+          ytErrors = ytAttemptErrors(e);
         }
       }
       try {
@@ -831,18 +864,13 @@ export async function resolveTrackStream(
         // either starts the exact YouTube audio or the same song as native
         // SoundCloud audio (keeps playing in the background on iPhone)
         // without paying for both waits in sequence.
-        const ytAttempt = (async () => {
-          const attempts = ytWorkerAttempts(
-            api,
-            providerId,
-            { score: 1, matchTitle: track.title || '', matchArtist: track.artist || '' },
-            skipped,
-            probe,
-            false
-          );
-          if (!attempts.length) throw new Error('все варианты потока пропущены');
-          return await Promise.any(attempts);
-        })();
+        const meta = { score: 1, matchTitle: track.title || '', matchArtist: track.artist || '' };
+        const ytAttempt = altYoutubeAttempt(api, providerId, meta, {
+          preferHls,
+          skipped,
+          probe,
+          mobile,
+        });
         const scAttempt = resolveCatalogTrack(api, track, {
           sourceMap,
           preferredSource: '',
@@ -851,27 +879,18 @@ export async function resolveTrackStream(
           preferHls,
           mobile,
         });
-        const altAttempt = altYoutubeAttempt(
-          api,
-          providerId,
-          {
-            score: 1,
-            matchTitle: track.title || '',
-            matchArtist: track.artist || '',
-          },
-          { preferHls, skipped, probe, mobile }
-        );
-        const attempts = altAttempt ? [ytAttempt, scAttempt, altAttempt] : [ytAttempt, scAttempt];
+        // Never leave a rejection unhandled while the other side is still racing.
+        scAttempt.catch(() => {});
+        const attempts = ytAttempt ? [ytAttempt, scAttempt] : [scAttempt];
         try {
           return await Promise.any(attempts);
         } catch (agg) {
           const errs = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
-          const ytError = errs[0] || new Error('YouTube не ответил');
-          const scError = errs[1] || new Error('SoundCloud: нет совпадения');
-          const altError = altAttempt ? errs[2] : null;
+          const ytError = ytAttempt ? errs[0] || new Error('YouTube не ответил') : new Error('все варианты потока пропущены');
+          const scError = ytAttempt ? errs[1] || new Error('SoundCloud: нет совпадения') : errs[0] || new Error('SoundCloud: нет совпадения');
           const scErrors = scError && Array.isArray(scError.providerErrors) ? scError.providerErrors : [scError];
           const embed = youtubeEmbedResult(track, providerId, { score: 1 });
-          embed.providerErrors = [ytError, ...scErrors, ...(altError ? [altError] : [])];
+          embed.providerErrors = [ytError, ...scErrors];
           return embed;
         }
       }
@@ -964,45 +983,20 @@ export async function resolveCatalogTrack(
     if (!skipped.has(cachedProvider) && (!forced || cachedProvider === forced)) {
       if (cachedProvider === 'youtube') {
         const cachedYtMeta = { ...cachedMeta, fromSourceMap: true };
-        if (
-    preferHls &&
-    (typeof api.ytProxyHls === 'function' ||
-      typeof api.ytProxyHlsCandidates === 'function' ||
-      typeof api.ytAltHls === 'function')
-  ) {
-          const hlsAttempt = ytHlsAttempt(api, cachedId, cachedYtMeta, skipped, probe);
-          if (hlsAttempt) {
-            altTriedYtId = cachedId;
-            try {
-              return await hlsAttempt;
-            } catch (e) {
-              errors.push(`youtube: ${errorText(e)}`);
-            }
+        const ytAttempts = ytAttemptsFor(api, cachedId, cachedYtMeta, skipped, probe, {
+          preferHls,
+          fromSourceMap: true,
+        });
+        if (ytAttempts.length) {
+          altTriedYtId = cachedId;
+          try {
+            return await awaitYtAttempts(ytAttempts);
+          } catch (e) {
+            errors.push(`youtube: ${ytAttemptErrors(e).map(errorText).join('; ')}`);
+            failedYtId = cachedId;
           }
+        } else if (preferHls) {
           failedYtId = cachedId;
-        } else {
-          const ytAttempts = [];
-          if (mobile) {
-            ytAttempts.push(...ytDirectProbedAttempts(api, cachedId, cachedYtMeta, skipped, probe));
-          } else {
-            const directCached = ytDirectResult(api, cachedId, cachedYtMeta, skipped);
-            if (directCached) return directCached;
-          }
-          const altApi = ytAltApiAttempt(api, cachedId, cachedYtMeta, skipped);
-          if (altApi) {
-            ytAttempts.push(altApi);
-            altTriedYtId = cachedId;
-          }
-          ytAttempts.push(...ytWorkerAttempts(api, cachedId, cachedMeta, skipped, probe, true));
-          if (ytAttempts.length) {
-            try {
-              return await Promise.any(ytAttempts);
-            } catch (agg) {
-              const errs = agg && Array.isArray(agg.errors) ? agg.errors : [agg];
-              for (const e of errs) errors.push(`youtube: ${errorText(e)}`);
-              failedYtId = cachedId;
-            }
-          }
         }
       } else {
         try {
@@ -1086,50 +1080,25 @@ export async function resolveCatalogTrack(
           matchTitle: best.title || '',
           matchArtist: best.artist || '',
         };
-        if (
-    preferHls &&
-    (typeof api.ytProxyHls === 'function' ||
-      typeof api.ytProxyHlsCandidates === 'function' ||
-      typeof api.ytAltHls === 'function')
-  ) {
-          const hlsAttempt = ytHlsAttempt(api, providerId, meta, skipped, probe);
-          if (hlsAttempt) {
-            altTriedYtId = providerId;
-            try {
-              return await hlsAttempt;
-            } catch (e) {
-              errors.push(`youtube: ${errorText(e)}`);
-              ytEmbedCandidate = { providerId, ...meta };
-            }
-          } else {
-            errors.push('youtube: все варианты потока пропущены');
-            ytEmbedCandidate = { providerId, ...meta };
-          }
-        } else {
-          if (!mobile) {
-            const direct = ytDirectResult(api, providerId, meta, skipped);
-            if (direct) return direct;
-          }
-          const workerAttempts = ytWorkerAttempts(api, providerId, meta, skipped, probe, false);
-          const altAttempt = ytAltApiAttempt(api, providerId, meta, skipped);
-          const directAttempts = mobile
-            ? ytDirectProbedAttempts(api, providerId, meta, skipped, probe)
-            : [];
-          if (altAttempt || workerAttempts.length || directAttempts.length) altTriedYtId = providerId;
-          const ytAttempts = [...directAttempts, altAttempt, ...workerAttempts].filter(Boolean);
+        const ytAttempts = ytAttemptsFor(api, providerId, meta, skipped, probe, {
+          preferHls,
+          fromSourceMap: false,
+        });
+        if (ytAttempts.length) {
+          altTriedYtId = providerId;
           try {
-            if (!ytAttempts.length) throw new Error('все варианты потока пропущены');
-            if (ytAttempts.length > 1) return await Promise.any(ytAttempts);
-            return await ytAttempts[0];
+            return await awaitYtAttempts(ytAttempts);
           } catch (e) {
-            const detail =
-              e && Array.isArray(e.errors) ? e.errors.map(errorText).join('; ') : errorText(e);
+            const detail = ytAttemptErrors(e).map(errorText).join('; ');
             errors.push(`youtube: ${detail}`);
             // Matched the right video but the proxy could not extract a stream
             // (YouTube bot-checks datacenter IPs). Play it through the embed on
             // the client's own connection instead of failing the track.
             ytEmbedCandidate = { providerId, ...meta };
           }
+        } else {
+          errors.push('youtube: все варианты потока пропущены');
+          ytEmbedCandidate = { providerId, ...meta };
         }
       } else {
         errors.push('youtube: нет совпадения');
