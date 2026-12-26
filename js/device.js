@@ -186,8 +186,10 @@ export function detectDevice(input = {}) {
     device === 'desktop' ? (navMode === 'side' ? 1240 : 960) : device === 'tablet' ? 900 : 600;
   const touchTarget = device === 'phone' ? (isIOS ? 44 : isAndroid ? 48 : 44) : device === 'tablet' ? 44 : 36;
   const searchDebounceMs = lowEnd ? 280 : device === 'desktop' ? 140 : device === 'tablet' ? 180 : 220;
-  // Slow-load / mid-playback stall budgets. iOS AVPlayer and slow mobile radio
-  // windows get a little more patience; a stuck stream is skipped after this.
+  // Stream-resolution watchdog budget. A track with no audio URL after this
+  // much foreground time is auto-skipped; once a stream URL exists, slow
+  // audio buffering is never treated as a skipped track. The stall hints stay
+  // in the profile for diagnostics/older clients.
   const stallLoadMs = lowEnd ? 11000 : device === 'desktop' ? 8000 : 9000;
   const stallMidMs = lowEnd ? 9000 : device === 'desktop' ? 6500 : 7000;
   const loadTimeoutMs = lowEnd ? 14000 : device === 'desktop' ? 9000 : device === 'tablet' ? 10500 : 11500;

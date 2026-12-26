@@ -1,38 +1,47 @@
 import assert from 'node:assert/strict';
 
-// Fake timers capture the stall watchdog armed by Player.load().
-const timers = new Map();
-let nextTimerId = 1;
-const realSetTimeout = globalThis.setTimeout;
-const realClearTimeout = globalThis.clearTimeout;
-globalThis.setTimeout = (fn, ms, ...args) => {
-  const id = nextTimerId++;
-  timers.set(id, { fn, ms, args });
-  return id;
-};
-globalThis.clearTimeout = (id) => {
-  timers.delete(id);
-};
+// Regression: once the resolver has delivered an audio URL, slow buffering
+// must never auto-skip the track. Only the resolve phase (no stream URL yet)
+// has a foreground watchdog. Returning to the foreground also resumes an
+// audio element that was left paused while the screen/app was hidden.
+
+const originalAudio = globalThis.Audio;
+const originalWindow = globalThis.window;
+const originalDocument = globalThis.document;
+const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+const originalSetTimeout = globalThis.setTimeout;
+const originalClearTimeout = globalThis.clearTimeout;
 
 class FakeAudio {
   constructor() {
-    this.duration = 0;
+    this._src = '';
     this.currentTime = 0;
+    this.duration = 0;
     this.paused = true;
+    this.ended = false;
     this.readyState = 0;
+    this.error = null;
     this.volume = 1;
     this.listeners = {};
+    this.playCalls = 0;
+  }
+  get src() {
+    return this._src;
+  }
+  set src(value) {
+    this._src = String(value || '');
   }
   addEventListener(name, fn) {
     (this.listeners[name] ||= []).push(fn);
   }
   emit(name) {
-    for (const fn of this.listeners[name] || []) fn();
+    for (const fn of [...(this.listeners[name] || [])]) fn({ type: name, target: this });
   }
   canPlayType() {
-    return '';
+    return 'maybe';
   }
   play() {
+    this.playCalls++;
     this.paused = false;
     return Promise.resolve();
   }
@@ -40,217 +49,167 @@ class FakeAudio {
     this.paused = true;
   }
   load() {}
-  removeAttribute() {}
+  removeAttribute(name) {
+    if (String(name).toLowerCase() === 'src') this._src = '';
+  }
   setAttribute() {}
 }
 
-const saved = {
-  Audio: globalThis.Audio,
-  window: globalThis.window,
-  document: globalThis.document,
-  navigator: Object.getOwnPropertyDescriptor(globalThis, 'navigator'),
-};
-globalThis.Audio = FakeAudio;
-globalThis.window = { addEventListener() {} };
-globalThis.document = {
-  body: { appendChild() {} },
+const docListeners = [];
+const documentStub = {
+  visibilityState: 'visible',
+  addEventListener(name, fn) {
+    if (name === 'visibilitychange') docListeners.push(fn);
+  },
   getElementById() {
     return null;
   },
+  body: { appendChild() {} },
   createElement() {
     return { style: {}, setAttribute() {}, addEventListener() {} };
   },
 };
-Object.defineProperty(globalThis, 'navigator', {
-  value: { userAgent: 'iPhone', platform: 'iPhone', maxTouchPoints: 5 },
-  configurable: true,
-});
 
-function stallTimers() {
-  return [...timers.values()].filter((t) => t.ms === 9000);
-}
+const timers = [];
+let nextTimerId = 1;
 
 try {
+  globalThis.Audio = FakeAudio;
+  globalThis.window = { addEventListener() {} };
+  globalThis.document = documentStub;
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { userAgent: 'iPhone', platform: 'iPhone', maxTouchPoints: 5 },
+    configurable: true,
+  });
+  globalThis.setTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.push({ id, fn, ms });
+    return id;
+  };
+  globalThis.clearTimeout = (id) => {
+    const i = timers.findIndex((t) => t.id === id);
+    if (i >= 0) timers.splice(i, 1);
+  };
+
   const { Player } = await import('../js/player.js');
 
-  // A dead remote stream (no metadata/canplay) triggers a STALL error after
-  // the watchdog window so the app can advance to the next source.
-  {
-    timers.clear();
-    const errors = [];
-    const player = new Player({
-      onError: (e) => errors.push(e),
-      onWaiting: () => {},
-    });
-    player.load(
-      { url: 'https://yt.example/latest_version?id=abc&itag=140', protocol: 'http' },
-      { id: 't1', title: 'T', artist: 'A' },
-      { liked: false }
-    );
-    const armed = stallTimers();
-    assert.equal(armed.length, 1);
-    assert.equal(errors.length, 0);
-    armed[0].fn();
-    assert.equal(errors.length, 1);
-    assert.equal(errors[0].code, 'STALL');
-    assert.match(errors[0].message, /не ответил/);
-  }
+  const fireVisibility = () => {
+    for (const fn of [...docListeners]) fn();
+  };
 
-  // canplay disarms the watchdog before it fires.
+  // A loaded stream that stays waiting is patient, not stalled: no watchdog
+  // timer is armed and no STALL / MID_STALL error reaches the app.
   {
-    timers.clear();
+    timers.length = 0;
     const errors = [];
+    const waits = [];
     const player = new Player({
       onError: (e) => errors.push(e),
-      onWaiting: () => {},
+      onWaiting: (w) => waits.push(w),
     });
-    player.load(
-      { url: 'https://yt.example/hls/audio.m3u8', protocol: 'hls' },
-      { id: 't2', title: 'T', artist: 'A' },
-      { liked: false }
-    );
-    const armed = stallTimers();
-    assert.equal(armed.length, 1);
+    player.load({ url: 'https://sc.example/stream/1', protocol: 'http' }, { id: 't1', title: 'T', artist: 'A' }, { liked: false });
+    assert.equal(timers.length, 0, 'stream URL load must not arm an auto-skip timer');
+    assert.equal(player._wantPlay, true);
+    player.audio.emit('waiting');
+    assert.equal(waits[waits.length - 1], true);
     player.audio.readyState = 4;
     player.audio.emit('canplay');
-    const stillArmed = stallTimers().length;
-    armed[0].fn();
-    // Either the timer was cleared (stillArmed === 0) or the callback sees
-    // readyState >= 3 and does nothing; no error must surface.
-    assert.equal(errors.length, 0, 'canplay must disarm the stall watchdog');
-    assert.ok(stillArmed <= 1);
-  }
-
-  // A per-stream stall budget (e.g. a direct Invidious redirect on mobile)
-  // replaces the default 9 s watchdog.
-  {
-    timers.clear();
-    const errors = [];
-    const player = new Player({
-      onError: (e) => errors.push(e),
-      onWaiting: () => {},
-    });
-    player.load(
-      { url: 'https://y.com.sb/latest_version?id=abc&itag=140', protocol: 'http', stallMs: 4500 },
-      { id: 't4', title: 'T', artist: 'A' },
-      { liked: false }
-    );
-    const custom = [...timers.values()].filter((t) => t.ms === 4500);
-    assert.equal(custom.length, 1);
-    assert.equal(stallTimers().length, 0);
-    custom[0].fn();
-    assert.equal(errors.length, 1);
-    assert.equal(errors[0].code, 'STALL');
-  }
-
-  // stop() disarms the watchdog.
-  {
-    timers.clear();
-    const errors = [];
-    const player = new Player({
-      onError: (e) => errors.push(e),
-      onWaiting: () => {},
-    });
-    player.load(
-      { url: 'https://yt.example/latest_version?id=abc&itag=140', protocol: 'http' },
-      { id: 't3', title: 'T', artist: 'A' },
-      { liked: false }
-    );
-    const armed = stallTimers()[0];
-    player.stop();
-    armed.fn();
+    assert.equal(waits[waits.length - 1], false);
     assert.equal(errors.length, 0);
+
+    player.audio.readyState = 4;
+    player.audio.paused = false;
+    player.audio.emit('playing');
+    player.audio.emit('waiting');
+    assert.equal(waits[waits.length - 1], true, 'mid-playback rebuffer keeps waiting state');
+    player.audio.emit('playing');
+    assert.equal(waits[waits.length - 1], false);
+    assert.equal(timers.length, 0, 'mid-playback buffering arms no skip timer');
+    assert.equal(errors.length, 0, 'slow buffering never surfaces a skip error');
+
+    // A real MediaError still surfaces so the app can retry another source.
+    player.audio.error = { code: 2 };
+    player.audio.emit('error');
+    assert.equal(errors.length, 1);
+    assert.equal(errors[0].code, 2);
+    player.stop();
   }
 
-  // Mid-playback freeze: once audio reports playing, a lack of currentTime
-  // progress fires MID_STALL so the app can auto-skip the stuck track.
+  // Returning to the foreground resumes an audio element left paused while
+  // hidden, but never resumes a user-paused track or an already-ended clip.
   {
-    timers.clear();
+    timers.length = 0;
     const errors = [];
-    const player = new Player({
-      onError: (e) => errors.push(e),
-      onWaiting: () => {},
-    });
-    player.load(
-      { url: 'https://sc.example/stream/1', protocol: 'http' },
-      { id: 't5', title: 'T', artist: 'A' },
-      { liked: false }
-    );
-    player.audio.paused = false;
-    player.audio.readyState = 4;
-    player.audio.currentTime = 0;
-    player.audio.emit('playing');
-    const mid = [...timers.values()].filter((t) => t.ms === 7000);
-    assert.equal(mid.length, 1, 'mid-stall watchdog armed at the profile/default window');
-    assert.equal(stallTimers().length, 0, 'load watchdog was disarmed by playing');
-    mid[0].fn();
-    assert.equal(errors.length, 1);
-    assert.equal(errors[0].code, 'MID_STALL');
-    assert.match(errors[0].message, /завис/);
+    const player = new Player({ onError: (e) => errors.push(e), onWaiting: () => {} });
+    player.load({ url: 'https://sc.example/stream/2', protocol: 'http' }, { id: 't2', title: 'T', artist: 'A' }, { liked: false });
+    assert.equal(player.audio.paused, false);
+    const before = player.audio.playCalls;
+    player.audio.paused = true; // simulated background interruption
+    documentStub.visibilityState = 'hidden';
+    fireVisibility();
+    assert.equal(player.audio.playCalls, before, 'hidden event does not call play()');
+    documentStub.visibilityState = 'visible';
+    fireVisibility();
+    assert.equal(player.audio.playCalls, before + 1, 'visible resumes wanted playback');
+    assert.equal(player.audio.paused, false);
+
+    player.pause();
+    assert.equal(player._wantPlay, false);
+    player.audio.paused = true;
+    fireVisibility();
+    assert.equal(player.audio.playCalls, before + 1, 'user-paused track stays paused on visible');
+
+    player.load({ url: 'https://sc.example/stream/3', protocol: 'http' }, { id: 't3', title: 'T', artist: 'A' }, { liked: false });
+    const afterLoad = player.audio.playCalls;
+    player.audio.ended = true;
+    player.audio.paused = true;
+    fireVisibility();
+    assert.equal(player.audio.playCalls, afterLoad, 'ended media is not restarted on visible');
+    assert.equal(errors.length, 0);
+    player.stop();
   }
 
-  // Progress resets the mid-stall watchdog; configureStall applies per-device
-  // load and mid budgets instead of the hard-coded defaults.
+  // Source-level wiring for the resolve-phase watchdog: the stream call is
+  // guarded before player.load, the timeout error skips the track, hidden
+  // time pauses the watchdog, and playback errors never auto-skip.
   {
-    timers.clear();
-    const errors = [];
-    const player = new Player({
-      onError: (e) => errors.push(e),
-      onWaiting: () => {},
-    });
-    player.configureStall({ loadMs: 8000, midMs: 6500 });
-    player.load(
-      { url: 'https://sc.example/stream/2', protocol: 'http' },
-      { id: 't6', title: 'T', artist: 'A' },
-      { liked: false }
-    );
-    assert.equal([...timers.values()].filter((t) => t.ms === 8000).length, 1);
-    player.audio.paused = false;
-    player.audio.readyState = 4;
-    player.audio.emit('playing');
-    const firstMid = [...timers.values()].find((t) => t.ms === 6500);
-    assert.ok(firstMid, 'custom mid-stall budget armed');
-    // Playback progressed before the timer fired: re-arms instead of erroring.
-    player.audio.currentTime = 5;
-    firstMid.fn();
-    assert.equal(errors.length, 0, 'progress must re-arm the watchdog, not skip');
-    const secondMid = [...timers.values()].find((t) => t.ms === 6500);
-    assert.ok(secondMid, 'watchdog re-armed after progress');
-    secondMid.fn();
-    assert.equal(errors.length, 1);
-    assert.equal(errors[0].code, 'MID_STALL');
-  }
-
-  // Per-stream midStallMs overrides the device default.
-  {
-    timers.clear();
-    const errors = [];
-    const player = new Player({
-      onError: (e) => errors.push(e),
-      onWaiting: () => {},
-    });
-    player.load(
-      { url: 'https://sc.example/stream/3', protocol: 'http', stallMs: 4200, midStallMs: 5200 },
-      { id: 't7', title: 'T', artist: 'A' },
-      { liked: false }
-    );
-    assert.equal([...timers.values()].filter((t) => t.ms === 4200).length, 1);
-    player.audio.paused = false;
-    player.audio.readyState = 4;
-    player.audio.emit('playing');
-    const timer = [...timers.values()].find((t) => t.ms === 5200);
-    assert.ok(timer);
-    timer.fn();
-    assert.equal(errors.length, 1);
-    assert.equal(errors[0].code, 'MID_STALL');
+    const { readFileSync } = await import('node:fs');
+    const app = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
+    const playerSrc = readFileSync(new URL('../js/player.js', import.meta.url), 'utf8');
+    assert.match(app, /import \{ createWatchdog \} from '\.\/watchdog\.js'/);
+    const start = app.indexOf('async function startStream');
+    const end = app.indexOf('async function retryPlayback', start);
+    assert.ok(start >= 0 && end > start, 'startStream block not found');
+    const startBlock = app.slice(start, end);
+    assert.match(startBlock, /createWatchdog\(/);
+    assert.match(startBlock, /isHidden: \(\) => typeof document !== 'undefined' && document\.visibilityState === 'hidden'/);
+    assert.match(startBlock, /code: 'NO_STREAM'/);
+    assert.ok(startBlock.indexOf('createWatchdog(') < startBlock.indexOf('player.load('), 'watchdog guards resolve before player.load');
+    assert.match(app, /if \(error && error\.code === 'NO_STREAM'\) \{\s*[\s\S]*?autoSkipStalled\(track, error\)/);
+    assert.match(app, /if \(activeResolveWatchdog\) activeResolveWatchdog\.pause\(\)/);
+    assert.match(app, /if \(activeResolveWatchdog\) activeResolveWatchdog\.resume\(\)/);
+    assert.match(app, /nudgePendingResolveOnVisible\(\)/);
+    assert.match(app, /function nudgePendingResolveOnVisible\(\)/);
+    assert.match(app, /restartPendingResolve\(track, index\)/);
+    assert.match(app, /function restartPendingResolve\(track, index\)/);
+    const nudge = app.slice(app.indexOf('function nudgePendingResolveOnVisible'), app.indexOf('function restartPendingResolve'));
+    assert.ok(!/playQueue\(/.test(nudge), 'foreground retry must not re-run playQueue stats/history');
+    assert.match(app, /foreground-retry/);
+    const playbackError = app.slice(app.indexOf('function handlePlaybackError'), app.indexOf('function prefetchTake'));
+    assert.ok(!/autoSkipStalled\(/.test(playbackError), 'playback errors must not auto-skip a track that already has a stream');
+    assert.ok(!/code: 'STALL'|code: 'MID_STALL'/.test(playerSrc), 'player no longer invents STALL/MID_STALL skip errors');
+    assert.match(playerSrc, /resumeOnVisible\(\)/);
   }
 } finally {
-  globalThis.setTimeout = realSetTimeout;
-  globalThis.clearTimeout = realClearTimeout;
-  globalThis.Audio = saved.Audio;
-  globalThis.window = saved.window;
-  globalThis.document = saved.document;
-  if (saved.navigator) Object.defineProperty(globalThis, 'navigator', saved.navigator);
+  globalThis.setTimeout = originalSetTimeout;
+  globalThis.clearTimeout = originalClearTimeout;
+  globalThis.Audio = originalAudio;
+  if (originalWindow === undefined) delete globalThis.window;
+  else globalThis.window = originalWindow;
+  if (originalDocument === undefined) delete globalThis.document;
+  else globalThis.document = originalDocument;
+  if (originalNavigator) Object.defineProperty(globalThis, 'navigator', originalNavigator);
+  else delete globalThis.navigator;
 }
 
 console.log('player-stall.test.mjs: PASS');

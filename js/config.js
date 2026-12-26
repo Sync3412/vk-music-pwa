@@ -66,4 +66,4 @@ export const PROXY_NET_KEY = 'vkmu_proxy_net_v1';
 // Accounts + cloud library Worker (worker/wrangler.toml, KV binding ACCOUNTS).
 // A future Windows port talks to this same base URL; see docs/ACCOUNT_API.md.
 export const ACCOUNT_URL = 'https://vkmu-accounts.vkmu-proxy-ru1.workers.dev';
-export const APP_VERSION = '0.9.6';
+export const APP_VERSION = '0.9.7';

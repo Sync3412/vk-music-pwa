@@ -8,6 +8,7 @@ import { buildArtistPlaylists, artistKey } from './artists.js';
 import { Player } from './player.js';
 import { APP_VERSION } from './config.js';
 import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js';
+import { createWatchdog } from './watchdog.js';
 import { importSpotifyLinks } from './spotify.js';
 import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js';
 import { trackBadges, badgeText, providerLabel } from './source.js';
@@ -358,9 +359,16 @@ const MAX_PLAY_ERRORS = 10;
 const MAX_SAME_SOURCE_RETRIES = 3;
 const MAX_RESOLVE_ROUNDS = 2;
 const SEARCH_DEBOUNCE_MS = 320;
-// Consecutive failed/stalled tracks are auto-skipped up to this many in a row
-// before playback stops with the error toast (prevents a loop over dead links).
+// Consecutive failed/no-stream tracks are auto-skipped up to this many in a
+// row before playback stops with the error toast (prevents a loop over dead
+// links). Slow buffering after a stream URL arrives is never a skip.
 const AUTO_SKIP_MAX = 4;
+const PREFETCH_MAX_TRIES = 5;
+// Foreground timeout for resolving a stream URL. Hidden time is paused and
+// reset by the visibility handler so iOS background suspension does not turn
+// a resumed resolve into an instant skip.
+let activeResolveWatchdog = null;
+let resolveNudgeTimer = null;
 let autoSkipStreak = 0;
 // Lightweight session feedback used by the adaptive wave (not persisted; long
 // term stats live in state.waveStats).
@@ -434,11 +442,71 @@ const player = new Player({
 function applyDeviceTuning(profile) {
   if (!profile) return;
   api.applyProfile(profile);
-  if (player && typeof player.configureStall === 'function') {
-    player.configureStall({ loadMs: profile.stallLoadMs, midMs: profile.stallMidMs });
-  }
   prefetchAhead = Math.max(1, Math.min(4, Number(profile.prefetchAhead) || 2));
   trace('device', 'profile', { label: profile.label, layout: profile.layout, nav: profile.nav });
+}
+
+function cancelResolveNudge() {
+  if (resolveNudgeTimer) {
+    clearTimeout(resolveNudgeTimer);
+    resolveNudgeTimer = null;
+  }
+}
+
+// On foreground return, give a suspended resolve one short grace to finish;
+// if it is still pending, restart the resolve for the same track with a fresh
+// token so the old Promise can no longer load or clear anything.
+function nudgePendingResolveOnVisible() {
+  if (!loading || !currentTrack || streamLoaded || !activeResolveWatchdog) return;
+  if (resolveNudgeTimer) return;
+  const token = playToken;
+  const trackId = currentTrack.id;
+  resolveNudgeTimer = setTimeout(() => {
+    resolveNudgeTimer = null;
+    if (!loading || !currentTrack || streamLoaded || !activeResolveWatchdog) return;
+    if (token !== playToken || currentTrack.id !== trackId) return;
+    const index = queue.index;
+    const track = queue.tracks[index];
+    if (!track || track.id !== trackId) return;
+    restartPendingResolve(track, index);
+  }, 1200);
+}
+
+// Fresh resolve for a track that is already the queue head. Unlike playQueue
+// this deliberately leaves play stats, history and the skip streak alone: the
+// track is the same play attempt, only the suspended request is replaced.
+function restartPendingResolve(track, index) {
+  const token = ++playToken;
+  queue.index = index;
+  currentTrack = track;
+  currentStreamProvider = '';
+  currentStreamProviderId = '';
+  currentStreamEmbed = false;
+  currentStreamYtKind = '';
+  currentStreamScore = 0;
+  currentStreamMatchTitle = '';
+  streamLoaded = false;
+  playbackRetry = {
+    trackId: track.id,
+    token,
+    sameAttempts: 0,
+    errors: 0,
+    resolveTries: 0,
+    triedFallback: false,
+    embedFailed: false,
+    previewRejected: false,
+    active: false,
+    ytSkipped: [],
+  };
+  loading = true;
+  trace('playback', 'foreground-retry', { track: track.id, index });
+  player.stop();
+  updatePlayerBar(track, { isLoading: true });
+  renderWave();
+  startStream(track, token).then((res) => {
+    if (res.cancelled) return;
+    if (!res.ok) handleResolveFailure(track, token, res.error);
+  });
 }
 applyDeviceTuning(deviceProfile);
 
@@ -2345,9 +2413,43 @@ async function startStream(track, token, { skip = [], delayMs = 0 } = {}) {
   const npBadges = $('npBadges');
   if (npBadges) npBadges.innerHTML = '';
   if (!$('npSheet').hidden) $('npArtist').textContent = 'Загрузка…';
+  let watchdog = null;
   try {
-    const stream = await getStream(track, { skip });
+    // One resolve may be in flight for the current token; retire the previous
+    // foreground watchdog before arming this attempt's own deadline.
+    if (activeResolveWatchdog) {
+      activeResolveWatchdog.stop();
+      activeResolveWatchdog = null;
+    }
+    const timeoutMs = Math.max(
+      20000,
+      Math.min(30000, (Number(deviceProfile.loadTimeoutMs) || 11500) + 8000)
+    );
+    const streamPromise = getStream(track, { skip });
+    const stream = await new Promise((resolve, reject) => {
+      watchdog = createWatchdog({
+        ms: timeoutMs,
+        isHidden: () => typeof document !== 'undefined' && document.visibilityState === 'hidden',
+        onTimeout: () => {
+          trace('playback', 'resolve-timeout', { track: track.id, ms: timeoutMs });
+          const err = Object.assign(new Error('источник не дал аудиопоток вовремя'), {
+            code: 'NO_STREAM',
+            timeoutMs,
+          });
+          reject(err);
+        },
+      });
+      activeResolveWatchdog = watchdog;
+      streamPromise.then(resolve, reject);
+    }).finally(() => {
+      if (watchdog) {
+        watchdog.stop();
+        if (activeResolveWatchdog === watchdog) activeResolveWatchdog = null;
+      }
+      watchdog = null;
+    });
     if (token !== playToken || currentTrack !== track) return { cancelled: true };
+    cancelResolveNudge();
     if (stream.provider && stream.provider !== currentStreamProvider) {
       // Switched to the other source: it gets its own same-source retry budget.
       playbackRetry.sameAttempts = 0;
@@ -2375,6 +2477,11 @@ async function startStream(track, token, { skip = [], delayMs = 0 } = {}) {
     prefetchNext();
     return { ok: true, stream };
   } catch (error) {
+    if (watchdog) {
+      watchdog.stop();
+      if (activeResolveWatchdog === watchdog) activeResolveWatchdog = null;
+      watchdog = null;
+    }
     if (token !== playToken || currentTrack !== track) return { cancelled: true };
     return { ok: false, error };
   }
@@ -2403,16 +2510,24 @@ async function handleResolveFailure(track, token, error) {
   trace('playback', 'resolve-failed', {
     track: track.id,
     error: errMsg.slice(0, 260),
+    code: error && error.code,
     errors: playbackRetry.errors,
     resolveTries: playbackRetry.resolveTries,
     embedFailed: playbackRetry.embedFailed,
   });
+  // No audio stream URL was produced before the foreground watchdog expired:
+  // advance to the next track instead of sitting on a spinner.
+  if (error && error.code === 'NO_STREAM') {
+    trace('playback', 'no-stream', { track: track.id, error: errMsg.slice(0, 260) });
+    autoSkipStalled(track, error);
+    return;
+  }
   if (isOnlineTrack(track)) {
     // A failed embed already got its one cross-provider retry in
     // handlePlaybackError; do not loop back into it.
     const maxErrors = playbackRetry.embedFailed ? 1 : MAX_ONLINE_RETRIES;
     if (playbackRetry.errors >= maxErrors) {
-      failPlayback(errMsg);
+      autoSkipStalled(track, { code: 'NO_STREAM', message: errMsg });
       return;
     }
     playbackRetry.errors++;
@@ -2432,7 +2547,7 @@ async function handleResolveFailure(track, token, error) {
   // A failed embed already triggered the skip-YouTube retry above.
   const maxResolve = playbackRetry.embedFailed ? 0 : MAX_RESOLVE_ROUNDS;
   if (playbackRetry.resolveTries >= maxResolve) {
-    failPlayback(errMsg);
+    autoSkipStalled(track, { code: 'NO_STREAM', message: errMsg });
     return;
   }
   playbackRetry.resolveTries++;
@@ -2445,14 +2560,16 @@ async function handleResolveFailure(track, token, error) {
 
 function autoSkipStalled(track, err) {
   if (!track || !track.id) return;
-  const code = err && err.code === 'MID_STALL' ? 'MID_STALL' : 'STALL';
+  const code = err && err.code === 'NO_STREAM' ? 'NO_STREAM' : err && err.code === 'MID_STALL' ? 'MID_STALL' : 'STALL';
   if (autoSkipStreak >= AUTO_SKIP_MAX) {
     autoSkipStreak = 0;
     failPlayback(`пропущено ${AUTO_SKIP_MAX} трека подряд — ${err && err.message ? err.message : 'поток не отвечает'}`);
     return;
   }
   autoSkipStreak++;
-  noteSkipSignal(track.id, code === 'MID_STALL' ? 'mid-stall' : 'load-stall');
+  loading = false;
+  streamLoaded = false;
+  noteSkipSignal(track.id, code === 'NO_STREAM' ? 'no-stream' : code === 'MID_STALL' ? 'mid-stall' : 'load-stall');
   persist();
   trace('playback', 'auto-skip', {
     track: track.id,
@@ -2462,7 +2579,7 @@ function autoSkipStalled(track, err) {
     max: AUTO_SKIP_MAX,
     message: err && err.message ? err.message : '',
   });
-  toast(`Трек не грузится — пропускаю (${autoSkipStreak}/${AUTO_SKIP_MAX})`, 1600);
+  toast(`Трек не даёт аудиопоток — пропускаю (${autoSkipStreak}/${AUTO_SKIP_MAX})`, 1800);
   advance(1);
 }
 
@@ -2476,13 +2593,10 @@ function handlePlaybackError(err) {
   }
   const track = currentTrack;
   if (!track || playbackRetry.token !== playToken) return;
-  // A stream that never produced metadata (STALL) or froze mid-play (MID_STALL)
-  // is not worth replaying on the same network path: count it as a skip and
-  // advance immediately, bounded so a dead queue cannot loop forever.
-  if (err && (err.code === 'STALL' || err.code === 'MID_STALL')) {
-    autoSkipStalled(track, err);
-    return;
-  }
+  // A stream URL has already been delivered here. Slow buffering is patience,
+  // not a dead track: never advance the queue on playback errors. Real media
+  // errors retry on the same track; if every source fails, playback stops
+  // with an error instead of skipping the track.
   if (playbackRetry.active) return;
   const errMsg = err && err.message ? err.message : String(err || 'ошибка потока');
   trace('playback', 'error', {
@@ -2659,12 +2773,12 @@ function prefetchUpcoming() {
   return out;
 }
 
-function schedulePrefetchRetry() {
+function schedulePrefetchRetry(delayMs = 1800) {
   if (prefetchRetryTimer) return;
   prefetchRetryTimer = setTimeout(() => {
     prefetchRetryTimer = null;
     if (queue.index >= 0) prefetchNext();
-  }, 1800);
+  }, delayMs);
 }
 
 function prefetchNext() {
@@ -2680,7 +2794,7 @@ function prefetchNext() {
   }
   for (const track of upcoming) {
     if (prefetchHas(track.id) || prefetching.has(track.id)) continue;
-    if ((prefetchFailures.get(track.id) || 0) >= 2) continue;
+    if ((prefetchFailures.get(track.id) || 0) >= PREFETCH_MAX_TRIES) continue;
     prefetching.set(track.id, true);
     trace('prefetch', 'start', { track: track.id, title: track.title || '' });
     getStream(track)
@@ -2706,13 +2820,19 @@ function prefetchNext() {
           tries,
           error: e && e.message ? e.message : String(e),
         });
-        if (tries < 2) schedulePrefetchRetry();
+        // Keep retrying while the track is still upcoming: on a backgrounded
+        // phone the prefetched stream is what lets the next track start without
+        // waiting for the app to return to the foreground.
+        if (tries < PREFETCH_MAX_TRIES) {
+          schedulePrefetchRetry(Math.min(8000, 2000 * tries));
+        }
       });
   }
 }
 
 async function playQueue(index, { userGesture = false } = {}) {
   if (index < 0 || index >= queue.tracks.length) return;
+  cancelResolveNudge();
   if (userGesture) autoSkipStreak = 0;
   const token = ++playToken;
   queue.index = index;
@@ -6300,6 +6420,10 @@ function wireEvents() {
   });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
+      if (activeResolveWatchdog) activeResolveWatchdog.resume();
+      // iOS can leave a backgrounded resolve suspended; if the resumed request
+      // has not settled promptly, start a fresh resolve for the same track.
+      nudgePendingResolveOnVisible();
       syncPlayBtn();
       if (api.probeStale(60000)) {
         api
@@ -6311,8 +6435,11 @@ function wireEvents() {
           .catch(() => {});
       }
       if (accountHasSession()) runAccountSync({ silent: true }).catch(() => {});
-    } else if (accountHasSession() && accountSync.session.dirty) {
-      runAccountSync({ silent: true }).catch(() => {});
+    } else {
+      if (activeResolveWatchdog) activeResolveWatchdog.pause();
+      if (accountHasSession() && accountSync.session.dirty) {
+        runAccountSync({ silent: true }).catch(() => {});
+      }
     }
   });
   window.addEventListener('online', () => {

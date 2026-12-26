@@ -30,14 +30,10 @@ const SILENT_WAV = (() => {
   for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
   return 'data:audio/wav;base64,' + btoa(binary);
 })();
-// A remote stream that has neither metadata nor audio 9 s after load() is
-// dead for this network path (dead redirect, blocked host, unsupported fMP4
-// in iOS AVPlayer). Surface it as an error so the resolver advances to the
-// next candidate instead of spinning forever.
-const STALL_TIMEOUT_MS = 9000;
-// Once audio is playing, a frozen stream (no currentTime progress while
-// unpaused) is surfaced after this window so the app can auto-skip the track.
-const MID_STALL_TIMEOUT_MS = 7000;
+// A slow stream is never treated as a failed track once the resolver has
+// delivered a playable URL. Audio buffering gets as long as it needs; actual
+// MediaError / HLS fatal errors still surface through `error` / hls.js and
+// go through the same-track retry chain.
 
 export class Player {
   constructor(handlers = {}) {
@@ -66,13 +62,6 @@ export class Player {
     this._currentUrl = '';
     this._lastPositionAt = 0;
     this._loadSeq = 0;
-    this._stallTimer = null;
-    this._stallMs = STALL_TIMEOUT_MS;
-    this._stallDefaultMs = STALL_TIMEOUT_MS;
-    this._midStallTimer = null;
-    this._midStallMs = MID_STALL_TIMEOUT_MS;
-    this._midStallDefaultMs = MID_STALL_TIMEOUT_MS;
-    this._lastProgressTime = 0;
     this._unlocked = false;
     this._unlocking = false;
     // True while the load sequence belongs to the silent unlock clip rather
@@ -92,24 +81,10 @@ export class Player {
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('message', (e) => this._handleYtMessage(e));
     }
-    // A YouTube embed started while the page is hidden can stay cued until
-    // the browser gives the iframe a visible tick. Re-issue playVideo when the
-    // app returns to the foreground if the user still wants playback.
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', () => {
         if (document.visibilityState !== 'visible') return;
-        const yt = this._yt;
-        if (
-          this._mode === 'youtube' &&
-          yt &&
-          yt.ready &&
-          yt.wantPlay &&
-          yt.state !== 1 &&
-          yt.state !== 0 &&
-          yt.state !== 3
-        ) {
-          this._requestYtPlay();
-        }
+        this.resumeOnVisible();
       });
     }
 
@@ -125,37 +100,26 @@ export class Player {
     });
     this.audio.addEventListener('pause', () => {
       if (this._unlocking || this._unlockSource) return;
-      this._clearMidStall();
       this._setPlaybackState('paused');
       emit('onPause');
     });
     this.audio.addEventListener('waiting', () => {
       if (this._unlocking || this._unlockSource) return;
       emit('onWaiting', true);
-      // Rebuffer / mid-stream stall: once the initial load has completed the
-      // load watchdog is disarmed, so arm the progress watchdog here.
-      if (this._wantPlay && !this._stallTimer) this._armMidStall(this._loadSeq);
     });
     this.audio.addEventListener('stalled', () => {
       if (this._unlocking || this._unlockSource) return;
       emit('onWaiting', true);
-      if (this._wantPlay && !this._stallTimer) this._armMidStall(this._loadSeq);
     });
     this.audio.addEventListener('playing', () => {
       if (this._unlocking || this._unlockSource) return;
-      this._clearLoadStall();
-      this._lastProgressTime = Number(this.audio.currentTime) || 0;
-      this._armMidStall(this._loadSeq);
       emit('onWaiting', false);
       // iOS only swaps the ±10s lock-screen skip buttons for previous/next
       // when those handlers are (re)registered after the element is "Now Playing".
       this.setupMediaSession();
     });
     this.audio.addEventListener('canplay', () => {
-      if (!this._unlocking && !this._unlockSource) {
-        this._clearLoadStall();
-        emit('onWaiting', false);
-      }
+      if (!this._unlocking && !this._unlockSource) emit('onWaiting', false);
     });
     this.audio.addEventListener('loadedmetadata', () => {
       if (this._unlocking || this._unlockSource) return;
@@ -175,17 +139,9 @@ export class Player {
         this._lastPositionAt = now;
         this.updatePositionState();
       }
-      const t = Number(this.audio.currentTime) || 0;
-      if (t > this._lastProgressTime + 0.05) {
-        this._lastProgressTime = t;
-        if (this._wantPlay && !this.audio.paused && !this._stallTimer) this._armMidStall(this._loadSeq);
-      }
     });
     this.audio.addEventListener('seeked', () => {
-      if (!this._unlocking && !this._unlockSource) {
-        this._lastProgressTime = Number(this.audio.currentTime) || 0;
-        this.updatePositionState();
-      }
+      if (!this._unlocking && !this._unlockSource) this.updatePositionState();
     });
     this.audio.addEventListener('ended', () => {
       if (this._unlocking || this._unlockSource) return;
@@ -201,12 +157,10 @@ export class Player {
       if (!atEnd) return;
       if (this._endedSeq === this._loadSeq) return;
       this._endedSeq = this._loadSeq;
-      this._clearStall();
       emit('onEnded');
     });
     this.audio.addEventListener('error', () => {
       if (this._unlocking || this._unlockSource) return;
-      this._clearStall();
       // hls.js owns media errors while attached to the element and reports its
       // own fatal errors; letting the raw element error through would double-fire
       // onError and burn a retry budget twice.
@@ -224,70 +178,6 @@ export class Player {
   /* When the Cloudflare proxy egress gets LOGIN_REQUIRED from YouTube, the
      stream is resolved client-side through the official embed player, which
      uses the listener's own IP. Audio control still goes through this class. */
-
-  _clearLoadStall() {
-    if (this._stallTimer) {
-      clearTimeout(this._stallTimer);
-      this._stallTimer = null;
-    }
-  }
-
-  _clearMidStall() {
-    if (this._midStallTimer) {
-      clearTimeout(this._midStallTimer);
-      this._midStallTimer = null;
-    }
-  }
-
-  _clearStall() {
-    this._clearLoadStall();
-    this._clearMidStall();
-  }
-
-  /** Apply device-profile stall budgets (load = no metadata yet, mid = frozen playback). */
-  configureStall({ loadMs, midMs } = {}) {
-    const load = Number(loadMs);
-    if (Number.isFinite(load) && load >= 1500) this._stallDefaultMs = load;
-    const mid = Number(midMs);
-    if (Number.isFinite(mid) && mid >= 1500) this._midStallDefaultMs = mid;
-  }
-
-  _armStall(seq) {
-    this._clearLoadStall();
-    this._stallTimer = setTimeout(() => {
-      this._stallTimer = null;
-      if (seq !== this._loadSeq) return;
-      if (this._mode !== 'audio' || !this._wantPlay) return;
-      if (this.audio.readyState >= 3 || this.audio.currentTime > 0) return;
-      const err = Object.assign(new Error('источник не ответил вовремя'), {
-        code: 'STALL',
-        url: this._currentUrl,
-      });
-      if (this.handlers.onError) this.handlers.onError(err);
-    }, Math.max(1500, Number(this._stallMs) || this._stallDefaultMs));
-  }
-
-  _armMidStall(seq) {
-    this._clearMidStall();
-    if (!this._wantPlay || this._mode !== 'audio') return;
-    this._midStallTimer = setTimeout(() => {
-      this._midStallTimer = null;
-      if (seq !== this._loadSeq) return;
-      if (this._mode !== 'audio' || !this._wantPlay) return;
-      if (this.audio.paused || this.audio.ended) return;
-      const t = Number(this.audio.currentTime) || 0;
-      if (t > this._lastProgressTime + 0.05) {
-        this._lastProgressTime = t;
-        this._armMidStall(seq);
-        return;
-      }
-      const err = Object.assign(new Error('поток завис — пропускаю'), {
-        code: 'MID_STALL',
-        url: this._currentUrl,
-      });
-      if (this.handlers.onError) this.handlers.onError(err);
-    }, Math.max(1500, Number(this._midStallMs) || this._midStallDefaultMs));
-  }
 
   _emit(name, ...args) {
     const fn = this.handlers[name];
@@ -682,7 +572,6 @@ export class Player {
       this._emit('onError', new Error('пустой YouTube id'));
       return;
     }
-    this._clearStall();
     this._loadSeq++;
     this._unlockSeq++;
     this._unlocking = false;
@@ -904,6 +793,26 @@ export class Player {
     safe('seekbackward', null);
   }
 
+  /**
+   * On foreground return, re-issue playback if the current media was wanted
+   * and interruption left it paused. A user-paused track, an ended clip and
+   * a media error are left alone. The YouTube embed gets the same treatment
+   * because a hidden iframe can stay cued until it gets a visible tick.
+   */
+  resumeOnVisible() {
+    if (this._mode === 'youtube') {
+      const yt = this._yt;
+      if (!yt || !yt.ready || !yt.wantPlay) return;
+      if (yt.state !== 1 && yt.state !== 0 && yt.state !== 3) this._requestYtPlay();
+      return;
+    }
+    if (this._unlocking || this._unlockSource) return;
+    if (!this._wantPlay || !this._currentUrl) return;
+    if (this.audio.error || this.audio.ended) return;
+    if (this._endedSeq === this._loadSeq) return;
+    if (this.audio.paused || this.audio.readyState < 3) this.play();
+  }
+
   /** Start/resume playback and surface real failures (not gesture aborts). */
   play() {
     if (this._mode === 'youtube') {
@@ -917,20 +826,17 @@ export class Player {
       return;
     }
     this._wantPlay = true;
-    if (!this._stallTimer && this._currentUrl && this.audio.readyState < 3) this._armStall(this._loadSeq);
     const seq = this._loadSeq;
     try {
       const p = this.audio.play();
       if (p && typeof p.catch === 'function') {
         p.catch((e) => {
           if (e && e.name === 'AbortError') return;
-          if (e && e.name === 'NotAllowedError') this._clearStall();
           if (seq !== this._loadSeq) return;
           if (this.handlers.onError) this.handlers.onError(e);
         });
       }
     } catch (e) {
-      if (e && e.name === 'NotAllowedError') this._clearStall();
       if (this.handlers.onError) this.handlers.onError(e);
     }
   }
@@ -946,7 +852,6 @@ export class Player {
       return;
     }
     this._releaseYt({ pause: true });
-    this._clearStall();
     this._mode = 'audio';
     this._loadSeq++;
     const seq = this._loadSeq;
@@ -964,11 +869,6 @@ export class Player {
     const url = String((stream && stream.url) || '');
     this._currentUrl = url;
     this._wantPlay = autoplay;
-    this._stallMs =
-      stream && Number(stream.stallMs) > 0 ? Number(stream.stallMs) : this._stallDefaultMs;
-    this._midStallMs =
-      stream && Number(stream.midStallMs) > 0 ? Number(stream.midStallMs) : this._midStallDefaultMs;
-    this._lastProgressTime = 0;
     this.setMediaSession(track, liked);
 
     if (!url) {
@@ -1029,7 +929,6 @@ export class Player {
         if (this.handlers.onError) this.handlers.onError(new Error(`HLS: ${data.details || data.type}`));
       });
       hls.attachMedia(this.audio);
-      this._armStall(seq);
     } else {
       this.audio.src = url;
       try {
@@ -1037,7 +936,6 @@ export class Player {
       } catch {
         // ignore
       }
-      this._armStall(seq);
       if (autoplay) this.play();
     }
   }
@@ -1089,13 +987,11 @@ export class Player {
       return;
     }
     this._wantPlay = false;
-    this._clearStall();
     this.audio.pause();
   }
 
   stop() {
     this._wantPlay = false;
-    this._clearStall();
     this._unlockSeq++;
     this._unlocking = false;
     this._unlockSource = false;
