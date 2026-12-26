@@ -309,8 +309,8 @@
         </div>
 
         <div class="card" id="logsCard">
-          <h2>Логи</h2>
-          <p class="hint">Если трек не запускается — нажми «Скопировать логи» и пришли текст в чат. Токены и cookies в логи не попадают.</p>
+          <h2 id="logsCardTitle">Логи</h2>
+          <p class="hint" id="logsHint">Если трек не запускается — нажми «Скопировать логи» и пришли текст в чат. Токены и cookies в логи не попадают.</p>
           <div class="row wrap">
             <button id="copyLogsBtn" class="btn primary" type="button">Скопировать логи</button>
             <button id="refreshLogsBtn" class="btn" type="button">Обновить</button>
@@ -374,9 +374,24 @@
           </button>
         </div>
         <div class="np-actions">
-          <button id="npFav" class="np-action" type="button" aria-pressed="false">&#x2661; В избранное</button>
-          <button id="npDownload" class="np-action" type="button">&#x2B07; Скачать</button>
-          <button id="npDislike" class="np-action" type="button" hidden>&#x2298; Не нравится</button>
+          <div class="np-actions-row">
+            <button id="npFav" class="np-action" type="button" aria-pressed="false" title="В избранное">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 20.3 4.6 13A4.9 4.9 0 0 1 12 6.5 4.9 4.9 0 0 1 19.4 13L12 20.3z"/></svg>
+              <span id="npFavLabel">В избранное</span>
+            </button>
+            <button id="npAddPlaylist" class="np-action" type="button" title="Добавить в плейлист">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h10v2H4zm0 6h10v2H4zm0 6h7v2H4zm13-6h2v3h3v2h-3v3h-2v-3h-3v-2h3z"/></svg>
+              <span>В плейлист</span>
+            </button>
+            <button id="npDownload" class="np-action" type="button" title="Сохранить трек в приложение (MP3/M4A)">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M11 4h2v9.2l3.3-3.3 1.4 1.4-5.7 5.7-5.7-5.7 1.4-1.4L11 13.2V4zm-6 14h14v2H5v-2z"/></svg>
+              <span id="npDownloadLabel">Скачать</span>
+            </button>
+            <button id="npDislike" class="np-action" type="button" hidden>
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm3.5 13.1-1.4 1.4L12 14.4l-2.1 2.1-1.4-1.4 2.1-2.1-2.1-2.1 1.4-1.4L12 11.6l2.1-2.1 1.4 1.4-2.1 2.1 2.1 2.1z"/></svg>
+              <span id="npDislikeLabel">Не нравится</span>
+            </button>
+          </div>
           <label id="npSourceWrap" class="np-source" hidden>
             <span>Источник</span>
             <select id="npSource" aria-label="Источник воспроизведения">
@@ -414,6 +429,28 @@
           <span id="queueCount" class="queue-count"></span>
         </div>
         <div id="queueList" class="queue-list"></div>
+      </div>
+    </section>
+
+    <section id="playlistSheet" class="pl-sheet" role="dialog" aria-modal="true" aria-labelledby="plSheetTitle" hidden>
+      <div id="playlistBackdrop" class="pl-backdrop"></div>
+      <div class="pl-panel">
+        <div class="sheet-grabber" aria-hidden="true"></div>
+        <div class="pl-head">
+          <div>
+            <div class="pl-kicker">Моя музыка</div>
+            <h2 id="plSheetTitle" class="pl-title">В плейлист</h2>
+          </div>
+          <button id="playlistClose" class="icon-btn queue-close" type="button" aria-label="Закрыть">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6.4 5 5 6.4 10.6 12 5 17.6 6.4 19 12 13.4 17.6 19 19 17.6 13.4 12 19 6.4 17.6 5 12 10.6 6.4 5z"/></svg>
+          </button>
+        </div>
+        <div id="plSheetTrack" class="pl-track" hidden></div>
+        <div id="plSheetList" class="pl-list"></div>
+        <div class="pl-create">
+          <input id="plNewName" type="text" maxlength="100" placeholder="Название нового плейлиста" autocapitalize="off" autocomplete="off" spellcheck="false" />
+          <button id="plCreateBtn" class="btn primary" type="button">Создать</button>
+        </div>
       </div>
     </section>
 

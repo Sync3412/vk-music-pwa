@@ -9,7 +9,7 @@ import { Player } from './player.js';
 import { APP_VERSION } from './config.js';
 import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js';
 import { importSpotifyLinks } from './spotify.js';
-import { logEvent, getLogLines, clearLogs, buildDiagnostics } from './log.js';
+import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js';
 import { trackBadges, badgeText, providerLabel } from './source.js';
 import * as Yandex from './yandex.js';
 import * as Vk from './vk.js';
@@ -81,6 +81,7 @@ const persist = () => {
   Store.saveState(state);
   markAccountDirty();
 };
+setLogAdmin(!!(accountSync.session && accountSync.session.admin));
 let deviceProfile = detectDevice();
 applyDeviceProfile(deviceProfile);
 api.applyProfile(deviceProfile);
@@ -124,6 +125,59 @@ function diagMeta() {
   };
 }
 
+function accountIsLogAdmin() {
+  return !!(accountSync.session && accountSync.session.admin);
+}
+
+function appendScopedLog(id, text) {
+  const clean = scrubSecrets(text);
+  if (!accountIsLogAdmin() && !isErrorLogText(clean)) return;
+  const pre = $(id);
+  if (!pre) return;
+  pre.hidden = false;
+  pre.textContent += (pre.textContent ? '\n' : '') + clean;
+  pre.scrollTop = pre.scrollHeight;
+}
+
+function resetScopedLog(id) {
+  const pre = $(id);
+  if (!pre) return;
+  pre.textContent = '';
+  pre.hidden = !accountIsLogAdmin();
+}
+
+function syncLogAccessUI() {
+  const admin = accountIsLogAdmin();
+  const wasAdmin = isLogAdmin();
+  setLogAdmin(admin);
+  if (wasAdmin && !admin) pruneNonErrorLogs();
+  const quick = $('quickLogsBtn');
+  if (quick) quick.hidden = !admin;
+  const title = $('logsCardTitle');
+  if (title) title.textContent = admin ? 'Логи' : 'Ошибки';
+  const hint = $('logsHint');
+  if (hint) {
+    hint.textContent = admin
+      ? 'Если трек не запускается — нажми «Скопировать логи» и пришли текст в чат. Токены и cookies в логи не попадают.'
+      : 'Показываются только ошибки. Полные диагностические логи доступны владельцу аккаунта.';
+  }
+  const copy = $('copyLogsBtn');
+  if (copy) copy.textContent = admin ? 'Скопировать логи' : 'Скопировать ошибки';
+  const diagBtn = $('proxyDiagCopy');
+  if (diagBtn) diagBtn.hidden = !admin;
+  if (!admin) {
+    for (const id of ['proxyFleet', 'proxyDiag', 'spLog', 'ymLog', 'vkLog']) {
+      const el = $(id);
+      if (el) {
+        el.hidden = true;
+        el.textContent = '';
+      }
+    }
+  }
+  renderLogs();
+  renderProxyFleet();
+}
+
 function renderLogs() {
   const box = $('diagLog');
   if (!box) return;
@@ -165,7 +219,7 @@ async function copyLogs() {
   const text = $('diagLog') ? $('diagLog').value : buildDiagnostics(diagMeta());
   const ok = await copyText(text);
   if (ok) {
-    toast('Логи скопированы — вставь в чат', 2400);
+    toast(accountIsLogAdmin() ? 'Логи скопированы — вставь в чат' : 'Ошибки скопированы — вставь в чат', 2400);
   } else {
     toast('Не удалось скопировать автоматически — текст открыт в Настройках, выдели и скопируй', 3600);
     setTab('settings');
@@ -607,7 +661,10 @@ function updateNowPlayingUI() {
   const favBtn = $('npFav');
   favBtn.classList.toggle('on', fav);
   favBtn.setAttribute('aria-pressed', fav ? 'true' : 'false');
-  favBtn.textContent = fav ? '\u2665 В избранном' : '\u2661 В избранное';
+  favBtn.title = fav ? 'Убрать из избранного' : 'В избранное';
+  const favLabel = $('npFavLabel');
+  if (favLabel) favLabel.textContent = fav ? 'В избранном' : 'В избранное';
+  else favBtn.textContent = fav ? '\u2665 В избранном' : '\u2661 В избранное';
   const dislikeBtn = $('npDislike');
   if (dislikeBtn) {
     const inWave = queue.kind === 'wave';
@@ -616,7 +673,9 @@ function updateNowPlayingUI() {
       const banned = Array.isArray(state.waveDisliked) && state.waveDisliked.includes(currentTrack.id);
       dislikeBtn.classList.toggle('on', banned);
       dislikeBtn.setAttribute('aria-pressed', banned ? 'true' : 'false');
-      dislikeBtn.textContent = banned ? '\u21ba Вернуть в волну' : '\u2298 Не нравится';
+      const dislikeLabel = $('npDislikeLabel');
+      if (dislikeLabel) dislikeLabel.textContent = banned ? 'Вернуть в волну' : 'Не нравится';
+      else dislikeBtn.textContent = banned ? '\u21ba Вернуть в волну' : '\u2298 Не нравится';
     }
   }
   const sourceWrap = $('npSourceWrap');
@@ -1320,6 +1379,15 @@ async function exportDownloadedTrack(track) {
   }
 }
 
+function setDownloadLabel(text) {
+  const label = $('npDownloadLabel');
+  if (label) label.textContent = text;
+  else {
+    const btn = $('npDownload');
+    if (btn) btn.textContent = text;
+  }
+}
+
 function renderDownloadButton() {
   const btn = $('npDownload');
   if (!btn) return;
@@ -1333,13 +1401,13 @@ function renderDownloadButton() {
       : null);
   if (!job) {
     if (currentTrack && isDownloaded(currentTrack.id)) {
-      btn.textContent = '\u2713 Скачано';
+      setDownloadLabel('Скачано');
       btn.classList.add('on');
       btn.setAttribute('aria-busy', 'false');
       btn.title = 'Трек сохранён в приложении — вкладка «Скачанные»';
       return;
     }
-    btn.textContent = '\u2B07 Скачать';
+    setDownloadLabel('Скачать');
     btn.classList.remove('on');
     btn.setAttribute('aria-busy', 'false');
     btn.title = 'Сохранить трек в приложение (MP3/M4A)';
@@ -1348,11 +1416,11 @@ function renderDownloadButton() {
   btn.classList.add('on');
   btn.setAttribute('aria-busy', 'true');
   btn.title = 'Нажми, чтобы отменить';
-  if (job.phase === 'resolve') btn.textContent = '\u23F3 Поиск потока…';
+  if (job.phase === 'resolve') setDownloadLabel('Поиск потока…');
   else if (job.phase === 'fetch' && job.segTotal > 0) {
-    btn.textContent = `\u23F3 ${job.segDone}/${job.segTotal} · ${formatBytes(job.loaded)}`;
-  } else if (job.phase === 'fetch') btn.textContent = `\u23F3 ${progressLabel(job.loaded, job.total)}`;
-  else btn.textContent = '\u23F3 Сохранение…';
+    setDownloadLabel(`${job.segDone}/${job.segTotal} · ${formatBytes(job.loaded)}`);
+  } else if (job.phase === 'fetch') setDownloadLabel(progressLabel(job.loaded, job.total));
+  else setDownloadLabel('Сохранение…');
 }
 
 function cancelDownloadJob(job, { silent = false } = {}) {
@@ -3783,7 +3851,7 @@ function coverHtml(cover, cls = '') {
   return `<div class="cover ${cls}">\u266A</div>`;
 }
 
-function rowHtml(track, idx, { current = false, durationSec = null, cover = null, deletable = false, dislike = false, exportable = false } = {}) {
+function rowHtml(track, idx, { current = false, durationSec = null, cover = null, deletable = false, removable = false, dislike = false, exportable = false, addpl = true } = {}) {
   const dur = durationSec !== null ? durationSec : (track.durationMs || 0) / 1000;
   const fav = Store.isFavorite(state, track.id);
   const exportBtn = exportable
@@ -3792,8 +3860,14 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
   const delBtn = deletable
     ? `<button class="icon-btn del" data-act="del" data-idx="${idx}" aria-label="Удалить трек" title="Удалить трек"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2zM6 9h12l-1 12H7L6 9zm4 2h1.5v8H10zm3 0h1.5v8H13z"/></svg></button>`
     : '';
+  const removeBtn = removable
+    ? `<button class="icon-btn del" data-act="removeFromPlaylist" data-idx="${idx}" aria-label="Убрать из плейлиста" title="Убрать из плейлиста"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11h14v2H5z"/></svg></button>`
+    : '';
   const dislikeBtn = dislike
     ? `<button class="icon-btn dislike" data-act="dislike" data-idx="${idx}" aria-label="Не нравится" title="Не нравится — больше не показывать в волне"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm3.5 13.1-1.4 1.4L12 14.4l-2.1 2.1-1.4-1.4 2.1-2.1-2.1-2.1 1.4-1.4L12 11.6l2.1-2.1 1.4 1.4-2.1 2.1 2.1 2.1z"/></svg></button>`
+    : '';
+  const addplBtn = addpl
+    ? `<button class="icon-btn pl-add" data-act="addpl" data-idx="${idx}" aria-label="Добавить в плейлист" title="В плейлист"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h10v2H4zm0 6h10v2H4zm0 6h7v2H4zm13-6h2v3h3v2h-3v3h-2v-3h-3v-2h3z"/></svg></button>`
     : '';
   return `<div class="row-item${current ? ' current' : ''}" data-idx="${idx}" data-track-id="${esc(track.id)}" data-track-source="${esc(track.source || '')}" data-track-online="${isOnlineTrack(track) ? '1' : '0'}">
     ${coverHtml(cover !== null ? cover : track.cover)}
@@ -3804,7 +3878,9 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
     ${dur > 0 ? `<div class="t-dur">${fmtTime(dur)}</div>` : ''}
     ${exportBtn}
     ${delBtn}
+    ${removeBtn}
     ${dislikeBtn}
+    ${addplBtn}
     <button class="icon-btn${fav ? ' fav' : ''}" data-act="fav" data-idx="${idx}" aria-label="В избранное">${fav ? '\u2665' : '\u2661'}</button>
   </div>`;
 }
@@ -3995,11 +4071,7 @@ let spRunning = false;
 let spFlash = null;
 
 function spLog(text) {
-  const pre = $('spLog');
-  if (!pre) return;
-  pre.hidden = false;
-  pre.textContent += (pre.textContent ? '\n' : '') + text;
-  pre.scrollTop = pre.scrollHeight;
+  appendScopedLog('spLog', text);
 }
 
 function renderSpUI() {
@@ -4035,11 +4107,7 @@ async function runSpImport() {
   }
   spRunning = true;
   spFlash = null;
-  const box = $('spLog');
-  if (box) {
-    box.hidden = false;
-    box.textContent = '';
-  }
+  resetScopedLog('spLog');
   renderSpUI();
   try {
     const result = await importSpotifyLinks(raw, { api, log: spLog });
@@ -4089,7 +4157,7 @@ function initSpotifySettings() {
 function playlistTracks(pl) {
   if (!pl) return [];
   if (pl.id === '_fav') return Store.favoriteTracks(state);
-  return (pl.trackIds || []).map((id) => state.catalog[id]).filter(Boolean);
+  return (pl.trackIds || []).map((id) => Store.getTrackById(state, id)).filter(Boolean);
 }
 
 function getPlaylist(id) {
@@ -4119,6 +4187,152 @@ function allPlaylists() {
     });
   }
   return list;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Custom playlists: create, rename, add / remove tracks              */
+/* ------------------------------------------------------------------ */
+function findKnownTrack(id) {
+  if (!id) return null;
+  const clean = String(id);
+  const lists = [
+    searchResults,
+    catalogTracks,
+    queue.tracks,
+    waveQueue,
+    offlineTrackList(),
+    Store.favoriteTracks(state),
+    Store.historyTracks(state, 30),
+    state.onlineFavorites || [],
+  ];
+  for (const list of lists) {
+    const hit = (list || []).find((t) => t && String(t.id) === clean);
+    if (hit) return hit;
+  }
+  if (currentTrack && String(currentTrack.id) === clean) return currentTrack;
+  return Store.getTrackById(state, clean);
+}
+
+let playlistSheetTrack = null;
+
+function renderPlaylistSheetList() {
+  const box = $('plSheetList');
+  if (!box) return;
+  const trackId = playlistSheetTrack ? String(playlistSheetTrack.id) : '';
+  const list = (state.playlists || []).filter((p) => p && p.id && p.id !== '_fav');
+  if (!list.length) {
+    box.innerHTML = '<div class="pl-empty">Своих плейлистов пока нет.<br>Введи название ниже и нажми «Создать».</div>';
+    return;
+  }
+  box.innerHTML = list
+    .map((p) => {
+      const ids = Array.isArray(p.trackIds) ? p.trackIds : [];
+      const inList = !!trackId && ids.includes(trackId);
+      const label = p.source === 'custom' ? '' : p.source === 'vk' ? ' · VK' : p.source === 'yandex' ? ' · Яндекс' : p.source === 'spotify' ? ' · Spotify' : '';
+      return `<button type="button" class="pl-pick${inList ? ' in' : ''}" data-pl-pick="${esc(p.id)}">
+        <span class="pl-pick-check" aria-hidden="true">\u2713</span>
+        <span class="pl-pick-name">${esc(p.title || 'Плейлист')}${label}</span>
+        <span class="pl-pick-count">${esc(tracksCountLabel(ids.length))}</span>
+      </button>`;
+    })
+    .join('');
+}
+
+function openPlaylistSheet(track) {
+  const sheet = $('playlistSheet');
+  if (!sheet) return;
+  playlistSheetTrack = track || null;
+  const box = $('plSheetTrack');
+  if (box) {
+    if (playlistSheetTrack) {
+      box.hidden = false;
+      box.innerHTML = `<span>${esc(playlistSheetTrack.title || 'Без названия')}</span><b>${esc(playlistSheetTrack.artist || '')}</b>`;
+    } else {
+      box.hidden = true;
+      box.innerHTML = '';
+    }
+  }
+  const title = $('plSheetTitle');
+  if (title) title.textContent = playlistSheetTrack ? 'В плейлист' : 'Мои плейлисты';
+  const input = $('plNewName');
+  if (input) input.value = '';
+  renderPlaylistSheetList();
+  sheet.hidden = false;
+}
+
+function closePlaylistSheet() {
+  const sheet = $('playlistSheet');
+  if (sheet) sheet.hidden = true;
+  playlistSheetTrack = null;
+}
+
+function togglePlaylistMembership(playlistId) {
+  const track = playlistSheetTrack;
+  if (!track || !playlistId) return;
+  const pl = (state.playlists || []).find((p) => p && p.id === playlistId);
+  if (!pl) return;
+  const has = Array.isArray(pl.trackIds) && pl.trackIds.includes(String(track.id));
+  let changed = false;
+  if (has) {
+    const res = Store.removeTrackFromPlaylist(state, playlistId, track.id);
+    changed = res.removed;
+    if (changed) toast(`Убрано из «${pl.title}»`, 1500);
+  } else {
+    changed = Store.addTrackToPlaylist(state, playlistId, track);
+    if (changed) toast(`Добавлено в «${pl.title}»`, 1500);
+  }
+  if (!changed) return;
+  persist();
+  renderPlaylistSheetList();
+  refreshLibraryViews();
+  if (currentTrack && String(currentTrack.id) === String(track.id)) updateNowPlayingUI();
+}
+
+function createPlaylistFromSheet() {
+  const input = $('plNewName');
+  const name = input ? input.value.replace(/\s+/g, ' ').trim() : '';
+  if (!name) {
+    toast('Введи название плейлиста', 1600);
+    if (input) input.focus();
+    return;
+  }
+  const pl = Store.createPlaylist(state, name);
+  if (!pl) {
+    toast('Не удалось создать плейлист', 1800);
+    return;
+  }
+  const track = playlistSheetTrack;
+  if (track) Store.addTrackToPlaylist(state, pl.id, track);
+  persist();
+  if (input) input.value = '';
+  renderPlaylistSheetList();
+  refreshLibraryViews();
+  if (currentTrack && track && String(currentTrack.id) === String(track.id)) updateNowPlayingUI();
+  toast(track ? `Плейлист «${pl.title}» создан — трек добавлен` : `Плейлист «${pl.title}» создан`, 1900);
+}
+
+function renameCustomPlaylist(playlistId) {
+  const pl = getPlaylist(playlistId);
+  if (!pl || (pl.source && pl.source !== 'custom')) return;
+  const raw = window.prompt('Новое название плейлиста', pl.title || '');
+  if (raw === null) return;
+  if (!Store.renamePlaylist(state, playlistId, raw)) {
+    toast('Введи название плейлиста', 1500);
+    return;
+  }
+  persist();
+  refreshLibraryViews();
+  toast('Плейлист переименован', 1500);
+}
+
+function removePlaylistTrack(playlistId, track) {
+  if (!playlistId || !track) return;
+  const res = Store.removeTrackFromPlaylist(state, playlistId, track.id);
+  if (!res.removed) return;
+  persist();
+  refreshLibraryViews();
+  if (currentTrack) updateNowPlayingUI();
+  toast('Убрано из плейлиста', 1400);
 }
 
 function renderFavorites() {
@@ -4165,13 +4379,33 @@ function renderCatalog() {
     }
     catalogTracks = playlistTracks(pl);
     const cover = pl.cover || catalogTracks[0]?.cover || '';
+    const isCustom = pl.source === 'custom';
     const rows = catalogTracks
-      .map((t, i) => rowHtml(t, i, { deletable: true }))
+      .map((t, i) => rowHtml(t, i, isCustom ? { removable: true } : { deletable: true }))
       .join('');
     const delPlBtn =
       pl.id !== '_fav'
         ? `<button class="btn ghost danger" data-act="delPlaylist" data-playlist="${esc(pl.id)}">Удалить плейлист</button>`
         : '';
+    const renameBtn = isCustom
+      ? `<button class="btn" data-act="renamePlaylist" data-playlist="${esc(pl.id)}" type="button">Переименовать</button>`
+      : '';
+    const findBtn = isCustom
+      ? '<button class="btn" data-act="findTracks" type="button">\uFF0B Добавить треки</button>'
+      : '';
+    const srcLabel =
+      pl.source === 'custom'
+        ? ' · свой плейлист'
+        : pl.source === 'yandex'
+          ? ' · Яндекс'
+          : pl.source === 'vk'
+            ? ' · VK'
+            : pl.source === 'spotify'
+              ? ' · Spotify'
+              : '';
+    const emptyText = isCustom
+      ? 'В плейлисте пока пусто.<br>Нажми «Добавить треки» или \uFF0B у любого трека в поиске.'
+      : 'В плейлисте нет треков';
     root.innerHTML = `
       <button class="back-btn" data-act="back" aria-label="Назад">
         <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15.5 5.5 9 12l6.5 6.5-1.4 1.4L6.2 12l7.9-7.9z"/></svg>
@@ -4181,33 +4415,33 @@ function renderCatalog() {
         ${coverHtml(cover, 'hero')}
         <div class="playlist-hero-meta">
           <div class="playlist-hero-title">${esc(pl.title)}</div>
-          <div class="t-sub">${catalogTracks.length} треков${pl.source === 'yandex' ? ' · Яндекс' : pl.source === 'vk' ? ' · VK' : pl.source === 'spotify' ? ' · Spotify' : ''}</div>
+          <div class="t-sub">${catalogTracks.length} треков${srcLabel}</div>
           <div class="playlist-hero-actions">
             <button class="btn primary" data-act="playAll" ${catalogTracks.length ? '' : 'disabled'}>\u25B6 Играть всё</button>
+            ${findBtn}
+            ${renameBtn}
             <button class="btn" data-act="downloadPlaylist" data-playlist="${esc(pl.id)}" type="button" ${catalogTracks.length ? '' : 'disabled'}>${downloadAllButtonText()}</button>
             ${delPlBtn}
           </div>
         </div>
       </div>
-      <div class="list" id="catalogTracks">${rows || '<div class="empty">В плейлисте нет треков</div>'}</div>`;
+      <div class="list" id="catalogTracks">${rows || `<div class="empty">${emptyText}</div>`}</div>`;
     highlightCurrent();
     return;
   }
 
   const playlists = allPlaylists();
-  if (!playlists.length) {
-    root.innerHTML =
-      '<div class="empty">Каталог пуст.<br>Импортируй плейлисты VK или Яндекса в «Настройках»<br>или добавь треки из поиска в избранное.</div>';
-    return;
-  }
   root.innerHTML = `
     <div class="section-head">
       <div>
         <div class="section-title">Плейлисты</div>
         <div class="section-sub">${playlists.length} ${playlists.length === 1 ? 'подборка' : 'подборок'}</div>
       </div>
+      <button class="btn primary btn-sm" data-act="newPlaylist" type="button">\uFF0B Создать плейлист</button>
     </div>
-    <div class="playlist-grid">
+    ${
+      playlists.length
+        ? `<div class="playlist-grid">
       ${playlists
         .map((p) => {
           const tracks = playlistTracks(p);
@@ -4216,6 +4450,16 @@ function renderCatalog() {
             p.id !== '_fav'
               ? `<button class="playlist-del" type="button" data-act="delPlaylist" data-playlist="${esc(p.id)}" aria-label="Удалить плейлист" title="Удалить плейлист"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 3h6l1 2h4v2H4V5h4l1-2zM6 9h12l-1 12H7L6 9zm4 2h1.5v8H10zm3 0h1.5v8H13z"/></svg></button>`
               : '';
+          const src =
+            p.source === 'custom'
+              ? ' · свой'
+              : p.source === 'yandex'
+                ? ' · Яндекс'
+                : p.source === 'vk'
+                  ? ' · VK'
+                  : p.source === 'spotify'
+                    ? ' · Spotify'
+                    : '';
           return `<div class="playlist-card" role="button" tabindex="0" data-playlist="${esc(p.id)}">
             <div class="playlist-cover-wrap">
               ${coverHtml(cover, 'playlist-cover')}
@@ -4223,11 +4467,13 @@ function renderCatalog() {
               ${delBtn}
             </div>
             <div class="t-title">${esc(p.title)}</div>
-            <div class="t-sub">${tracks.length} треков${p.source === 'yandex' ? ' · Яндекс' : p.source === 'vk' ? ' · VK' : p.source === 'spotify' ? ' · Spotify' : ''}</div>
+            <div class="t-sub">${tracks.length} треков${src}</div>
           </div>`;
         })
         .join('')}
-    </div>`;
+    </div>`
+        : `<div class="empty">Каталог пуст.<br>Создай свой плейлист кнопкой выше или импортируй VK / Яндекс / Spotify в «Настройках».</div>`
+    }`;
 }
 
 function openPlaylist(id) {
@@ -4413,6 +4659,11 @@ function proxyErrorLabel(item) {
 function renderProxyFleet() {
   const box = $('proxyFleet');
   if (!box) return;
+  if (!accountIsLogAdmin()) {
+    box.hidden = true;
+    box.textContent = '';
+    return;
+  }
   const list = api.fleetStatus();
   if (!list.length) {
     box.hidden = true;
@@ -4485,6 +4736,7 @@ async function runProxyTest() {
 }
 
 async function copyProxyDiag() {
+  if (!accountIsLogAdmin()) return;
   const report = api.fleetReport();
   const pre = $('proxyDiag');
   if (pre) {
@@ -4526,10 +4778,7 @@ function renderYmUI() {
 }
 
 function ymLog(text) {
-  const pre = $('ymLog');
-  pre.hidden = false;
-  pre.textContent += (pre.textContent ? '\n' : '') + text;
-  pre.scrollTop = pre.scrollHeight;
+  appendScopedLog('ymLog', text);
 }
 
 async function ymLogin() {
@@ -4599,8 +4848,7 @@ async function runYmImport() {
   if (ymRunning) return;
   if (!state.config.yandexToken) return;
   ymRunning = true;
-  $('ymLog').hidden = false;
-  $('ymLog').textContent = '';
+  resetScopedLog('ymLog');
   $('ymImportBtn').disabled = true;
   $('ymStatus').textContent = 'Импортирую…';
   $('ymStatus').className = 'status';
@@ -4646,10 +4894,7 @@ function ymLogout() {
 let vkRunning = false;
 
 function vkLog(text) {
-  const pre = $('vkLog');
-  pre.hidden = false;
-  pre.textContent += (pre.textContent ? '\n' : '') + text;
-  pre.scrollTop = pre.scrollHeight;
+  appendScopedLog('vkLog', text);
 }
 
 function vkHasCookies() {
@@ -4793,8 +5038,7 @@ async function runVkImport() {
   vkRunning = true;
   state.config.vkToken = token;
   persist();
-  $('vkLog').hidden = false;
-  $('vkLog').textContent = '';
+  resetScopedLog('vkLog');
   $('vkImportBtn').disabled = true;
   $('vkStatus').textContent = 'Импортирую VK…';
   $('vkStatus').className = 'status';
@@ -4977,6 +5221,7 @@ async function runAccountSync({ silent = true, merge = false } = {}) {
       accountSync.again = false;
       Account.saveAccountSession(null);
       accountSync.lastError = msg || 'Сессия истекла — войди заново';
+      syncLogAccessUI();
       trace('account', 'session-expired', { error: accountSync.lastError });
       toast('Аккаунт: ' + accountSync.lastError, 3200);
     } else {
@@ -5032,9 +5277,11 @@ async function accountAuth(mode) {
       rev: 0,
       dirty: false,
       lastSyncAt: 0,
+      admin: !!(res.user && res.user.admin),
     };
     Account.saveAccountSession(accountSync.session);
     if (passEl) passEl.value = '';
+    syncLogAccessUI();
     startAccountPolling();
     trace('account', mode === 'register' ? 'registered' : 'logged-in', { login: accountSync.session.login });
     accountSync.formBusy = false;
@@ -5062,6 +5309,7 @@ async function accountLogout() {
   accountSync.mergeNext = false;
   accountSync.again = false;
   Account.saveAccountSession(null);
+  syncLogAccessUI();
   renderAccountUI();
   try {
     await Account.logoutAccount(Account.accountBaseUrl(), token);
@@ -5134,6 +5382,7 @@ async function accountDelete() {
     accountSync.mergeNext = false;
     accountSync.again = false;
     Account.saveAccountSession(null);
+    syncLogAccessUI();
     toast('Аккаунт и облачная копия удалены', 2600);
     trace('account', 'deleted');
   } catch (e) {
@@ -5218,10 +5467,29 @@ function startAccountPolling() {
   }, ACCOUNT_POLL_MS);
 }
 
+async function refreshAccountAccess() {
+  if (!accountHasSession()) return;
+  try {
+    const res = await Account.fetchAccountMe(Account.accountBaseUrl(), accountSync.session.token);
+    const user = res && res.user;
+    if (!user || !accountSync.session) return;
+    const wasAdmin = !!accountSync.session.admin;
+    accountSync.session.login = String(user.login || accountSync.session.login);
+    accountSync.session.admin = !!user.admin;
+    Account.saveAccountSession(accountSync.session);
+    if (wasAdmin !== !!accountSync.session.admin) syncLogAccessUI();
+    renderAccountUI();
+  } catch {
+    // session/auth errors are handled by runAccountSync; keep current UI flags
+  }
+}
+
 function initAccountSync() {
+  syncLogAccessUI();
   renderAccountUI();
   if (!accountHasSession()) return;
   startAccountPolling();
+  refreshAccountAccess();
   setTimeout(() => {
     if (accountHasSession()) runAccountSync({ silent: true }).catch(() => {});
   }, 700);
@@ -5541,6 +5809,10 @@ function wireEvents() {
           toggleFavTrack(tracks[idx]);
           return;
         }
+        if (actEl && actEl.dataset.act === 'addpl') {
+          openPlaylistSheet(tracks[idx]);
+          return;
+        }
         playRecentAt(idx);
         return;
       }
@@ -5598,6 +5870,40 @@ function wireEvents() {
   const npQueue = $('npQueue');
   if (npQueue) npQueue.addEventListener('click', openQueueSheet);
 
+  // playlist picker sheet
+  const playlistSheet = $('playlistSheet');
+  if (playlistSheet) {
+    $('playlistClose').addEventListener('click', closePlaylistSheet);
+    $('playlistBackdrop').addEventListener('click', closePlaylistSheet);
+    $('plSheetList').addEventListener('click', (e) => {
+      const pick = e.target.closest('[data-pl-pick]');
+      if (!pick) return;
+      if (!playlistSheetTrack) {
+        const id = pick.dataset.plPick;
+        closePlaylistSheet();
+        openPlaylist(id);
+        return;
+      }
+      togglePlaylistMembership(pick.dataset.plPick);
+    });
+    $('plCreateBtn').addEventListener('click', createPlaylistFromSheet);
+    $('plNewName').addEventListener('keydown', (e) => {
+      if (e.key !== 'Enter') return;
+      e.preventDefault();
+      createPlaylistFromSheet();
+    });
+  }
+  const npAddPlaylist = $('npAddPlaylist');
+  if (npAddPlaylist) {
+    npAddPlaylist.addEventListener('click', () => {
+      if (!currentTrack) {
+        toast('Включи трек, чтобы добавить его в плейлист', 1800);
+        return;
+      }
+      openPlaylistSheet(currentTrack);
+    });
+  }
+
   // tabs
   $('tabbar').addEventListener('click', (e) => {
     const btn = e.target.closest('.tab-btn');
@@ -5609,9 +5915,14 @@ function wireEvents() {
   $('searchInput').addEventListener('input', onSearchInput);
   $('searchResults').addEventListener('click', (e) => {
     const favBtn = e.target.closest('[data-act="fav"]');
+    const addBtn = e.target.closest('[data-act="addpl"]');
     const row = e.target.closest('.row-item');
     if (!row) return;
     const idx = Number(row.dataset.idx);
+    if (addBtn) {
+      openPlaylistSheet(searchResults[idx]);
+      return;
+    }
     if (favBtn) {
       toggleFavTrack(searchResults[idx]);
       return;
@@ -5661,10 +5972,15 @@ function wireEvents() {
   $('waveList').addEventListener('click', (e) => {
     const dislikeBtn = e.target.closest('[data-act="dislike"]');
     const favBtn = e.target.closest('[data-act="fav"]');
+    const addBtn = e.target.closest('[data-act="addpl"]');
     const row = e.target.closest('.row-item');
     if (!row) return;
     const idx = Number(row.dataset.idx);
     const list = queue.kind === 'wave' && queue.tracks.length ? queue.tracks : waveQueue;
+    if (addBtn) {
+      openPlaylistSheet(list[idx]);
+      return;
+    }
     if (dislikeBtn) {
       dislikeTrack(list[idx]);
       return;
@@ -5691,10 +6007,15 @@ function wireEvents() {
       return;
     }
     const favBtn = e.target.closest('[data-act="fav"]');
+    const addBtn = e.target.closest('[data-act="addpl"]');
     const row = e.target.closest('.row-item');
     if (!row) return;
     const idx = Number(row.dataset.idx);
     const tracks = Store.favoriteTracks(state);
+    if (addBtn) {
+      openPlaylistSheet(tracks[idx]);
+      return;
+    }
     if (favBtn) {
       toggleFavTrack(tracks[idx]);
       return;
@@ -5717,6 +6038,7 @@ function wireEvents() {
       const exportBtn = e.target.closest('[data-act="export"]');
       const delBtn = e.target.closest('[data-act="del"]');
       const favBtn = e.target.closest('[data-act="fav"]');
+      const addBtn = e.target.closest('[data-act="addpl"]');
       const row = e.target.closest('.row-item');
       if (!row) return;
       const idx = Number(row.dataset.idx);
@@ -5729,6 +6051,10 @@ function wireEvents() {
       }
       if (delBtn) {
         removeDownloadedTrack(track);
+        return;
+      }
+      if (addBtn) {
+        openPlaylistSheet(track);
         return;
       }
       if (favBtn) {
@@ -5753,6 +6079,24 @@ function wireEvents() {
       deletePlaylistById(delPl.dataset.playlist || (catalogView && catalogView.playlistId));
       return;
     }
+    const renamePl = e.target.closest('[data-act="renamePlaylist"]');
+    if (renamePl) {
+      e.stopPropagation();
+      renameCustomPlaylist(renamePl.dataset.playlist || (catalogView && catalogView.playlistId));
+      return;
+    }
+    if (e.target.closest('[data-act="newPlaylist"]')) {
+      openPlaylistSheet(null);
+      const input = $('plNewName');
+      if (input) input.focus();
+      return;
+    }
+    if (e.target.closest('[data-act="findTracks"]')) {
+      setTab('search');
+      const input = $('searchInput');
+      if (input) input.focus();
+      return;
+    }
     const plItem = e.target.closest('[data-playlist]');
     if (plItem) {
       openPlaylist(plItem.dataset.playlist);
@@ -5770,12 +6114,22 @@ function wireEvents() {
       return;
     }
     const delBtn = e.target.closest('[data-act="del"]');
+    const rmBtn = e.target.closest('[data-act="removeFromPlaylist"]');
+    const addBtn = e.target.closest('[data-act="addpl"]');
     const favBtn = e.target.closest('[data-act="fav"]');
     const row = e.target.closest('.row-item');
     if (row) {
       const idx = Number(row.dataset.idx);
       if (delBtn) {
         deleteCatalogTrack(catalogTracks[idx]);
+        return;
+      }
+      if (rmBtn) {
+        removePlaylistTrack(catalogView.playlistId, catalogTracks[idx]);
+        return;
+      }
+      if (addBtn) {
+        openPlaylistSheet(catalogTracks[idx]);
         return;
       }
       if (favBtn) {
@@ -5851,6 +6205,11 @@ function wireEvents() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key !== 'Escape') return;
+    const plSheet = $('playlistSheet');
+    if (plSheet && !plSheet.hidden) {
+      closePlaylistSheet();
+      return;
+    }
     const qs = $('queueSheet');
     if (qs && !qs.hidden) {
       closeQueueSheet();

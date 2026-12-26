@@ -56,10 +56,16 @@ export function onlineTrackId(track) {
   return `online:${provider}:${key}`;
 }
 
+// Online tracks added to a playlist live in catalog too so they survive
+// reloads and sync (onlineFavorites only holds explicitly favorited ones).
 function migrateLegacyOnline(state) {
   const catalog = state.catalog && typeof state.catalog === 'object' ? state.catalog : {};
   const online = Array.isArray(state.onlineFavorites) ? state.onlineFavorites.filter((t) => t && t.id) : [];
-  const onlineIds = new Set(online.map((t) => t.id));
+  const onlineIds = new Set(online.map((t) => String(t.id)));
+  const playlistIds = new Set();
+  for (const pl of Array.isArray(state.playlists) ? state.playlists : []) {
+    for (const id of (pl && Array.isArray(pl.trackIds) && pl.trackIds) || []) playlistIds.add(String(id));
+  }
   const migrated = {};
   let changed = false;
   for (const [id, t] of Object.entries(catalog)) {
@@ -74,6 +80,9 @@ function migrateLegacyOnline(state) {
     if (wasFav && !onlineIds.has(onlineId)) {
       online.unshift({ ...t, id: onlineId, sourceKey: String(t.sourceKey || t.providerId) });
       onlineIds.add(onlineId);
+    }
+    if (playlistIds.has(String(id))) {
+      migrated[id] = t;
     }
   }
   if (changed) state.catalog = migrated;
@@ -165,6 +174,76 @@ export function upsertPlaylist(state, playlist) {
   const idx = state.playlists.findIndex((p) => p.id === playlist.id);
   if (idx >= 0) state.playlists[idx] = { ...state.playlists[idx], ...playlist };
   else state.playlists.push(playlist);
+}
+
+/** Create an empty user-curated playlist. Returns the new playlist or null. */
+export function createPlaylist(state, title) {
+  if (!state || typeof state !== 'object') return null;
+  const name = String(title ?? '').replace(/\s+/g, ' ').trim().slice(0, 100);
+  if (!name) return null;
+  if (!Array.isArray(state.playlists)) state.playlists = [];
+  const base = `custom:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 8)}`;
+  let id = base;
+  let n = 1;
+  while (state.playlists.some((p) => p && p.id === id)) id = `${base}-${n++}`;
+  const pl = { id, title: name, source: 'custom', sourceId: '', cover: '', trackIds: [] };
+  state.playlists.unshift(pl);
+  if (state.playlists.length > 300) state.playlists.length = 300;
+  return pl;
+}
+
+/** Rename a custom playlist. Imported playlists keep their source title. */
+export function renamePlaylist(state, playlistId, title) {
+  if (!state || !playlistId) return false;
+  const pl = (state.playlists || []).find((p) => p && p.id === playlistId);
+  if (!pl || (pl.source && pl.source !== 'custom')) return false;
+  const name = String(title ?? '').replace(/\s+/g, ' ').trim().slice(0, 100);
+  if (!name) return false;
+  pl.title = name;
+  return true;
+}
+
+/**
+ * Add a track to a playlist. The track object is written to catalog even when
+ * it came from online search, so the playlist can play it after reload/sync.
+ */
+export function addTrackToPlaylist(state, playlistId, track) {
+  if (!state || !playlistId || !track || !track.id) return false;
+  const pl = (state.playlists || []).find((p) => p && p.id === playlistId);
+  if (!pl || playlistId === '_fav') return false;
+  if (!Array.isArray(pl.trackIds)) pl.trackIds = [];
+  const id = String(track.id);
+  if (pl.trackIds.includes(id)) return false;
+  if (pl.trackIds.length >= 5000) return false;
+  addCatalogTrack(state, track);
+  pl.trackIds.push(id);
+  return true;
+}
+
+/** Remove one track from one playlist, pruning an unreferenced catalog copy. */
+export function removeTrackFromPlaylist(state, playlistId, trackId, { removeOrphans = true } = {}) {
+  const empty = { removed: false, removedTrackIds: [] };
+  if (!state || !playlistId || !trackId || playlistId === '_fav') return empty;
+  const pl = (state.playlists || []).find((p) => p && p.id === playlistId);
+  if (!pl || !Array.isArray(pl.trackIds)) return empty;
+  const id = String(trackId);
+  const before = pl.trackIds.length;
+  pl.trackIds = pl.trackIds.filter((x) => String(x) !== id);
+  if (pl.trackIds.length === before) return empty;
+  const removedTrackIds = [];
+  if (removeOrphans) {
+    const referenced = new Set();
+    for (const p of state.playlists || []) {
+      for (const tid of (p && p.trackIds) || []) referenced.add(String(tid));
+    }
+    for (const tid of state.favorites || []) referenced.add(String(tid));
+    for (const t of state.onlineFavorites || []) if (t && t.id) referenced.add(String(t.id));
+    if (!referenced.has(id) && state.catalog && state.catalog[id]) {
+      deleteTrack(state, id);
+      removedTrackIds.push(id);
+    }
+  }
+  return { removed: true, removedTrackIds };
 }
 
 /** Merge an import result: tracks + playlists replace same-source entries. */
@@ -380,18 +459,17 @@ export function addWavePoolTracks(state, tracks = [], source = 'wave') {
 export function deleteTrack(state, trackId) {
   if (!state || !trackId) return false;
   const id = String(trackId);
+  let existed = false;
   const online = Array.isArray(state.onlineFavorites) ? state.onlineFavorites : [];
   const onlineIdx = online.findIndex((t) => t && t.id === id);
   if (onlineIdx >= 0) {
     online.splice(onlineIdx, 1);
-    if (state.waveStats) delete state.waveStats[id];
-    if (state.wavePool) delete state.wavePool[id];
-    if (Array.isArray(state.waveDisliked)) state.waveDisliked = state.waveDisliked.filter((x) => x !== id);
-    dropHistory(state, id);
-    return true;
+    existed = true;
   }
-  const existed = !!(state.catalog && state.catalog[id]);
-  if (state.catalog) delete state.catalog[id];
+  if (state.catalog && state.catalog[id]) {
+    delete state.catalog[id];
+    existed = true;
+  }
   if (Array.isArray(state.favorites)) state.favorites = state.favorites.filter((x) => x !== id);
   if (Array.isArray(state.playlists)) {
     for (const pl of state.playlists) {
@@ -430,6 +508,7 @@ export function deletePlaylist(state, playlistId, { removeOrphans = true } = {})
       for (const id of (p && p.trackIds) || []) referenced.add(id);
     }
     for (const id of state.favorites || []) referenced.add(id);
+    for (const t of state.onlineFavorites || []) if (t && t.id) referenced.add(t.id);
     for (const id of ids) {
       if (!referenced.has(id) && state.catalog && state.catalog[id]) {
         deleteTrack(state, id);
@@ -448,6 +527,7 @@ export function pruneUnreferencedTracks(state) {
     for (const id of (p && p.trackIds) || []) referenced.add(id);
   }
   for (const id of state.favorites || []) referenced.add(id);
+  for (const t of state.onlineFavorites || []) if (t && t.id) referenced.add(t.id);
   for (const id of Object.keys(state.catalog || {})) {
     if (!referenced.has(id)) {
       deleteTrack(state, id);

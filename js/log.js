@@ -1,9 +1,48 @@
 // Persistent in-app diagnostic log for playback/proxy troubleshooting.
 // Tokens, cookies and query-string secrets are never written; the formatter
 // scrubs key=value secrets on top as a second line of defence.
+//
+// Visibility: only accounts flagged admin by the account Worker get the full
+// diagnostic stream. Everyone else stores and sees error lines only.
 const KEY = 'vkmu_pwa_logs_v1';
 const MAX_LINES = 400;
 const MAX_LINE_LEN = 700;
+
+let logAdmin = false;
+
+export function setLogAdmin(flag) {
+  logAdmin = !!flag;
+}
+
+export function isLogAdmin() {
+  return logAdmin;
+}
+
+const ERROR_TEXT_RE =
+  /(?:\b(?:fail(?:ed|ure)?|error|exception|timeout|timed\s*out|denied|expired|abort(?:ed)?|unavailable|refused)\b|ошибк|не\s+удалось|недоступ|не\s+отвечает|провал|таймаут|истекл)/i;
+
+export function isErrorLogText(text) {
+  return ERROR_TEXT_RE.test(String(text ?? ''));
+}
+
+function hasErrorValue(value, depth = 0) {
+  if (depth > 3 || value === undefined || value === null || value === '') return false;
+  if (value instanceof Error) return true;
+  if (typeof value === 'string') return isErrorLogText(value);
+  if (Array.isArray(value)) return value.slice(0, 12).some((v) => hasErrorValue(v, depth + 1));
+  if (typeof value === 'object') {
+    for (const key of ['error', 'err', 'errors', 'reason', 'message']) {
+      if (key in value && hasErrorValue(value[key], depth + 1)) return true;
+    }
+  }
+  return false;
+}
+
+export function isErrorLogEvent(message, data) {
+  if (data instanceof Error) return true;
+  if (hasErrorValue(data)) return true;
+  return isErrorLogText(message);
+}
 
 function storage() {
   try {
@@ -92,6 +131,8 @@ function formatData(data) {
 }
 
 export function logEvent(scope, message, data) {
+  const isError = isErrorLogEvent(message, data);
+  if (!logAdmin && !isError) return false;
   let line = `${localStamp(new Date())} [${scope}] ${message}`;
   if (data !== undefined) {
     const extra = formatData(data);
@@ -101,10 +142,11 @@ export function logEvent(scope, message, data) {
   lines.push(line);
   if (lines.length > MAX_LINES) lines.splice(0, lines.length - MAX_LINES);
   persist();
+  return true;
 }
 
 export function getLogLines() {
-  return lines.slice();
+  return logAdmin ? lines.slice() : lines.filter((line) => isErrorLogText(line));
 }
 
 export function clearLogs() {
@@ -119,7 +161,19 @@ export function clearLogs() {
   }
 }
 
+/** Drop verbose lines from storage when the admin session ends. */
+export function pruneNonErrorLogs() {
+  const next = lines.filter((line) => isErrorLogText(line));
+  if (next.length === lines.length) return;
+  lines = next;
+  persist();
+}
+
 export function buildDiagnostics(meta = {}) {
+  if (!logAdmin) {
+    const errors = lines.filter((line) => isErrorLogText(line));
+    return [`--- ошибки (${errors.length}) ---`, ...(errors.length ? errors : ['(ошибок нет)'])].join('\n');
+  }
   const head = [];
   for (const [k, v] of Object.entries(meta)) {
     if (v === undefined || v === null || v === '') continue;

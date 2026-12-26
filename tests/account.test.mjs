@@ -7,6 +7,8 @@ import {
   validateLogin,
   validatePassword,
   normalizeLoginKey,
+  isAdminLogin,
+  ADMIN_LOGINS,
   LIMITS,
   SYNC_CONFIG_KEYS,
 } from '../worker/accounts.js';
@@ -221,6 +223,7 @@ assert.ok(reg.data.token && reg.data.token.length >= 40);
 assert.equal(reg.data.user.login, 'KillyWilly');
 assert.equal(reg.data.user.hash, undefined);
 assert.equal(reg.data.user.salt, undefined);
+assert.equal(reg.data.user.admin, false);
 assert.equal(reg.data.library.rev, 0);
 const tokenA = reg.data.token;
 const uid = reg.data.user.uid;
@@ -245,6 +248,7 @@ assert.ok(![...kv.map.values()].some((e) => e.value.includes('secret123')));
   });
   assert.equal(ok.status, 200);
   assert.equal(ok.data.user.login, 'KillyWilly');
+  assert.equal(ok.data.user.admin, false);
   assert.ok(ok.data.token);
 }
 
@@ -255,10 +259,44 @@ const tokenB = loginB.data.token;
   const me = await call(env, 'GET', '/account/me', { token: tokenA });
   assert.equal(me.status, 200);
   assert.equal(me.data.user.login, 'KillyWilly');
+  assert.equal(me.data.user.admin, false);
   const noAuth = await call(env, 'GET', '/account/me');
   assert.equal(noAuth.status, 401);
   const badAuth = await call(env, 'GET', '/account/me', { token: 'deadbeef'.repeat(8) });
   assert.equal(badAuth.status, 401);
+}
+
+// Admin flag is granted only to the owner login in ADMIN_LOGINS; the
+// ordinary account above stays non-admin on register/login/me.
+{
+  assert.deepEqual(ADMIN_LOGINS, ['89996441786']);
+  assert.equal(isAdminLogin('89996441786'), true);
+  assert.equal(isAdminLogin(' 89996441786 '), true);
+  assert.equal(isAdminLogin('KillyWilly'), false);
+  assert.equal(isAdminLogin(''), false);
+
+  const adminReg = await call(env, 'POST', '/account/register', {
+    body: { login: '89996441786', password: 'adminpass123' },
+  });
+  assert.equal(adminReg.status, 200);
+  assert.equal(adminReg.data.user.login, '89996441786');
+  assert.equal(adminReg.data.user.admin, true);
+  assert.equal(adminReg.data.user.hash, undefined);
+  assert.equal(adminReg.data.user.salt, undefined);
+
+  const adminLogin = await call(env, 'POST', '/account/login', {
+    body: { login: ' 89996441786 ', password: 'adminpass123' },
+  });
+  assert.equal(adminLogin.status, 200);
+  assert.equal(adminLogin.data.user.admin, true);
+
+  const adminMe = await call(env, 'GET', '/account/me', { token: adminLogin.data.token });
+  assert.equal(adminMe.status, 200);
+  assert.equal(adminMe.data.user.admin, true);
+
+  const nonAdminMe = await call(env, 'GET', '/account/me', { token: tokenA });
+  assert.equal(nonAdminMe.status, 200);
+  assert.equal(nonAdminMe.data.user.admin, false);
 }
 
 // Logout revokes only that session.
@@ -526,12 +564,19 @@ let rev = 0;
     rev: 7,
     dirty: true,
     lastSyncAt: 1234,
+    admin: false,
   };
   assert.equal(Client.loadAccountSession(mem), null);
   assert.equal(Client.saveAccountSession(session, mem), true);
   const loaded = Client.loadAccountSession(mem);
   assert.deepEqual(loaded, session);
   assert.equal(Client.loadAccountSession(mem).dirty, true);
+  assert.equal(loaded.admin, false);
+
+  const adminSession = { ...session, admin: true };
+  assert.equal(Client.saveAccountSession(adminSession, mem), true);
+  assert.equal(Client.loadAccountSession(mem).admin, true);
+  Client.saveAccountSession(session, mem);
 
   mem.setItem(Client.ACCOUNT_SESSION_KEY, JSON.stringify({ ...session, expiresAt: Date.now() - 1000 }));
   assert.equal(Client.loadAccountSession(mem), null, 'expired session ignored');

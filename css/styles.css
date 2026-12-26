@@ -768,6 +768,22 @@ button.playlist-card {
   height: 18px;
 }
 
+.icon-btn.pl-add {
+  width: 34px;
+  height: 34px;
+}
+
+.icon-btn.pl-add svg {
+  width: 19px;
+  height: 19px;
+}
+
+.icon-btn.pl-add:hover,
+.icon-btn.pl-add:active {
+  color: #8dc1ff;
+  background: rgba(47, 140, 255, 0.12);
+}
+
 .icon-btn.del:hover,
 .icon-btn.del:active {
   color: #ff6b6b;
@@ -963,6 +979,13 @@ button.playlist-card {
   color: #fff;
   -webkit-backdrop-filter: blur(10px);
   backdrop-filter: blur(10px);
+}
+
+.btn.btn-sm {
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 10px;
+  font-size: 12.5px;
 }
 
 /* ------------------------------------------------------------------ */
@@ -2196,44 +2219,295 @@ body.np-open {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 10px;
+  gap: 8px;
+}
+
+.np-actions-row {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
 }
 
 .np-action {
-  min-height: 40px;
-  padding: 0 18px;
-  border-radius: 20px;
-  border: 1px solid rgba(255, 255, 255, 0.15);
-  background: rgba(255, 255, 255, 0.07);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 32px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  background: rgba(255, 255, 255, 0.075);
   color: #e9edf6;
-  font-size: 13.5px;
+  font-size: 12px;
   font-weight: 650;
+  line-height: 1;
+  white-space: nowrap;
   cursor: pointer;
-  transition: background 0.15s, color 0.15s, border-color 0.15s;
+  -webkit-tap-highlight-color: transparent;
+  transition: background 0.15s, color 0.15s, border-color 0.15s, transform 0.1s;
+}
+
+.np-action svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  fill: currentColor;
+}
+
+.np-action:active {
+  transform: scale(0.95);
 }
 
 .np-action.on {
   color: #ff6b93;
-  border-color: rgba(255, 107, 147, 0.4);
-  background: rgba(255, 77, 125, 0.12);
+  border-color: rgba(255, 107, 147, 0.42);
+  background: rgba(255, 77, 125, 0.14);
+}
+
+#npFav:not(.on) svg {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+}
+
+#npDownload.on {
+  color: #8dc1ff;
+  border-color: rgba(141, 193, 255, 0.4);
+  background: rgba(47, 140, 255, 0.14);
 }
 
 .np-source {
-  display: flex;
+  display: inline-flex;
   align-items: center;
-  gap: 8px;
-  font-size: 12.5px;
-  color: rgba(255, 255, 255, 0.62);
+  gap: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: rgba(255, 255, 255, 0.55);
 }
 
 .np-source select {
-  padding: 6px 10px;
-  border-radius: 10px;
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  background: rgba(20, 23, 33, 0.9);
+  height: 30px;
+  padding: 0 26px 0 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.13);
+  background-color: rgba(20, 23, 33, 0.86);
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='%23aeb7ca'%3E%3Cpath d='M7 10l5 5 5-5z'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 7px center;
+  background-size: 13px;
   color: #e9edf6;
-  font-size: 12.5px;
+  font-size: 11.5px;
+  font-weight: 600;
   outline: none;
+  appearance: none;
+  -webkit-appearance: none;
+}
+
+/* ------------------------------------------------------------------ */
+/*  Playlist picker sheet                                              */
+/* ------------------------------------------------------------------ */
+.pl-sheet {
+  position: fixed;
+  inset: 0;
+  z-index: 80;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.pl-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(4, 5, 9, 0.68);
+  -webkit-backdrop-filter: blur(6px);
+  backdrop-filter: blur(6px);
+}
+
+.pl-panel {
+  position: relative;
+  z-index: 1;
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 520px;
+  max-height: min(78vh, 640px);
+  padding: 8px 16px calc(env(safe-area-inset-bottom, 0px) + 16px);
+  border: 1px solid var(--line-strong);
+  border-bottom: none;
+  border-radius: 22px 22px 0 0;
+  background: #12151f;
+  box-shadow: 0 -18px 60px rgba(0, 0, 0, 0.55);
+}
+
+@media (min-width: 640px) {
+  .pl-sheet {
+    align-items: center;
+    padding: 24px;
+  }
+
+  .pl-panel {
+    border-bottom: 1px solid var(--line-strong);
+    border-radius: 22px;
+  }
+}
+
+.pl-head {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0 2px 10px;
+}
+
+.pl-kicker {
+  font-size: 11px;
+  font-weight: 750;
+  letter-spacing: 0.09em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.pl-title {
+  margin: 2px 0 0;
+  font-size: 20px;
+  font-weight: 800;
+  letter-spacing: -0.02em;
+}
+
+.pl-track {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  margin-bottom: 8px;
+  padding: 8px 10px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.04);
+  color: var(--muted);
+  font-size: 12.5px;
+}
+
+.pl-track b {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text);
+  font-weight: 650;
+}
+
+.pl-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-height: 80px;
+  padding: 2px 0 8px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.pl-empty {
+  padding: 16px 2px;
+  color: var(--muted);
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: center;
+}
+
+.pl-pick {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 10px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  background: rgba(255, 255, 255, 0.035);
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.15s, border-color 0.15s, transform 0.1s;
+}
+
+.pl-pick:active {
+  transform: scale(0.99);
+}
+
+.pl-pick.in {
+  background: rgba(47, 140, 255, 0.13);
+  border-color: rgba(47, 140, 255, 0.45);
+}
+
+.pl-pick-check {
+  flex: none;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  border: 1px solid rgba(255, 255, 255, 0.22);
+  background: rgba(0, 0, 0, 0.18);
+  color: transparent;
+  font-size: 13px;
+  font-weight: 800;
+}
+
+.pl-pick.in .pl-pick-check {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.pl-pick-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pl-pick-count {
+  flex: none;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+.pl-create {
+  flex: none;
+  display: flex;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+
+.pl-create input {
+  flex: 1;
+  min-width: 0;
+  height: 40px;
+  padding: 0 12px;
+  border-radius: 12px;
+  border: 1px solid var(--line-strong);
+  background: var(--input-bg);
+  color: var(--text);
+  font-size: 13.5px;
+  outline: none;
+}
+
+.pl-create .btn {
+  flex: none;
+  height: 40px;
+  padding: 0 14px;
 }
 
 /* ------------------------------------------------------------------ */

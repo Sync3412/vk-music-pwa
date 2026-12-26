@@ -61,6 +61,14 @@ const LOGIN_RE = /^[\p{L}\p{N}][\p{L}\p{N}_.@+-]{2,31}$/u;
 const STAT_FIELDS = ['plays', 'completions', 'skips', 'dislikes', 'lastPlayedAt'];
 const HEX = '0123456789abcdef';
 
+// Owner accounts get full diagnostic logs in the client; other accounts see
+// only error lines. Keep in sync with the deployed /account/login response.
+export const ADMIN_LOGINS = ['89996441786'];
+const ADMIN_LOGIN_KEYS = new Set(ADMIN_LOGINS.map((l) => normalizeLoginKey(l)));
+export function isAdminLogin(login) {
+  return ADMIN_LOGIN_KEYS.has(normalizeLoginKey(login));
+}
+
 function isObj(v) {
   return !!v && typeof v === 'object' && !Array.isArray(v);
 }
@@ -700,6 +708,7 @@ function publicUser(user) {
     uid: user.uid,
     login: user.login,
     createdAt: Number(user.createdAt) || 0,
+    admin: isAdminLogin(user.login),
   };
 }
 

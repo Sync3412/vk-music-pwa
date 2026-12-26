@@ -29,7 +29,7 @@
 | POST | `/account/password` | Bearer, `{ current, next }` | `{ ok, pwv }` |
 | POST | `/account/delete` | Bearer, `{ password }` | `{ ok: true }` — удаляет аккаунт, сессию и облачную библиотеку |
 
-`user`: `{ uid, login, createdAt }`. `device` — необязательные метаданные сессии:
+`user`: `{ uid, login, createdAt, admin }`. `admin` — `true` только для логинов из `ADMIN_LOGINS` (`worker/accounts.js`); клиент использует флаг только для выбора локального журнала: владелец видит подробные диагностические логи, остальные аккаунты — только ошибки. `device` — необязательные метаданные сессии:
 `{ platform, label, browser, standalone, app }` (обрезаются до коротких строк).
 
 ### Синхронизация
@@ -85,6 +85,8 @@
   }
 }
 ```
+
+Пользовательские плейлисты хранятся в том же массиве `playlists` с `source: "custom"` и `id` вида `custom:…`; их можно создавать, переименовывать, удалять и наполнять треками прямо в приложении.
 
 **Никогда не синхронизируются** (сервер отбрасывает эти поля даже если старый клиент их прислал):
 `config.proxy`, `config.vkToken`, `config.vkP`, `config.vkRemixsid`, `config.vkRemixnsid`, `config.vkUid`, `config.vkName`, `config.yandexToken`, `config.yandexRefresh`, `config.yandexUid`, `config.yandexName`, а также любые неизвестные поля верхнего уровня (в том числе legacy-поля старых версий `config.spotifyCookie`, `config.spotifyUid`, `config.spotifyName`, `config.spotifyToken`). Токены VK/Яндекса остаются только в локальном хранилище устройства. Импорт Spotify не использует токены и cookie, поэтому синхронизировать нечего.

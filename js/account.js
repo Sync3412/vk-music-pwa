@@ -70,6 +70,7 @@ export function loadAccountSession(storage) {
       rev: Number(raw.rev) || 0,
       dirty: !!raw.dirty,
       lastSyncAt: Number(raw.lastSyncAt) || 0,
+      admin: !!raw.admin,
     };
   } catch {
     return null;
