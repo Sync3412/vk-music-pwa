@@ -3751,7 +3751,6 @@ async function ensureWaveQueue(force = false) {
 }
 
 async function playWaveFrom(index = 0, { userGesture = false } = {}) {
-  if (userGesture) player.unlock();
   if (queue.kind !== 'wave') {
     if (!waveQueue.length) buildWavePreview();
     if (!waveQueue.length) {

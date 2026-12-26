@@ -1,7 +1,35 @@
 // HTMLAudioElement wrapper: native HLS on iOS Safari, hls.js everywhere else.
 // No mpv, no local relay: audio streams straight from SoundCloud's CDN.
-const SILENT_WAV =
-  'data:audio/wav;base64,UklGRsQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YaAAAACAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgICA';
+// 0.5 s of silent 8 kHz mono 8-bit PCM. Long enough that the unlock clip is
+// paused before it can reach its natural end (the fallback settle fires at
+// 250 ms); a 20 ms clip ended early and WebKit could deliver that `ended`
+// after the real stream replaced it, skipping the first track of a wave.
+const SILENT_WAV = (() => {
+  const rate = 8000;
+  const samples = 4000;
+  const bytes = new Uint8Array(44 + samples);
+  const view = new DataView(bytes.buffer);
+  const ascii = (offset, text) => {
+    for (let i = 0; i < text.length; i++) bytes[offset + i] = text.charCodeAt(i);
+  };
+  ascii(0, 'RIFF');
+  view.setUint32(4, 36 + samples, true);
+  ascii(8, 'WAVE');
+  ascii(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, rate, true);
+  view.setUint32(28, rate, true);
+  view.setUint16(32, 1, true);
+  view.setUint16(34, 8, true);
+  ascii(36, 'data');
+  view.setUint32(40, samples, true);
+  bytes.fill(0x80, 44);
+  let binary = '';
+  for (let i = 0; i < bytes.length; i++) binary += String.fromCharCode(bytes[i]);
+  return 'data:audio/wav;base64,' + btoa(binary);
+})();
 // A remote stream that has neither metadata nor audio 9 s after load() is
 // dead for this network path (dead redirect, blocked host, unsupported fMP4
 // in iOS AVPlayer). Surface it as an error so the resolver advances to the
@@ -47,6 +75,10 @@ export class Player {
     this._lastProgressTime = 0;
     this._unlocked = false;
     this._unlocking = false;
+    // True while the load sequence belongs to the silent unlock clip rather
+    // than a real track; stale media events from the clip are ignored.
+    this._unlockSource = false;
+    this._endedSeq = -1;
     this._unlockSeq = 0;
     this._unlockTimer = null;
     // Playback mode: 'audio' (HTMLAudioElement/HLS) or 'youtube' (iframe embed
@@ -87,30 +119,30 @@ export class Player {
     };
 
     this.audio.addEventListener('play', () => {
-      if (this._unlocking) return;
+      if (this._unlocking || this._unlockSource) return;
       this._setPlaybackState('playing');
       emit('onPlay');
     });
     this.audio.addEventListener('pause', () => {
-      if (this._unlocking) return;
+      if (this._unlocking || this._unlockSource) return;
       this._clearMidStall();
       this._setPlaybackState('paused');
       emit('onPause');
     });
     this.audio.addEventListener('waiting', () => {
-      if (this._unlocking) return;
+      if (this._unlocking || this._unlockSource) return;
       emit('onWaiting', true);
       // Rebuffer / mid-stream stall: once the initial load has completed the
       // load watchdog is disarmed, so arm the progress watchdog here.
       if (this._wantPlay && !this._stallTimer) this._armMidStall(this._loadSeq);
     });
     this.audio.addEventListener('stalled', () => {
-      if (this._unlocking) return;
+      if (this._unlocking || this._unlockSource) return;
       emit('onWaiting', true);
       if (this._wantPlay && !this._stallTimer) this._armMidStall(this._loadSeq);
     });
     this.audio.addEventListener('playing', () => {
-      if (this._unlocking) return;
+      if (this._unlocking || this._unlockSource) return;
       this._clearLoadStall();
       this._lastProgressTime = Number(this.audio.currentTime) || 0;
       this._armMidStall(this._loadSeq);
@@ -120,23 +152,23 @@ export class Player {
       this.setupMediaSession();
     });
     this.audio.addEventListener('canplay', () => {
-      if (!this._unlocking) {
+      if (!this._unlocking && !this._unlockSource) {
         this._clearLoadStall();
         emit('onWaiting', false);
       }
     });
     this.audio.addEventListener('loadedmetadata', () => {
-      if (this._unlocking) return;
+      if (this._unlocking || this._unlockSource) return;
       emit('onDuration', this.audio.duration);
       this.updatePositionState();
     });
     this.audio.addEventListener('durationchange', () => {
-      if (this._unlocking) return;
+      if (this._unlocking || this._unlockSource) return;
       emit('onDuration', this.audio.duration);
       this.updatePositionState();
     });
     this.audio.addEventListener('timeupdate', () => {
-      if (this._unlocking) return;
+      if (this._unlocking || this._unlockSource) return;
       emit('onTime', this.audio.currentTime, this.audio.duration);
       const now = Date.now();
       if (now - this._lastPositionAt >= 900) {
@@ -150,26 +182,39 @@ export class Player {
       }
     });
     this.audio.addEventListener('seeked', () => {
-      if (!this._unlocking) {
+      if (!this._unlocking && !this._unlockSource) {
         this._lastProgressTime = Number(this.audio.currentTime) || 0;
         this.updatePositionState();
       }
     });
     this.audio.addEventListener('ended', () => {
-      if (!this._unlocking) {
-        this._clearStall();
-        emit('onEnded');
-      }
+      if (this._unlocking || this._unlockSource) return;
+      if (this._mode !== 'audio' || !this._currentUrl) return;
+      // WebKit can queue `ended` from the previous resource (or the unlock
+      // clip) and deliver it after the real stream replaced it. Only accept an
+      // end when the element's current media is actually at its end.
+      const dur = Number(this.audio.duration);
+      const pos = Number(this.audio.currentTime) || 0;
+      const atEnd =
+        this.audio.ended === true ||
+        (Number.isFinite(dur) && dur > 0 && pos > 0 && pos >= dur - 0.25);
+      if (!atEnd) return;
+      if (this._endedSeq === this._loadSeq) return;
+      this._endedSeq = this._loadSeq;
+      this._clearStall();
+      emit('onEnded');
     });
     this.audio.addEventListener('error', () => {
-      if (this._unlocking) return;
+      if (this._unlocking || this._unlockSource) return;
       this._clearStall();
       // hls.js owns media errors while attached to the element and reports its
       // own fatal errors; letting the raw element error through would double-fire
       // onError and burn a retry budget twice.
       if (this.hls) return;
-      if (!this.audio.src && !this._currentUrl) return;
-      const code = this.audio.error ? this.audio.error.code : 0;
+      if (!this._currentUrl) return;
+      const mediaError = this.audio.error;
+      if (!mediaError) return;
+      const code = mediaError.code || 0;
       const errorUrl = this._currentUrl;
       emit('onError', Object.assign(new Error(`ошибка аудиопотока (код ${code})`), { code, url: errorUrl }));
     });
@@ -641,6 +686,8 @@ export class Player {
     this._loadSeq++;
     this._unlockSeq++;
     this._unlocking = false;
+    this._unlockSource = false;
+    this._endedSeq = -1;
     if (this._unlockTimer) {
       clearTimeout(this._unlockTimer);
       this._unlockTimer = null;
@@ -694,13 +741,14 @@ export class Player {
    * Call synchronously inside a user gesture so iOS unlocks playback.
    * iOS refuses a later programmatic play() on an element that never actually
    * played; calling play() on an empty source rejects without unlocking it.
-   * A tiny silent WAV gives the gesture a real media load to unlock.
+   * A short silent WAV gives the gesture a real media load to unlock.
    */
   unlock() {
     if (this._mode === 'youtube') return;
-    if (this._unlocked || this._unlocking || this.audio.src || this.hls) return;
+    if (this._unlocked || this._unlocking || this._unlockSource || this.audio.src || this.hls) return;
     try {
       this._unlocking = true;
+      this._unlockSource = true;
       const token = ++this._unlockSeq;
       this.audio.src = SILENT_WAV;
       try {
@@ -715,13 +763,13 @@ export class Player {
           clearTimeout(this._unlockTimer);
           this._unlockTimer = null;
         }
-        if (ok) {
-          this._unlocked = true;
-          try {
-            this.audio.pause();
-          } catch {
-            // ignore
-          }
+        if (ok) this._unlocked = true;
+        // Always stop the clip: leaving it running lets it hit its natural end,
+        // and iOS can deliver that stale `ended` after the real stream loads.
+        try {
+          this.audio.pause();
+        } catch {
+          // ignore
         }
         // Keep ignoring media events for a beat so the silent pause event does
         // not flip the UI / MediaSession state while the real track resolves.
@@ -743,6 +791,7 @@ export class Player {
       this._unlockTimer = setTimeout(() => settle(true), 250);
     } catch {
       this._unlocking = false;
+      this._unlockSource = false;
       if (this._unlockTimer) {
         clearTimeout(this._unlockTimer);
         this._unlockTimer = null;
@@ -905,6 +954,8 @@ export class Player {
     // delayed settle must never pause the new stream.
     this._unlockSeq++;
     this._unlocking = false;
+    this._unlockSource = false;
+    this._endedSeq = -1;
     if (this._unlockTimer) {
       clearTimeout(this._unlockTimer);
       this._unlockTimer = null;
@@ -1013,6 +1064,7 @@ export class Player {
     }
     try {
       this.audio.currentTime = target;
+      if (this._endedSeq === this._loadSeq) this._endedSeq = -1;
       this.updatePositionState();
     } catch {
       // not seekable yet
@@ -1046,6 +1098,8 @@ export class Player {
     this._clearStall();
     this._unlockSeq++;
     this._unlocking = false;
+    this._unlockSource = false;
+    this._endedSeq = -1;
     if (this._unlockTimer) {
       clearTimeout(this._unlockTimer);
       this._unlockTimer = null;
