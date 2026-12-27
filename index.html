@@ -13,7 +13,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
   <link rel="icon" href="./icons/icon-192.png">
-  <link rel="stylesheet" href="./css/styles.css?v=74">
+  <link rel="stylesheet" href="./css/styles.css?v=75">
 </head>
 <body>
   <div id="app">
@@ -420,6 +420,13 @@
             <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 7h10v3l4-4-4-4v3H5v6h2V7zm10 10H7v-3l-4 4 4 4v-3h12v-6h-2v4z"/></svg>
           </button>
         </div>
+        <div class="np-volume" role="group" aria-label="Громкость">
+          <button id="npMute" class="np-vol-btn" type="button" aria-label="Выключить звук" aria-pressed="false" title="Выключить звук">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>
+          </button>
+          <input id="npVolume" class="seek np-vol-range" type="range" min="0" max="100" step="1" value="100" aria-label="Громкость" />
+          <span id="npVolumeVal" class="np-vol-val" aria-hidden="true">100%</span>
+        </div>
         <div class="np-actions">
           <div class="np-actions-row">
             <button id="npFav" class="np-action" type="button" aria-pressed="false" title="В избранное">
@@ -563,6 +570,6 @@
   <script src="./vendor/vkid-sdk.js"></script>
   <script src="./vendor/hls.min.js"></script>
   <script src="./vendor/qrcode.js"></script>
-  <script type="module" src="./js/app.js?v=74"></script>
+  <script type="module" src="./js/app.js?v=75"></script>
 </body>
 </html>

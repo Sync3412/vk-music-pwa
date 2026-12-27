@@ -1,4 +1,4 @@
-import { Api } from './api.js?v=74';
+import { Api } from './api.js?v=75';
 import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
 import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS } from './wave.js';
@@ -787,6 +787,53 @@ function setRangePct(el, pct) {
   if (el) el.style.setProperty('--seek-pct', `${Math.max(0, Math.min(100, pct))}%`);
 }
 
+const VOLUME_ICONS = {
+  on: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg>',
+  off: '<svg viewBox="0 0 24 24" aria-hidden="true"><path d="M16.5 12c0-1.77-1.02-3.29-2.5-4.03v2.21l2.45 2.45c.03-.2.05-.41.05-.63zm2.5 0c0 .94-.2 1.82-.54 2.64l1.51 1.51C20.63 14.91 21 13.5 21 12c0-4.28-2.99-7.86-7-8.77v2.06c2.89.86 5 3.54 5 6.71zM4.27 3 3 4.27 7.73 9H3v6h4l5 5v-6.73l4.25 4.25c-.67.52-1.42.93-2.25 1.18v2.06c1.38-.31 2.63-.95 3.69-1.81L19.73 21 21 19.73l-9-9L4.27 3zM12 4 9.91 6.09 12 8.18V4z"/></svg>',
+};
+const initialVolume = Number(state.config.volume);
+let lastNonZeroVolume = Number.isFinite(initialVolume) && initialVolume > 0 ? Math.min(1, initialVolume) : 0.7;
+
+function clampVolume(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n)) return 1;
+  return Math.max(0, Math.min(1, n));
+}
+
+/** Paint the now-playing mixer from the stored level (0..1). */
+function syncVolumeUI(volume = state.config.volume) {
+  const vol = clampVolume(volume);
+  const pct = Math.round(vol * 100);
+  const range = $('npVolume');
+  if (range) {
+    range.value = String(pct);
+    setRangePct(range, pct);
+    range.setAttribute('aria-valuetext', `${pct}%`);
+  }
+  const out = $('npVolumeVal');
+  if (out) out.textContent = `${pct}%`;
+  const mute = $('npMute');
+  if (mute) {
+    const muted = vol <= 0;
+    mute.classList.toggle('muted', muted);
+    mute.setAttribute('aria-pressed', muted ? 'true' : 'false');
+    mute.setAttribute('aria-label', muted ? 'Включить звук' : 'Выключить звук');
+    mute.title = muted ? 'Включить звук' : 'Выключить звук';
+    mute.innerHTML = muted ? VOLUME_ICONS.off : VOLUME_ICONS.on;
+  }
+}
+
+/** Apply a level to the player, state and mixer; persist only on commit. */
+function applyVolume(value, { persist: shouldPersist = false } = {}) {
+  const vol = clampVolume(value);
+  if (vol > 0) lastNonZeroVolume = vol;
+  state.config.volume = vol;
+  player.setVolume(vol);
+  syncVolumeUI(vol);
+  if (shouldPersist) persist();
+  return vol;
+}
+
 let seekDragging = false;
 let npSeekDragging = false;
 function onTimeUpdate(time, dur) {
@@ -922,6 +969,7 @@ function updatePlayerBarBadge(track, isLoading = false) {
 
 function updateNowPlayingUI() {
   updatePlaybackModeButtons();
+  syncVolumeUI();
   if (!currentTrack) {
     const npBadges = $('npBadges');
     if (npBadges) npBadges.innerHTML = '';
@@ -6522,6 +6570,8 @@ function applyAccountLibrary(data) {
   if (!data || typeof data !== 'object') return false;
   const before = JSON.stringify(Store.buildSyncData(state));
   Store.applySyncData(state, data);
+  const syncedVolume = clampVolume(state.config.volume);
+  if (syncedVolume !== player.volume) applyVolume(syncedVolume);
   const changed = before !== JSON.stringify(Store.buildSyncData(state));
   if (changed) {
     Store.saveState(state);
@@ -7566,6 +7616,24 @@ function wireEvents() {
     player.seek((Number(npSeek.value) / 1000) * dur);
     onTimeUpdate(player.currentTime, dur);
   });
+  const npVolume = $('npVolume');
+  if (npVolume) {
+    npVolume.addEventListener('input', () => {
+      applyVolume(Number(npVolume.value) / 100);
+    });
+    npVolume.addEventListener('change', () => {
+      applyVolume(Number(npVolume.value) / 100, { persist: true });
+    });
+  }
+  const npMute = $('npMute');
+  if (npMute) {
+    npMute.addEventListener('click', () => {
+      const current = clampVolume(state.config.volume);
+      const next = current > 0 ? 0 : lastNonZeroVolume || 0.7;
+      const vol = applyVolume(next, { persist: true });
+      toast(vol > 0 ? `Звук: ${Math.round(vol * 100)}%` : 'Звук выключен', 1400);
+    });
+  }
   $('npFav').addEventListener('click', () => {
     if (!currentTrack) return;
     toggleFavTrack(currentTrack);
@@ -7793,7 +7861,7 @@ function init() {
   syncVkApiCookies();
   renderVkUI();
   renderYmUI();
-  if (state.config.volume) player.setVolume(state.config.volume);
+  applyVolume(state.config.volume);
   wireEvents();
   player.setupMediaSession();
   updatePlaybackModeButtons();

@@ -79,6 +79,13 @@ export class Player {
     this._ytWidget = null;
     this._volume = 1;
     this._muted = false;
+    // iOS ignores HTMLAudioElement.volume, so the level is applied through a
+    // Web Audio gain node there. Built lazily on first use; every stream URL
+    // the resolver hands the element is served by our own CORS-enabled proxy.
+    this._audioCtx = null;
+    this._mediaSource = null;
+    this._gain = null;
+    this._gainUnavailable = false;
     if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
       window.addEventListener('message', (e) => this._handleYtMessage(e));
     }
@@ -114,6 +121,9 @@ export class Player {
     });
     this.audio.addEventListener('playing', () => {
       if (this._unlocking || this._unlockSource) return;
+      // The context can be suspended after a phone call or backgrounding;
+      // the element may resume on its own, so pull the gain graph back up.
+      this._resumeGain();
       emit('onWaiting', false);
       // iOS only swaps the ±10s lock-screen skip buttons for previous/next
       // when those handlers are (re)registered after the element is "Now Playing".
@@ -640,6 +650,12 @@ export class Player {
     // throwaway WAV there can steal audio focus and queue stale media events
     // right as the real stream is being assigned.
     if (this.isAndroid) return;
+    // First real gesture: attach/resume the iOS gain graph before any stream
+    // plays so a persisted volume below 100% is in force from the first note.
+    if (this.isIOS && (this._volume !== 1 || this._gain)) {
+      this._ensureGain();
+      this._resumeGain();
+    }
     if (this._unlocked || this._unlocking || this._unlockSource || this.audio.src || this.hls) return;
     try {
       this._unlocking = true;
@@ -832,6 +848,10 @@ export class Player {
       return;
     }
     this._wantPlay = true;
+    if (this.isIOS && (this._gain || this._volume !== 1)) {
+      this._ensureGain();
+      this._resumeGain();
+    }
     const seq = this._loadSeq;
     try {
       const p = this.audio.play();
@@ -992,11 +1012,76 @@ export class Player {
     }
   }
 
+  get volume() {
+    return this._volume;
+  }
+
+  /**
+   * iOS WebKit keeps HTMLAudioElement.volume read-only. A MediaElementSource
+   * plus GainNode gives the mixer real level control there. The graph is only
+   * built on iOS and only once; if Web Audio is missing or throws, the
+   * setter in setVolume() stays as the fallback and nothing is retried.
+   */
+  _ensureGain() {
+    if (!this.isIOS || this._gain || this._gainUnavailable) return !!this._gain;
+    if (typeof window === 'undefined') return false;
+    const Ctor = window.AudioContext || window.webkitAudioContext;
+    if (typeof Ctor !== 'function') {
+      this._gainUnavailable = true;
+      return false;
+    }
+    try {
+      const ctx = new Ctor();
+      const gain = ctx.createGain();
+      gain.gain.value = this._volume;
+      const source = ctx.createMediaElementSource(this.audio);
+      this._audioCtx = ctx;
+      this._gain = gain;
+      source.connect(gain);
+      gain.connect(ctx.destination);
+      this._mediaSource = source;
+      // Keep the element at unity so the gain node is the single trim
+      // instead of squaring the attenuation.
+      this.audio.volume = 1;
+      return true;
+    } catch {
+      this._gainUnavailable = true;
+      this._audioCtx = null;
+      this._mediaSource = null;
+      this._gain = null;
+      return false;
+    }
+  }
+
+  _resumeGain() {
+    const ctx = this._audioCtx;
+    if (!ctx || ctx.state === 'running' || typeof ctx.resume !== 'function') return;
+    try {
+      const p = ctx.resume();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } catch {
+      // resume() outside a gesture on older WebKit builds
+    }
+  }
+
   setVolume(v) {
     const vol = Math.max(0, Math.min(1, Number(v)));
     if (!Number.isFinite(vol)) return;
     this._volume = vol;
-    this.audio.volume = vol;
+    if (this.isIOS && (vol !== 1 || this._gain)) {
+      this._ensureGain();
+      this._resumeGain();
+    }
+    if (this._gain) {
+      try {
+        this._gain.gain.value = vol;
+      } catch {
+        // AudioParam locked while the context is closing
+      }
+      this.audio.volume = 1;
+    } else {
+      this.audio.volume = vol;
+    }
     if (this._mode === 'youtube') this._ytCommand('setVolume', [Math.round(vol * 100)]);
   }
 

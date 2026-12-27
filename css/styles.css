@@ -2218,6 +2218,72 @@ body.np-open {
   border-top-color: #0b0c10;
 }
 
+.np-volume {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 0 2px 10px;
+}
+
+.np-vol-btn {
+  flex: none;
+  width: 40px;
+  height: 40px;
+  display: grid;
+  place-items: center;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: transparent;
+  color: rgba(255, 255, 255, 0.82);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+  transition: color 0.15s, transform 0.1s, background 0.15s;
+}
+
+.np-vol-btn:active {
+  transform: scale(0.92);
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.np-vol-btn svg {
+  width: 24px;
+  height: 24px;
+  fill: currentColor;
+}
+
+.np-vol-btn.muted {
+  color: rgba(255, 255, 255, 0.45);
+}
+
+.np-vol-range {
+  flex: 1 1 auto;
+  min-width: 0;
+  height: 34px;
+}
+
+.np-volume input[type='range'].seek::-webkit-slider-thumb {
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+}
+
+.np-volume input[type='range'].seek::-moz-range-thumb {
+  width: 15px;
+  height: 15px;
+}
+
+.np-vol-val {
+  flex: none;
+  width: 42px;
+  text-align: right;
+  font-size: 12px;
+  font-weight: 650;
+  color: rgba(255, 255, 255, 0.6);
+  font-variant-numeric: tabular-nums;
+}
+
 .np-actions {
   flex: none;
   display: flex;
@@ -3085,6 +3151,16 @@ html[data-device="phone"][data-platform="ios"] .np-panel {
   padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
 }
 
+/* Touch-sized volume mixer on phones: 44 px mute target, taller slider. */
+html[data-device="phone"] .np-vol-btn {
+  width: 44px;
+  height: 44px;
+}
+
+html[data-device="phone"] .np-vol-range {
+  height: 40px;
+}
+
 html[data-device="phone"][data-platform="ios"] .queue-panel {
   padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 12px);
 }
@@ -3190,6 +3266,10 @@ html[data-device="phone"][data-orientation="landscape"] .np-art-wrap {
 html[data-device="phone"][data-orientation="landscape"] .np-cover {
   width: min(34vh, 190px);
   height: min(34vh, 190px);
+}
+
+html[data-device="phone"][data-orientation="landscape"] .np-volume {
+  padding-bottom: 4px;
 }
 
 html[data-device="phone"][data-orientation="landscape"] .wave-hero {
