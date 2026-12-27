@@ -879,12 +879,14 @@ export function buildWave(data, {
     return Math.max(0.005, w);
   };
 
-  const chooseFrom = (list, allowed = null) => {
-    let minRank = Infinity;
-    for (const c of list) {
-      if (allowed && !allowed(c)) continue;
-      const rank = c.rank || 0;
-      if (rank < minRank) minRank = rank;
+  const chooseFrom = (list, allowed = null, onlyRank = null) => {
+    let minRank = onlyRank;
+    if (minRank === null) {
+      minRank = Infinity;
+      for (const c of list) {
+        const rank = c.rank || 0;
+        if (rank < minRank) minRank = rank;
+      }
     }
     if (!Number.isFinite(minRank)) return null;
     let total = 0;
@@ -978,8 +980,12 @@ export function buildWave(data, {
     } else if (canPool) list = poolList;
     else if (canRest) list = restList;
     else break;
-    // Enforce the mode's familiar/new balance. Exhausting one bucket relaxes
-    // the quota only for the remaining picks (never before it is exhausted).
+    // Filters outrank the mode quota: always drain the strictest filter tier
+    // first, then enforce the familiar/new balance inside that tier.
+    let minRank = Infinity;
+    for (const c of poolList) minRank = Math.min(minRank, c.rank || 0);
+    for (const c of restList) minRank = Math.min(minRank, c.rank || 0);
+    if (!Number.isFinite(minRank)) break;
     let allowed = null;
     if (freshQuota !== null) {
       const slotsLeft = count - picked.length;
@@ -987,18 +993,20 @@ export function buildWave(data, {
       if (newLeft >= slotsLeft) allowed = (c) => !!c.isNew;
       else if (newLeft <= 0) allowed = (c) => !c.isNew;
     }
-    let chosen = chooseFrom(list, allowed);
-    if (!chosen) {
-      const other = list === poolList ? restList : poolList;
-      if (other.length) chosen = chooseFrom(other, allowed);
+    if (allowed) {
+      const hasEligibleAtRank = (list) => list.some((c) => (c.rank || 0) === minRank && allowed(c));
+      if (!hasEligibleAtRank(poolList) && !hasEligibleAtRank(restList)) {
+        // The preferred quota bucket is empty in the current strict tier:
+        // relax the mode quota, never the filter tier.
+        allowed = null;
+      }
     }
+    let chosen = chooseFrom(list, allowed, minRank);
     if (!chosen) {
-      // No eligible candidate anywhere (quota bucket exhausted in both lists):
-      // relax the mode quota only now, preferring the other list so a pool
-      // quota cannot silently force an unwanted "new" pick in Знакомое.
       const other = list === poolList ? restList : poolList;
-      if (other.length) chosen = chooseFrom(other, null);
-      if (!chosen) chosen = chooseFrom(list, null);
+      // Pool/rest quota picked a list with no strict-tier candidates: take
+      // from the other list at the same rank so fallback tiers never jump in.
+      chosen = chooseFrom(other, allowed, minRank) || chooseFrom(list, null, minRank) || chooseFrom(other, null, minRank);
     }
     if (!chosen) break;
     if (chosen.isNew) newTaken++;

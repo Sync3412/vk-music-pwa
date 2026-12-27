@@ -174,6 +174,35 @@ function averageRun(data, mode, opts = {}, runs = 24) {
   assert.deepEqual(queue.sort(), ['n1', 'n2']);
 }
 
+// 4b) Strict filter tier outranks the mode quota: familiar mode still plays
+// the strict rock matches (even though they are new) before touching the
+// fallback tier of familiar pop tracks.
+{
+  const tracks = {
+    r1: { id: 'r1', title: 'Rock One', artist: 'A', durationMs: 200_000, metrics: { genre: 'rock' } },
+    r2: { id: 'r2', title: 'Rock Two', artist: 'B', durationMs: 200_000, metrics: { genre: 'rock' } },
+  };
+  const waveStats = {};
+  for (let i = 0; i < 8; i++) {
+    tracks[`p${i}`] = { id: `p${i}`, title: `Pop ${i}`, artist: `P${i}`, durationMs: 200_000, metrics: { genre: 'pop' } };
+    waveStats[`p${i}`] = { plays: 3, completions: 2, skips: 0, lastPlayedAt: NOW - 86_400_000 };
+  }
+  const data = { tracks, favorites: [], wavePool: {}, waveStats };
+  for (let seed = 0; seed < 8; seed++) {
+    const queue = buildWave(data, {
+      count: 5,
+      mode: 'familiar',
+      random: rngFor(seed),
+      now: NOW,
+      filters: { genres: ['rock'] },
+      fallback: true,
+    });
+    assert.equal(queue.length, 5);
+    assert.deepEqual(queue.slice(0, 2).sort(), ['r1', 'r2'], `strict rock tier first: ${queue.join(',')}`);
+    assert.ok(queue.slice(2).every((id) => id.startsWith('p')), `fallback fills only after strict tier: ${queue.join(',')}`);
+  }
+}
+
 // 5) Backward compatibility: omitted mode/novelty/discoveryShare must not
 // collapse to zero (regression for null numeric defaults).
 {
