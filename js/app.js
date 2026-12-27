@@ -1,4 +1,4 @@
-import { Api } from './api.js';
+import { Api } from './api.js?v=71';
 import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
 import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS } from './wave.js';
@@ -57,6 +57,7 @@ const api = new Api(
   () => state.config.proxy,
   (event, data) => trace('api', event, data)
 );
+api.setDirectMode(state.config.proxyEnabled === false);
 const searchInternet = createInternetSearch(api);
 
 /* ------------------------------------------------------------------ */
@@ -2740,10 +2741,11 @@ function prefetchDrop(trackId) {
   prefetchFailures.delete(id);
 }
 
-// Warm the proxy/edge path and TLS connection for a prefetched stream: fetch
-// the first 64 KiB and drop the body. The Worker resolves and caches the
-// upstream audio entry on this request, so the tap that follows starts from a
-// warm connection instead of a cold resolve. Skipped for embeds and save-data.
+// Warm the proxy path and TLS connection for a prefetched stream with a tiny
+// 2-byte request: it resolves and caches the upstream entry and opens the
+// keep-alive/TLS session, without spending 64 KiB of mobile data (and an extra
+// upstream audio range fetch) before the track even starts. Skipped for embeds
+// and save-data.
 function warmStreamBytes(stream) {
   if (!stream || stream.embed || typeof fetch !== 'function') return;
   if (deviceProfile && deviceProfile.saveData) return;
@@ -2751,7 +2753,7 @@ function warmStreamBytes(stream) {
   const url = String(stream.url || '');
   if (!/^https?:\/\//i.test(url)) return;
   try {
-    fetch(url, { method: 'GET', headers: { range: 'bytes=0-65535' }, cache: 'force-cache', priority: 'low' })
+    fetch(url, { method: 'GET', headers: { range: 'bytes=0-1' }, cache: 'no-store', priority: 'low' })
       .then((res) => {
         if (res && res.body && typeof res.body.cancel === 'function') res.body.cancel().catch(() => {});
       })
@@ -4008,6 +4010,9 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
 /*  Search (SoundCloud + YouTube in parallel, interleaved like Windows) */
 /* ------------------------------------------------------------------ */
 function searchHintText() {
+  if (!proxyEnabled()) {
+    return 'Прокси выключен: поиск и звук идут напрямую через VPN — YouTube/Invidious. SoundCloud напрямую недоступен; треки каталога ищутся в YouTube.';
+  }
   return 'Поиск сразу по SoundCloud и YouTube. Тап по треку — играть, ♥ — в избранное.';
 }
 
@@ -4721,8 +4726,35 @@ function deletePlaylistById(playlistId) {
 /* ------------------------------------------------------------------ */
 /*  Settings                                                           */
 /* ------------------------------------------------------------------ */
+function proxyEnabled() {
+  return state.config.proxyEnabled !== false;
+}
+
+function applyProxyModeUI() {
+  const on = proxyEnabled();
+  const toggle = $('proxyEnabled');
+  if (toggle) toggle.checked = on;
+  const label = $('proxyModeLabel');
+  if (label) label.textContent = on ? 'Прокси включён' : 'Прокси выключен — напрямую через VPN';
+  const input = $('proxyInput');
+  if (input) input.disabled = !on;
+  for (const id of ['proxySave', 'proxyTest']) {
+    const el = $(id);
+    if (el) el.disabled = !on;
+  }
+  const hint = $('searchHint');
+  if (hint) hint.textContent = searchHintText();
+}
+
 async function checkHealth() {
   const st = $('proxyState');
+  if (!proxyEnabled()) {
+    setNet(typeof navigator !== 'undefined' && navigator.onLine === false ? false : null);
+    st.textContent = 'Прокси выключен — напрямую через VPN. Поиск и звук идут с телефона (YouTube/Invidious), SoundCloud недоступен.';
+    st.className = 'status';
+    renderProxyFleet();
+    return true;
+  }
   try {
     await api.health();
     setNet(true);
@@ -4748,7 +4780,7 @@ async function checkHealth() {
 }
 
 function onProxyProbe(summary) {
-  if (!summary) return;
+  if (!summary || !proxyEnabled()) return;
   renderProxyFleet();
   const st = $('proxyState');
   if (st && summary.best) {
@@ -4778,6 +4810,11 @@ function proxyErrorLabel(item) {
 function renderProxyFleet() {
   const box = $('proxyFleet');
   if (!box) return;
+  if (!proxyEnabled()) {
+    box.hidden = true;
+    box.textContent = '';
+    return;
+  }
   if (!accountIsLogAdmin()) {
     box.hidden = true;
     box.textContent = '';
@@ -4831,6 +4868,11 @@ function renderProxyFleet() {
 
 async function runProxyTest() {
   const st = $('proxyState');
+  if (!proxyEnabled()) {
+    st.textContent = 'Прокси выключен — напрямую через VPN. Включи тумблер, чтобы проверить прокси.';
+    st.className = 'status';
+    return;
+  }
   const total = api.sweepBases().length;
   st.textContent = `Проверяю прокси (${total})…`;
   st.className = 'status';
@@ -4877,7 +4919,31 @@ function saveProxy() {
   persist();
   api.clearActive();
   checkHealth();
+  if (!proxyEnabled()) return;
   api.probeFleet().then(onProxyProbe).catch(() => {});
+}
+
+function setProxyMode(enabled) {
+  const on = !!enabled;
+  if (state.config.proxyEnabled === on) {
+    applyProxyModeUI();
+    return;
+  }
+  state.config.proxyEnabled = on;
+  persist();
+  api.setDirectMode(!on);
+  if (typeof searchInternet.clear === 'function') searchInternet.clear();
+  trace('proxy', 'mode', { mode: on ? 'proxy' : 'direct' });
+  applyProxyModeUI();
+  if (!on) {
+    checkHealth();
+    toast('Прокси выключен — напрямую через VPN', 1800);
+    return;
+  }
+  checkHealth();
+  api.probeFleet().then(onProxyProbe).catch(() => {});
+  api.startProxyWatch({ onUpdate: onProxyProbe, initialDelayMs: IS_MOBILE ? 9000 : 3500 });
+  toast('Прокси включён', 1600);
 }
 
 /* --- Yandex --- */
@@ -5011,24 +5077,772 @@ function ymLogout() {
 
 /* --- VK --- */
 let vkRunning = false;
+let vkLoginBusy = false;
+let vkValidationSid = '';
+let vkCaptchaSid = '';
+let vkWebFlowId = '';
+let vkWebStage = '';
+let vkWebMethod = '';
+let vkWebCanSkipPassword = false;
+let vkWebPollTimer = null;
+let vkWebPollBusy = false;
+let vkWebPollStartedAt = 0;
+let vkQrFlowId = '';
+let vkQrUrl = '';
+let vkQrExpiresAt = 0;
+let vkQrBusy = false;
+let vkQrStatus = 'idle';
+let vkQrPollTimer = null;
+let vkQrPollBusy = false;
+let vkQrTicker = null;
+let vkQrGeneration = 0;
 
 function vkLog(text) {
   appendScopedLog('vkLog', text);
 }
 
 function vkHasCookies() {
-  return !!(state.config.vkP && state.config.vkRemixsid);
+  return !!(state.config.vkP && (state.config.vkRemixsid || state.config.vkRemixsid6));
 }
 
 function syncVkApiCookies() {
   if (vkHasCookies()) {
     api.setVkCookies({
       p: state.config.vkP,
-      remixsid: state.config.vkRemixsid,
+      remixsid: state.config.vkRemixsid || '',
+      remixsid6: state.config.vkRemixsid6 || '',
       remixnsid: state.config.vkRemixnsid || '',
     });
   } else {
     api.setVkCookies(null);
+  }
+  api.setVkIdToken('');
+  api.setVkTokenProfile(
+    !vkHasCookies() && state.config.vkTokenKind === 'web' ? 'web' : ''
+  );
+}
+
+function setVkLoginState(text, isError = true) {
+  const el = $('vkIdState');
+  if (!el) return;
+  el.textContent = text || '';
+  el.className = 'status' + (text && isError ? ' err' : '');
+}
+
+function setVkLoginBtn(text, disabled = false) {
+  const btn = $('vkLoginBtn');
+  if (!btn) return;
+  if (text) btn.textContent = text;
+  btn.disabled = !!disabled;
+}
+
+function setVkOtpBtn(visible) {
+  const btn = $('vkOtpBtn');
+  if (!btn) return;
+  btn.hidden = !visible;
+  btn.disabled = false;
+  btn.textContent = 'Войти по коду из SMS / MAX';
+}
+
+function stopVkWebPoll() {
+  if (vkWebPollTimer) {
+    clearInterval(vkWebPollTimer);
+    vkWebPollTimer = null;
+  }
+  vkWebPollBusy = false;
+}
+
+function hideVkCaptcha() {
+  const box = $('vkCaptchaBox');
+  const frame = $('vkCaptchaFrame');
+  if (box) box.hidden = true;
+  if (frame) frame.src = 'about:blank';
+}
+
+function stopVkQrTimers() {
+  if (vkQrPollTimer) {
+    clearTimeout(vkQrPollTimer);
+    vkQrPollTimer = null;
+  }
+  if (vkQrTicker) {
+    clearInterval(vkQrTicker);
+    vkQrTicker = null;
+  }
+  vkQrPollBusy = false;
+}
+
+function resetVkQr() {
+  vkQrGeneration++;
+  stopVkQrTimers();
+  vkQrFlowId = '';
+  vkQrUrl = '';
+  vkQrExpiresAt = 0;
+  vkQrBusy = false;
+  vkQrStatus = 'idle';
+  const box = $('vkQrBox');
+  if (box) box.hidden = true;
+  const code = $('vkQrCode');
+  if (code) code.innerHTML = '';
+  const link = $('vkQrPhoneLink');
+  if (link) link.setAttribute('href', '#');
+  const start = $('vkQrStartBtn');
+  if (start) {
+    start.hidden = false;
+    start.disabled = false;
+    start.textContent = 'Войти по QR-коду в VK';
+  }
+  const refresh = $('vkQrRefreshBtn');
+  if (refresh) refresh.disabled = false;
+}
+
+function vkQrFormatLeft(ms) {
+  const total = Math.max(0, Math.ceil(ms / 1000));
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function renderVkQrStatus() {
+  if (!vkQrFlowId) return;
+  const left = vkQrFormatLeft(vkQrExpiresAt - Date.now());
+  if (vkQrStatus === 'scanned') {
+    setVkLoginState(`QR отсканирован — подтверди вход в приложении VK · ${left}`, false);
+  } else if (vkQrStatus === 'completing') {
+    setVkLoginState('VK подтвердил вход — завершаю вход и импорт…', false);
+  } else {
+    setVkLoginState(`Наведи камеру VK на QR-код и подтверди вход · действует ${left}`, false);
+  }
+}
+
+function startVkQrTicker() {
+  if (vkQrTicker) clearInterval(vkQrTicker);
+  vkQrTicker = setInterval(() => {
+    if (!vkQrFlowId) return;
+    if (vkQrStatus === 'waiting' || vkQrStatus === 'scanned') renderVkQrStatus();
+  }, 1000);
+}
+
+function scheduleVkQrPoll(delay) {
+  if (vkQrPollTimer) clearTimeout(vkQrPollTimer);
+  vkQrPollTimer = setTimeout(() => {
+    vkQrPollTimer = null;
+    pollVkQr();
+  }, delay);
+}
+
+function renderVkQrCode(url) {
+  const codeEl = $('vkQrCode');
+  if (!codeEl) return;
+  codeEl.innerHTML = '';
+  if (typeof window.qrcode !== 'function') {
+    codeEl.textContent = 'QR-генератор не загрузился — открой ссылку на телефоне.';
+    return;
+  }
+  try {
+    const qr = window.qrcode(0, 'M');
+    qr.addData(url);
+    qr.make();
+    codeEl.innerHTML = qr.createSvgTag({
+      cellSize: 6,
+      margin: 2,
+      scalable: true,
+      alt: { text: 'QR-код для входа в VK' },
+    });
+  } catch {
+    codeEl.textContent = 'Не удалось нарисовать QR — открой ссылку на телефоне.';
+  }
+}
+
+async function startVkQrLogin() {
+  if (vkQrBusy) return;
+  resetVkQr();
+  const gen = vkQrGeneration;
+  vkQrBusy = true;
+  const startBtn = $('vkQrStartBtn');
+  if (startBtn) {
+    startBtn.disabled = true;
+    startBtn.textContent = 'Создаю QR-код…';
+  }
+  setVkLoginState('Создаю QR-код для входа в VK…', false);
+  let res = null;
+  try {
+    res = await api.vkLoginQrStart();
+  } catch (e) {
+    res = { ok: false, error: 'VK: ' + ((e && e.message) || 'ошибка сети') };
+  }
+  if (gen !== vkQrGeneration) return;
+  vkQrBusy = false;
+  if (startBtn) startBtn.disabled = false;
+  const url = String((res && res.qrUrl) || '');
+  if (!res || !res.ok || !res.flowId || !/^https:\/\//i.test(url)) {
+    if (startBtn) startBtn.textContent = 'Войти по QR-коду в VK';
+    setVkLoginState((res && res.error) || 'VK не выдал QR-код', true);
+    return;
+  }
+  vkQrFlowId = String(res.flowId);
+  vkQrUrl = url;
+  const ttl = Number(res.expiresInMs);
+  vkQrExpiresAt = Date.now() + (Number.isFinite(ttl) && ttl > 0 ? Math.min(ttl, 15 * 60 * 1000) : 180000);
+  vkQrStatus = 'waiting';
+  renderVkQrCode(vkQrUrl);
+  const link = $('vkQrPhoneLink');
+  if (link) link.setAttribute('href', vkQrUrl);
+  const box = $('vkQrBox');
+  if (box) box.hidden = false;
+  if (startBtn) startBtn.hidden = true;
+  const refresh = $('vkQrRefreshBtn');
+  if (refresh) refresh.disabled = false;
+  renderVkQrStatus();
+  startVkQrTicker();
+  scheduleVkQrPoll(1500);
+}
+
+function finishVkQrWithError(message) {
+  resetVkQr();
+  const startBtn = $('vkQrStartBtn');
+  if (startBtn) startBtn.textContent = 'Показать новый QR-код';
+  setVkLoginState(message, true);
+}
+
+function cancelVkQr() {
+  resetVkQr();
+  setVkLoginState('', false);
+}
+
+async function pollVkQr() {
+  if (vkQrPollBusy || !vkQrFlowId || vkQrBusy) return;
+  const gen = vkQrGeneration;
+  const flowId = vkQrFlowId;
+  vkQrPollBusy = true;
+  let res = null;
+  try {
+    res = await api.vkLoginQrPoll({ flowId });
+  } catch (e) {
+    res = { ok: false, state: 'network', error: (e && e.message) || 'сеть' };
+  }
+  if (gen !== vkQrGeneration || flowId !== vkQrFlowId) return;
+  vkQrPollBusy = false;
+  if (!res || typeof res !== 'object') res = { ok: false, state: 'network' };
+  const cookies = res.cookies || {};
+  if (res.ok && cookies.p && (cookies.remixsid || cookies.remixsid6)) {
+    stopVkQrTimers();
+    vkQrFlowId = '';
+    vkQrUrl = '';
+    vkQrStatus = 'idle';
+    await handleVkWebCompleteResult(res);
+    return;
+  }
+  const state = String(res.state || (res.ok ? 'waiting' : 'error'));
+  if (!res.ok) {
+    if (state === 'network' || (!res.state && res.error)) {
+      if (Date.now() > vkQrExpiresAt + 5000) {
+        finishVkQrWithError('QR-код истёк — нажми «Показать новый QR-код»');
+        return;
+      }
+      scheduleVkQrPoll(2000);
+      return;
+    }
+    finishVkQrWithError(res.error || 'VK не завершил QR-вход');
+    return;
+  }
+  if (state === 'expired') {
+    finishVkQrWithError(res.error || 'QR-код истёк — нажми «Показать новый QR-код»');
+    return;
+  }
+  if (state === 'declined') {
+    finishVkQrWithError(res.error || 'Вход по QR отклонён в приложении VK');
+    return;
+  }
+  if (state === 'need_password' || state === 'need_otp' || state === 'error') {
+    finishVkQrWithError(res.error || 'VK не завершил QR-вход');
+    return;
+  }
+  if (state === 'scanned' || state === 'completing' || state === 'waiting') {
+    vkQrStatus = state;
+    renderVkQrStatus();
+    scheduleVkQrPoll(state === 'scanned' ? 1500 : state === 'completing' ? 3000 : 2000);
+    return;
+  }
+  scheduleVkQrPoll(2000);
+}
+
+function resetVkLoginChallenge() {
+  stopVkWebPoll();
+  resetVkQr();
+  vkValidationSid = '';
+  vkCaptchaSid = '';
+  vkWebFlowId = '';
+  vkWebStage = '';
+  vkWebMethod = '';
+  vkWebCanSkipPassword = false;
+  const box2fa = $('vk2faBox');
+  if (box2fa) box2fa.hidden = true;
+  hideVkCaptcha();
+  setVkOtpBtn(false);
+  setVkLoginBtn('Войти в VK', false);
+  const codeInput = $('vk2faInput');
+  if (codeInput) codeInput.value = '';
+}
+
+function startVkWebPoll() {
+  stopVkWebPoll();
+  vkWebPollStartedAt = Date.now();
+  // One status check every 10s: faster polling looks like a brute-force loop
+  // to VK and triggers a fresh captcha after every solve.
+  vkWebPollTimer = setInterval(() => {
+    pollVkWebStatus();
+  }, 10000);
+}
+
+function showVkCaptcha(url, message) {
+  vkWebStage = 'captcha';
+  const box = $('vkCaptchaBox');
+  const frame = $('vkCaptchaFrame');
+  if (!box || !frame) return;
+  box.hidden = false;
+  const hint = $('vkCaptchaHint');
+  if (hint) {
+    hint.textContent =
+      message ||
+      'Подтверди, что ты не робот — проверка откроется ниже, вход продолжится сам.';
+  }
+  if (url && frame.getAttribute('src') !== url) frame.src = url;
+  setVkOtpBtn(false);
+  setVkLoginBtn('Жду проверку VK…', true);
+  startVkWebPoll();
+}
+
+function showVkNeedCode(res) {
+  vkWebFlowId = String((res && res.flowId) || vkWebFlowId || '');
+  vkWebStage = 'need_code';
+  vkValidationSid = String((res && res.validationSid) || '');
+  hideVkCaptcha();
+  const method = String((res && res.validationMethod) || '').toLowerCase();
+  vkWebMethod = method;
+  vkWebCanSkipPassword = !!(res && res.canSkipPassword);
+  setVkOtpBtn(false);
+  const box = $('vk2faBox');
+  const waitingMax = method === 'max_messenger';
+  if (box) box.hidden = waitingMax;
+  if (waitingMax) {
+    stopVkWebPoll();
+    vkWebPollStartedAt = Date.now();
+    setVkLoginBtn('Жду подтверждение MAX…', true);
+    setVkLoginState(
+      (res && res.error) || 'Подтверди вход в MAX — ждём подтверждения, вход продолжится сам.',
+      false
+    );
+    startVkWebPoll();
+    return;
+  }
+  const where =
+    method === 'sms'
+      ? ' из SMS'
+      : method === 'email'
+        ? ' из письма'
+        : method === 'push'
+          ? ' из приложения VK'
+          : method === 'max_code' || method === 'max_messenger'
+            ? ' из MAX'
+            : method === 'official_messenger'
+              ? ' из официального мессенджера VK'
+              : method === 'codegen'
+                ? ' из приложения VK (код-генератор)'
+                : method === 'reserve_code'
+                  ? ' резервный'
+                  : method === 'telegram' || method === 'viber' || method === 'whatsapp'
+                    ? ` из ${method}`
+                    : method === 'callreset' || method === 'call_in'
+                      ? ' звонком'
+                      : method
+                        ? ` (${method})`
+                        : ' из SMS, MAX или приложения VK';
+  const hint = $('vk2faHint');
+  const codeHint = String((res && res.codeHint) || '').trim();
+  if (hint) {
+    hint.textContent =
+      'Код подтверждения VK' + where + (codeHint ? ` · ${codeHint}` : '');
+  }
+  setVkLoginBtn('Подтвердить код', false);
+  setVkLoginState(
+    (res && res.error) || 'VK отправил код подтверждения — введи его и нажми «Подтвердить код».',
+    false
+  );
+  const input = $('vk2faInput');
+  if (input) {
+    input.focus();
+    if (input.select) input.select();
+  }
+}
+
+async function pollVkWebStatus() {
+  const waitingMax = vkWebStage === 'need_code' && vkWebMethod === 'max_messenger';
+  if (vkWebPollBusy || !vkWebFlowId || (vkWebStage !== 'captcha' && !waitingMax)) return;
+  if (Date.now() - vkWebPollStartedAt > 15 * 60 * 1000) {
+    stopVkWebPoll();
+    hideVkCaptcha();
+    if (waitingMax) {
+      vkWebStage = '';
+      setVkLoginBtn('Войти в VK', false);
+      setVkLoginState('Подтверждение в MAX не пришло — начни вход заново.');
+    } else {
+      vkWebStage = '';
+      setVkLoginBtn('Войти в VK', false);
+      setVkLoginState('Проверка VK не завершилась — нажми «Войти в VK» ещё раз.');
+    }
+    return;
+  }
+  vkWebPollBusy = true;
+  let res = null;
+  try {
+    res = await api.vkWebLoginContinue({ flowId: vkWebFlowId });
+  } catch {
+    res = null;
+  }
+  vkWebPollBusy = false;
+  const stillWaitingMax = vkWebStage === 'need_code' && vkWebMethod === 'max_messenger';
+  if (!vkWebFlowId || (vkWebStage !== 'captcha' && !stillWaitingMax)) return;
+  if (!res) return;
+  if (vkWebStage === 'captcha') {
+    if (res.needCaptcha && res.captchaUrl) {
+      const frame = $('vkCaptchaFrame');
+      const cur = frame ? frame.getAttribute('src') : '';
+      if (cur !== res.captchaUrl) {
+        if (frame) frame.src = res.captchaUrl;
+        if (res.error && $('vkCaptchaHint')) $('vkCaptchaHint').textContent = res.error;
+      }
+      return;
+    }
+    if (res.state === 'captcha_pending') return;
+  } else if (res.state === 'need_code' || res.needValidation) {
+    if (res.state === 'need_code') {
+      if (res.error && res.error !== 'Жду подтверждение входа в MAX…') {
+        setVkLoginState(res.error, false);
+      }
+      return;
+    }
+  }
+  stopVkWebPoll();
+  hideVkCaptcha();
+  vkWebStage = '';
+  vkWebMethod = '';
+  if (res.needValidation) {
+    showVkNeedCode(res);
+    return;
+  }
+  if (res.needPassword || res.state === 'need_password') {
+    vkWebStage = 'need_password';
+    vkWebCanSkipPassword = !!res.canSkipPassword;
+    setVkOtpBtn(!vkWebCanSkipPassword);
+    await completeVkWebLogin({});
+    return;
+  }
+  setVkLoginBtn('Войти в VK', false);
+  if (res.state === 'expired' || res.state === 'error') {
+    vkWebFlowId = '';
+    setVkLoginState(res.error || 'Сессия входа истекла — начни заново.');
+  } else {
+    setVkLoginState(res.error || 'VK не завершил вход');
+    if (!res.needPassword) vkWebFlowId = '';
+  }
+}
+
+async function completeVkWebLogin({ code = '' } = {}) {
+  if (vkLoginBusy) return;
+  if (!vkWebFlowId) {
+    setVkLoginBtn('Войти в VK', false);
+    setVkLoginState('Сессия входа истекла — начни заново.');
+    return;
+  }
+  const password = $('vkPassInput').value;
+  if (vkWebStage !== 'need_code' && !vkWebCanSkipPassword && !password) {
+    vkWebStage = 'need_password';
+    setVkLoginBtn('Войти в VK', false);
+    setVkOtpBtn(true);
+    setVkLoginState('Введи пароль VK и нажми «Войти в VK» — или войди по коду из SMS / MAX.');
+    return;
+  }
+  vkLoginBusy = true;
+  setVkLoginBtn('Проверяю VK…', true);
+  setVkLoginState('Проверяю вход VK…', false);
+  try {
+    // After OTP/MAX VK marks the login can_skip_password; don't send the
+    // typed password back and spend VK's password-attempt quota.
+    const res = await api.vkWebLoginComplete({
+      flowId: vkWebFlowId,
+      password: vkWebCanSkipPassword ? '' : password,
+      code,
+    });
+    await handleVkWebCompleteResult(res);
+  } catch (e) {
+    setVkLoginBtn(vkWebStage === 'need_code' ? 'Подтвердить код' : 'Войти в VK', false);
+    setVkLoginState('VK: ' + ((e && e.message) || 'ошибка входа'));
+  } finally {
+    vkLoginBusy = false;
+  }
+}
+
+async function handleVkWebCompleteResult(res) {
+  if (!res || typeof res !== 'object') {
+    setVkLoginBtn('Войти в VK', false);
+    setVkLoginState('VK не ответил');
+    return;
+  }
+  const cookies = res.cookies || {};
+  if (res.ok && cookies.p && (cookies.remixsid || cookies.remixsid6)) {
+    $('vkPassInput').value = '';
+    $('vk2faInput').value = '';
+    resetVkLoginChallenge();
+    setVkLoginState('');
+    state.config.vkToken = '';
+    state.config.vkTokenKind = '';
+    state.config.vkExpiresAt = 0;
+    state.config.vkP = String(cookies.p);
+    state.config.vkRemixsid = String(cookies.remixsid || cookies.remixsid6);
+    state.config.vkRemixsid6 = String(cookies.remixsid6 || '');
+    state.config.vkRemixnsid = String(cookies.remixnsid || '');
+    state.config.vkUid = String(res.userId || '');
+    state.config.vkName = String(res.name || '');
+    syncVkApiCookies();
+    persist();
+    toast(`VK подключён${res.name ? ': ' + res.name : ''}`);
+    renderVkUI();
+    await runVkImport();
+    return;
+  }
+  if (res.needValidation) {
+    showVkNeedCode(res);
+    return;
+  }
+  if (res.needCaptcha && res.captchaUrl) {
+    showVkCaptcha(res.captchaUrl, res.error || '');
+    return;
+  }
+  if (res.state === 'expired') {
+    resetVkLoginChallenge();
+    setVkLoginState(res.error || 'Сессия входа истекла — начни заново.');
+    return;
+  }
+  if (res.needPassword) {
+    vkWebStage = 'need_password';
+    vkWebCanSkipPassword = !!res.canSkipPassword;
+    setVkLoginBtn('Войти в VK', false);
+    setVkOtpBtn(!vkWebCanSkipPassword);
+    setVkLoginState(res.error || 'Введи пароль VK.');
+    if (!vkWebCanSkipPassword) $('vkPassInput').focus();
+    return;
+  }
+  if (vkPasswordLocked(res)) {
+    // Keep the flow alive: VK blocks password attempts but still allows the
+    // confirmation-code path on the same login flow.
+    const pass = $('vkPassInput');
+    if (pass) pass.value = '';
+    vkWebStage = 'need_password';
+    setVkLoginBtn('Войти в VK', false);
+    setVkOtpBtn(true);
+    setVkLoginState(
+      res.error ||
+        'VK временно заблокировал вход по паролю для этого аккаунта. Нажми «Войти по коду из SMS / MAX».'
+    );
+    return;
+  }
+  if (res.errorType === 'captcha_loop') {
+    resetVkLoginChallenge();
+    setVkLoginState(res.error || 'VK несколько раз подряд требует проверку робота — попробуй позже.');
+    return;
+  }
+  setVkLoginBtn(vkWebStage === 'need_code' ? 'Подтвердить код' : 'Войти в VK', false);
+  setVkLoginState(res.error || 'VK не завершил вход');
+}
+
+function vkPasswordLocked(res) {
+  if (!res || typeof res !== 'object') return false;
+  const type = String(res.errorType || '').toLowerCase();
+  return (
+    type.includes('password_bruteforce') ||
+    type === 'flood' ||
+    res.code === 9 ||
+    res.code === 6 ||
+    /слишком много попыток входа/i.test(String(res.error || ''))
+  );
+}
+
+async function submitVkLogin() {
+  if (vkLoginBusy) return;
+  const login = $('vkLoginInput').value.trim();
+  const password = $('vkPassInput').value;
+  const code = $('vk2faBox') && !$('vk2faBox').hidden ? $('vk2faInput').value.trim() : '';
+
+  // Existing flow: OTP retry, password retry, or smart captcha in progress.
+  if (vkWebFlowId) {
+    if (vkWebStage === 'captcha') return;
+    if (vkWebStage === 'need_code') {
+      if (!code) {
+        setVkLoginState('Введи код подтверждения VK.');
+        $('vk2faInput').focus();
+        return;
+      }
+      await completeVkWebLogin({ code });
+      return;
+    }
+    if (vkWebStage === 'need_password') {
+      if (!password && !vkWebCanSkipPassword) {
+        setVkLoginState('Введи пароль VK.');
+        $('vkPassInput').focus();
+        return;
+      }
+      await completeVkWebLogin({});
+      return;
+    }
+  }
+
+  if (!login) {
+    setVkLoginState('Введи логин VK (телефон или email).');
+    $('vkLoginInput').focus();
+    return;
+  }
+  resetVkLoginChallenge();
+  vkLoginBusy = true;
+  setVkLoginBtn('Вхожу в VK…', true);
+  setVkLoginState('Открываю вход VK…', false);
+  let handoff = false;
+  try {
+    const res = await api.vkWebLoginStart({ login });
+    if (!res || typeof res !== 'object') throw new Error('VK не ответил');
+    if (res.flowId) vkWebFlowId = String(res.flowId);
+    if (res.needCaptcha && res.captchaUrl) {
+      showVkCaptcha(res.captchaUrl, res.error || '');
+      return;
+    }
+    if (res.needValidation) {
+      showVkNeedCode(res);
+      return;
+    }
+    if (res.needPassword) {
+      vkWebStage = 'need_password';
+      vkWebCanSkipPassword = !!res.canSkipPassword;
+      setVkOtpBtn(!vkWebCanSkipPassword);
+      vkLoginBusy = false;
+      handoff = true;
+      await completeVkWebLogin({});
+      return;
+    }
+    vkWebFlowId = '';
+    if (vkPasswordLocked(res)) {
+      const pass = $('vkPassInput');
+      if (pass) pass.value = '';
+    }
+    setVkLoginBtn('Войти в VK', false);
+    setVkLoginState(res.error || 'VK не завершил вход');
+  } catch (e) {
+    vkWebFlowId = '';
+    setVkLoginBtn('Войти в VK', false);
+    setVkLoginState('VK: ' + ((e && e.message) || 'ошибка входа'));
+  } finally {
+    if (!handoff) vkLoginBusy = false;
+  }
+}
+
+async function submitVkWebOtp() {
+  if (vkLoginBusy) return;
+  if (!vkWebFlowId) {
+    setVkOtpBtn(false);
+    setVkLoginState('Сессия входа истекла — нажми «Войти в VK» ещё раз.');
+    return;
+  }
+  const btn = $('vkOtpBtn');
+  vkLoginBusy = true;
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Отправляю код…';
+  }
+  setVkLoginState('Прошу VK прислать код подтверждения…', false);
+  try {
+    const res = await api.vkWebLoginOtp({ flowId: vkWebFlowId });
+    if (res && res.needCaptcha && res.captchaUrl) {
+      showVkCaptcha(res.captchaUrl, res.error || '');
+      return;
+    }
+    if (res && res.needValidation) {
+      showVkNeedCode(res);
+      return;
+    }
+    if (res && res.state === 'expired') {
+      resetVkLoginChallenge();
+      setVkLoginState(res.error || 'Сессия входа истекла — начни заново.');
+      return;
+    }
+    if (res && res.needPassword && res.canSkipPassword) {
+      vkWebStage = 'need_password';
+      vkWebCanSkipPassword = true;
+      vkLoginBusy = false;
+      await completeVkWebLogin({});
+      return;
+    }
+    setVkLoginState((res && res.error) || 'VK не отправил код подтверждения');
+  } catch (e) {
+    setVkLoginState('VK: ' + ((e && e.message) || 'ошибка отправки кода'));
+  } finally {
+    vkLoginBusy = false;
+    if (btn) {
+      btn.disabled = false;
+      btn.textContent = 'Войти по коду из SMS / MAX';
+    }
+  }
+}
+
+async function applyVkAccessToken() {
+  if (vkLoginBusy) return;
+  const input = $('vkAccessTokenInput');
+  const token = input.value.trim().replace(/^["']|["']$/g, '');
+  if (!token || token.length < 20 || /\s/.test(token)) {
+    setVkLoginState('Вставь access_token веб-клиента vk.com одной строкой.');
+    return;
+  }
+  vkLoginBusy = true;
+  $('vkTokenApplyBtn').disabled = true;
+  setVkLoginState('Проверяю токен VK…', false);
+  const before = {
+    token: state.config.vkToken,
+    kind: state.config.vkTokenKind,
+    expiresAt: state.config.vkExpiresAt,
+    uid: state.config.vkUid,
+    name: state.config.vkName,
+  };
+  try {
+    state.config.vkToken = token;
+    state.config.vkTokenKind = 'web';
+    state.config.vkExpiresAt = 0;
+    state.config.vkP = '';
+    state.config.vkRemixsid = '';
+    state.config.vkRemixsid6 = '';
+    state.config.vkRemixnsid = '';
+    syncVkApiCookies();
+    const users = await api.vkCall(token, 'users.get', { fields: 'photo_100' });
+    const user = Array.isArray(users) ? users[0] : users;
+    if (!user || !user.id) throw new Error('VK не вернул профиль');
+    const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || `id${user.id}`;
+    state.config.vkUid = String(user.id);
+    state.config.vkName = name;
+    syncVkApiCookies();
+    persist();
+    input.value = '';
+    setVkLoginState('');
+    toast(`VK подключён: ${name}`);
+    renderVkUI();
+    await runVkImport();
+  } catch (e) {
+    state.config.vkToken = before.token;
+    state.config.vkTokenKind = before.kind;
+    state.config.vkExpiresAt = before.expiresAt;
+    state.config.vkUid = before.uid;
+    state.config.vkName = before.name;
+    syncVkApiCookies();
+    persist();
+    setVkLoginState('VK не принял токен: ' + ((e && e.message) || 'ошибка'));
+  } finally {
+    vkLoginBusy = false;
+    $('vkTokenApplyBtn').disabled = false;
   }
 }
 
@@ -5040,25 +5854,31 @@ function vkTokenAlive() {
 }
 
 function renderVkUI() {
-  const logged = vkHasCookies() || !!state.config.vkToken;
+  const hasCookies = vkHasCookies();
+  const logged = hasCookies || !!state.config.vkToken;
   const alive = vkTokenAlive();
   const expired = logged && !alive;
+  const how = hasCookies
+    ? ' · cookies → web_token через прокси'
+    : logged
+      ? state.config.vkTokenKind === 'web'
+        ? ' · access_token VK'
+        : ' · токен VK'
+      : '';
   $('vkStatus').textContent = logged
-    ? `Подключён${state.config.vkName ? ': ' + state.config.vkName : ''}${vkHasCookies() ? ' · cookies → web_token через прокси' : ''}${expired ? ' · токен истёк, войди заново' : ''}`
+    ? `Подключён${state.config.vkName ? ': ' + state.config.vkName : ''}${how}${expired ? ' · токен истёк, войди заново' : ''}`
     : 'Не подключён';
   $('vkStatus').className = 'status' + (logged && alive ? ' ok' : expired ? ' err' : '');
-  $('vkLoginLink').textContent = logged ? 'Войти заново (старый способ)' : 'Войти через VK (старый способ)';
+  const loginBox = $('vkLoginBox');
+  const showLogin = !(logged && alive);
+  if (loginBox) loginBox.hidden = !showLogin;
   $('vkImportBtn').hidden = !logged;
   $('vkLogoutBtn').hidden = !logged;
   $('vkCodeBox').hidden = logged && alive;
 }
 
 async function applyVkCookies() {
-  const c = Vk.normalizeVkCookies(
-    $('vkPInput').value,
-    $('vkRemixsidInput').value,
-    $('vkRemixnsidInput') ? $('vkRemixnsidInput').value : ''
-  );
+  const c = Vk.normalizeVkCookies($('vkPInput').value, $('vkRemixsidInput').value, '');
   if (!c.p || !c.remixsid) {
     $('vkStatus').textContent = 'Нужны обе cookie: p и remixsid. Скопируй значения из Chrome и вставь в оба поля.';
     $('vkStatus').className = 'status err';
@@ -5074,8 +5894,10 @@ async function applyVkCookies() {
     const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || `id${user.id}`;
     state.config.vkP = c.p;
     state.config.vkRemixsid = c.remixsid;
-    state.config.vkRemixnsid = c.remixnsid || '';
+    state.config.vkRemixsid6 = '';
+    state.config.vkRemixnsid = '';
     state.config.vkToken = '';
+    state.config.vkTokenKind = '';
     state.config.vkExpiresAt = 0;
     state.config.vkUid = String(user.id);
     state.config.vkName = name;
@@ -5083,7 +5905,6 @@ async function applyVkCookies() {
     persist();
     $('vkPInput').value = '';
     $('vkRemixsidInput').value = '';
-    if ($('vkRemixnsidInput')) $('vkRemixnsidInput').value = '';
     toast(`VK подключён: ${name}`);
     renderVkUI();
     await runVkImport();
@@ -5100,57 +5921,13 @@ async function applyVkCookies() {
   }
 }
 
-async function applyVkToken() {
-  const parsed = Vk.parseVkTokenInput($('vkTokenInput').value);
-  if (!parsed) {
-    $('vkStatus').textContent = 'Не похоже ни на адрес с access_token, ни на токен';
-    $('vkStatus').className = 'status err';
-    return;
-  }
-  $('vkTokenApplyBtn').disabled = true;
-  $('vkStatus').textContent = 'Проверяю токен…';
-  $('vkStatus').className = 'status';
-  try {
-    state.config.vkP = '';
-    state.config.vkRemixsid = '';
-    state.config.vkRemixnsid = '';
-    syncVkApiCookies();
-    const users = await api.vkCall(parsed.token, 'users.get', { fields: 'photo_100' });
-    const user = Array.isArray(users) ? users[0] : users;
-    if (!user || !user.id) throw new Error('VK не вернул профиль');
-    const name = [user.first_name, user.last_name].filter(Boolean).join(' ') || `id${user.id}`;
-    state.config.vkToken = parsed.token;
-    state.config.vkUid = String(user.id || parsed.userId || '');
-    state.config.vkName = name;
-    state.config.vkExpiresAt = parsed.expiresIn ? Date.now() + parsed.expiresIn * 1000 : 0;
-    persist();
-    $('vkTokenInput').value = '';
-    toast(`VK подключён: ${name}`);
-    renderVkUI();
-    await runVkImport();
-  } catch (e) {
-    const hint =
-      e.code === 5 || /invalid access_token/i.test(e.message)
-        ? ' Токен привязан к IP и не подошёл. Используй cookies p и remixsid выше — прокси сам получит web_token.'
-        : '';
-    $('vkStatus').textContent = 'Токен не подошёл: ' + e.message + hint;
-    $('vkStatus').className = 'status err';
-  } finally {
-    $('vkTokenApplyBtn').disabled = false;
-  }
-}
-
 async function runVkImport() {
   if (vkRunning) return;
   syncVkApiCookies();
   const hasCookies = vkHasCookies();
-  let token = state.config.vkToken || '';
+  const token = state.config.vkToken || '';
   if (!hasCookies && !token) {
-    const parsed = Vk.parseVkTokenInput($('vkTokenInput').value);
-    if (parsed) token = parsed.token;
-  }
-  if (!hasCookies && !token) {
-    $('vkStatus').textContent = 'Вставь cookies p и remixsid и нажми «Подключить»';
+    $('vkStatus').textContent = 'Войди в VK по QR-коду — импорт запустится сам.';
     $('vkStatus').className = 'status err';
     return;
   }
@@ -5165,8 +5942,8 @@ async function runVkImport() {
     const result = await Vk.importVk(api, token || 'web-cookies', vkLog);
     Store.mergeImport(state, result);
     if (result.profile) {
-      state.config.vkUid = state.config.vkUid || String(result.profile.id);
-      state.config.vkName = state.config.vkName || result.profile.name || '';
+      state.config.vkUid = String(result.profile.id || state.config.vkUid || '');
+      state.config.vkName = result.profile.name || state.config.vkName || '';
     }
     persist();
     toast('Импорт VK завершён');
@@ -5177,19 +5954,35 @@ async function runVkImport() {
     if (queue.kind !== 'wave') buildWavePreview();
   } catch (e) {
     vkLog('ОШИБКА: ' + e.message);
-    if (e.code === 5 || e.code === 6) {
+    if (e.code === 5) {
       if (hasCookies) {
+        state.config.vkP = '';
+        state.config.vkRemixsid = '';
+        state.config.vkRemixsid6 = '';
+        state.config.vkRemixnsid = '';
+        syncVkApiCookies();
+        persist();
+        renderVkUI();
         $('vkStatus').textContent =
-          'VK отклонил сессию: ' + e.message + '. Открой vk.com в Chrome, скопируй свежие cookies p и remixsid и вставь заново.';
+          'VK отклонил сессию: ' + e.message + '. Войди в VK заново по QR-коду.';
         $('vkStatus').className = 'status err';
       } else {
         state.config.vkToken = '';
+        state.config.vkTokenKind = '';
         state.config.vkExpiresAt = 0;
         persist();
         renderVkUI();
         $('vkStatus').textContent = 'Токен отклонён VK — войди заново';
         $('vkStatus').className = 'status err';
       }
+    } else if (e.code === 6) {
+      $('vkStatus').textContent =
+        'VK ограничил частоту запросов (код 6). Токен сохранён — подожди минуту и нажми «Импортировать заново».';
+      $('vkStatus').className = 'status err';
+    } else if (e.code === 15 || e.code === 1051) {
+      $('vkStatus').textContent =
+        'VK не дал доступ к музыке (код ' + e.code + '): ' + e.message + '. Войди через QR-код VK заново.';
+      $('vkStatus').className = 'status err';
     } else {
       $('vkStatus').textContent = 'Ошибка импорта: ' + e.message;
       $('vkStatus').className = 'status err';
@@ -5202,17 +5995,30 @@ async function runVkImport() {
 
 function vkLogout() {
   state.config.vkToken = '';
+  state.config.vkTokenKind = '';
   state.config.vkP = '';
   state.config.vkRemixsid = '';
+  state.config.vkRemixsid6 = '';
   state.config.vkRemixnsid = '';
   state.config.vkUid = '';
   state.config.vkName = '';
   state.config.vkExpiresAt = 0;
+  try {
+    localStorage.removeItem('vkmu_vkid_pkce_v1');
+  } catch {
+    // ignore storage errors
+  }
   syncVkApiCookies();
   persist();
   $('vkLog').hidden = true;
   $('vkLog').textContent = '';
-  $('vkTokenInput').value = '';
+  $('vkLoginInput').value = '';
+  $('vkPassInput').value = '';
+  $('vkAccessTokenInput').value = '';
+  $('vkPInput').value = '';
+  $('vkRemixsidInput').value = '';
+  resetVkLoginChallenge();
+  setVkLoginState('');
   renderVkUI();
 }
 
@@ -6348,6 +7154,8 @@ function wireEvents() {
       runSpImport();
     });
   }
+  const proxyToggle = $('proxyEnabled');
+  if (proxyToggle) proxyToggle.addEventListener('change', () => setProxyMode(proxyToggle.checked));
   $('proxySave').addEventListener('click', saveProxy);
   const proxyTestBtn = $('proxyTest');
   if (proxyTestBtn) proxyTestBtn.addEventListener('click', runProxyTest);
@@ -6369,8 +7177,29 @@ function wireEvents() {
   $('ymCancelBtn').addEventListener('click', cancelYmLogin);
   $('ymImportBtn').addEventListener('click', runYmImport);
   $('ymLogoutBtn').addEventListener('click', ymLogout);
+  $('vkTokenApplyBtn').addEventListener('click', applyVkAccessToken);
+  $('vkAccessTokenInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      applyVkAccessToken();
+    }
+  });
+  $('vkQrStartBtn').addEventListener('click', startVkQrLogin);
+  $('vkQrRefreshBtn').addEventListener('click', startVkQrLogin);
+  $('vkQrCancelBtn').addEventListener('click', cancelVkQr);
+  $('vkLoginBtn').addEventListener('click', submitVkLogin);
+  $('vkOtpBtn').addEventListener('click', submitVkWebOtp);
+  for (const id of ['vkLoginInput', 'vkPassInput', 'vk2faInput']) {
+    const input = $(id);
+    if (!input) continue;
+    input.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        submitVkLogin();
+      }
+    });
+  }
   $('vkCookieApplyBtn').addEventListener('click', applyVkCookies);
-  $('vkTokenApplyBtn').addEventListener('click', applyVkToken);
   $('vkImportBtn').addEventListener('click', runVkImport);
   $('vkLogoutBtn').addEventListener('click', vkLogout);
   const accountLoginBtn = $('accountLoginBtn');
@@ -6425,7 +7254,7 @@ function wireEvents() {
       // has not settled promptly, start a fresh resolve for the same track.
       nudgePendingResolveOnVisible();
       syncPlayBtn();
-      if (api.probeStale(60000)) {
+      if (proxyEnabled() && api.probeStale(60000)) {
         api
           .health()
           .then(() => {
@@ -6434,6 +7263,7 @@ function wireEvents() {
           })
           .catch(() => {});
       }
+      if (vkQrFlowId && !vkQrPollBusy) scheduleVkQrPoll(0);
       if (accountHasSession()) runAccountSync({ silent: true }).catch(() => {});
     } else {
       if (activeResolveWatchdog) activeResolveWatchdog.pause();
@@ -6443,7 +7273,8 @@ function wireEvents() {
     }
   });
   window.addEventListener('online', () => {
-    if (api.probeStale(30000)) {
+    if (!proxyEnabled()) setNet(null);
+    else if (api.probeStale(30000)) {
       api
         .health()
         .then(() => {
@@ -6465,8 +7296,13 @@ function init() {
   });
   $('versionLabel').textContent = `VK Music Uncensored PWA v${APP_VERSION} · поиск SoundCloud + YouTube, воспроизведение как в Windows-приложении`;
   $('proxyInput').value = state.config.proxy || '';
-  $('searchHint').textContent = searchHintText();
-  $('vkLoginLink').href = Vk.vkAuthUrl();
+  applyProxyModeUI();
+  if (state.config.vkTokenKind === 'vkid') {
+    state.config.vkToken = '';
+    state.config.vkTokenKind = '';
+    state.config.vkExpiresAt = 0;
+    persist();
+  }
   syncVkApiCookies();
   renderVkUI();
   renderYmUI();
@@ -6487,13 +7323,15 @@ function init() {
   // Let the first search/play request use the radio before the fleet sweep
   // starts; health() has already picked a reachable origin. Mobile links wait
   // longer so the startup health answer is not competing with a 24-host sweep.
-  api.startProxyWatch({ onUpdate: onProxyProbe, initialDelayMs: IS_MOBILE ? 9000 : 3500 });
+  if (proxyEnabled()) {
+    api.startProxyWatch({ onUpdate: onProxyProbe, initialDelayMs: IS_MOBILE ? 9000 : 3500 });
+  }
   renderAccountUI();
   initAccountSync();
   initSpotifySettings();
   buildWavePreview();
   setWaveFiltersOpen(waveActiveFilterCount() > 0);
-  if (vkHasCookies() && !state.playlists.some((p) => p && p.source === 'vk')) {
+  if ((vkHasCookies() || (state.config.vkToken && vkTokenAlive())) && !state.playlists.some((p) => p && p.source === 'vk')) {
     setTimeout(() => runVkImport(), 800);
   }
 

@@ -17,6 +17,7 @@ const DEFAULTS = {
   history: [], // { id, playedAt, track } newest first; drives Home "continue / recent"
   config: {
     proxy: '',
+    proxyEnabled: true, // device-local: false = music traffic direct via phone VPN
     volume: 1,
     repeat: 'off', // off | all | one
     shuffle: false,
@@ -34,8 +35,10 @@ const DEFAULTS = {
     yandexUid: '',
     yandexName: '',
     vkToken: '',
+    vkTokenKind: '',
     vkP: '',
     vkRemixsid: '',
+    vkRemixsid6: '',
     vkRemixnsid: '',
     vkUid: '',
     vkName: '',
@@ -121,6 +124,7 @@ export function loadState() {
         ...(parsed.config || {}),
         repeat: normalizeRepeat(parsed.config && parsed.config.repeat),
         shuffle: !!(parsed.config && parsed.config.shuffle),
+        proxyEnabled: !(parsed.config && parsed.config.proxyEnabled === false),
         waveSources: Array.isArray(parsed.config && parsed.config.waveSources)
           ? parsed.config.waveSources.filter((s) => typeof s === 'string')
           : [],

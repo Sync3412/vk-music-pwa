@@ -4,14 +4,14 @@
 // Strategy is network-first so a deploy is picked up on the next load instead
 // of being pinned behind a stale cache-first shell (that is how old app.js
 // versions kept running for days). The cache is the offline fallback.
-const CACHE = 'vkmu-pwa-v52';
+const CACHE = 'vkmu-pwa-v71';
 const PRECACHE = [
   './',
   './index.html',
-  './css/styles.css',
+  './css/styles.css?v=71',
   './js/account.js',
-  './js/app.js',
-  './js/api.js',
+  './js/app.js?v=71',
+  './js/api.js?v=71',
   './js/artists.js',
   './js/config.js',
   './js/device.js',
@@ -30,6 +30,8 @@ const PRECACHE = [
   './js/vk.js',
   './js/watchdog.js',
   './vendor/hls.min.js',
+  './vendor/qrcode.js',
+  './vendor/vkid-sdk.js',
   './manifest.webmanifest',
   './icons/icon-192.png',
   './icons/icon-512.png',
@@ -43,7 +45,10 @@ self.addEventListener('install', (event) => {
       .then((cache) =>
         Promise.all(
           PRECACHE.map((url) =>
-            fetch(new Request(url, { cache: 'reload' }))
+            // Conditional revalidation (ETag/304) reuses the HTTP cache for
+            // unchanged files instead of forcing ~1 MiB to re-download on
+            // every service-worker version bump.
+            fetch(new Request(url, { cache: 'no-cache' }))
               .then((res) => {
                 if (res && res.ok) return cache.put(url, res);
                 return null;
@@ -244,6 +249,49 @@ async function handleYtHlsSegment(request, url) {
   return rangeResponse(request, buf, headers);
 }
 
+async function networkFirstNavigation(event, request) {
+  const cache = await caches.open(CACHE);
+  const network = fetch(request, { cache: 'no-cache' })
+    .then((res) => {
+      if (res && res.ok) cache.put(request, res.clone()).catch(() => {});
+      return res;
+    })
+    .catch(() => null);
+  const timeout = new Promise((resolve) => setTimeout(() => resolve(null), 3000));
+  const fresh = await Promise.race([network, timeout]);
+  if (fresh) return fresh;
+  // Offline / high-latency fallback: the cached shell responds immediately
+  // while the network request keeps running in the background.
+  const hit =
+    (await cache.match(request)) ||
+    (await cache.match('./index.html')) ||
+    (await cache.match('./'));
+  if (hit) return hit;
+  const late = await network;
+  if (late) return late;
+  return new Response('offline', { status: 503, statusText: 'Offline' });
+}
+
+async function staleWhileRevalidate(event, request) {
+  const cache = await caches.open(CACHE);
+  const hit = await cache.match(request);
+  const network = fetch(request, { cache: 'no-cache' })
+    .then((res) => {
+      if (res && res.ok && res.status !== 206) cache.put(request, res.clone()).catch(() => {});
+      return res;
+    })
+    .catch(() => null);
+  if (hit) {
+    // Return cached subresource instantly; revalidate in the background so
+    // a deploy (which bumps CACHE and repopulates it) is still picked up.
+    event.waitUntil(network);
+    return hit;
+  }
+  const fresh = await network;
+  if (fresh) return fresh;
+  return new Response('offline', { status: 503, statusText: 'Offline' });
+}
+
 self.addEventListener('fetch', (event) => {
   const { request } = event;
   const url = new URL(request.url);
@@ -262,34 +310,13 @@ self.addEventListener('fetch', (event) => {
   if (url.pathname.includes('/api/')) return;
   if (request.headers.has('range')) return; // audio byte ranges bypass the cache
 
-  // Network first, cache as offline fallback. A 3.5s stall falls back to the
-  // cached shell while the network request keeps filling the cache.
-  event.respondWith(
-    (async () => {
-      const cache = await caches.open(CACHE);
-      const network = fetch(request, { cache: 'no-cache' })
-        .then((res) => {
-          if (res && res.ok) {
-            cache.put(request, res.clone()).catch(() => {});
-          }
-          return res;
-        })
-        .catch(() => null);
-
-      const timeout = new Promise((resolve) => setTimeout(() => resolve(null), 3500));
-      const fresh = await Promise.race([network, timeout]);
-      if (fresh) return fresh;
-
-      const hit = await cache.match(request);
-      if (hit) return hit;
-      // Navigation offline: serve the shell; other assets: wait for network.
-      if (request.mode === 'navigate') {
-        const shell = (await cache.match('./index.html')) || (await cache.match('./'));
-        if (shell) return shell;
-      }
-      const late = await network;
-      if (late) return late;
-      return new Response('offline', { status: 503, statusText: 'Offline' });
-    })()
-  );
+  // Navigations stay network-first so a deploy lands on the next load with a
+  // fast cached-shell fallback. Versioned static assets are stale-while-
+  // revalidated: instant cache hit, one conditional ETag revalidation in the
+  // background, and the CACHE bump on deploy replaces them wholesale.
+  if (request.mode === 'navigate') {
+    event.respondWith(networkFirstNavigation(event, request));
+    return;
+  }
+  event.respondWith(staleWhileRevalidate(event, request));
 });

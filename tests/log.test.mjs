@@ -21,6 +21,7 @@ const {
 
 // scrubSecrets masks token/cookie values
 assert.equal(scrubSecrets('x?access_token=abc123&p=secret&remixsid=zzz'), 'x?access_token=[redacted]&p=[redacted]&remixsid=[redacted]');
+assert.equal(scrubSecrets('remixsid6=zzz6&vkRemixsid6=qqq'), 'remixsid6=[redacted]&vkRemixsid6=[redacted]');
 assert.equal(scrubSecrets('authorization: Bearer xyz'), 'authorization: [redacted]');
 assert.equal(scrubSecrets('plain text stays'), 'plain text stays');
 

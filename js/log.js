@@ -87,7 +87,7 @@ export function scrubSecrets(text) {
   return String(text ?? '')
     .replace(/\bauthorization\s*[=:]\s*["']?(?:(?:bearer|basic)\s+)?(?!\[redacted\])[^\s"',;]+/gi, 'authorization: [redacted]')
     .replace(
-      /(\b(?:access_token|refresh_token|token|remixsid|remixnsid|vkP|vkRemixsid|vkToken|vk_token|x-ym-token)\s*[=:]\s*["']?)(?!\[redacted\])([^&\s;,"']+)/gi,
+      /(\b(?:access_token|refresh_token|token|remixsid6|remixsid|remixnsid|vkP|vkRemixsid6|vkRemixsid|vkToken|vk_token|x-ym-token)\s*[=:]\s*["']?)(?!\[redacted\])([^&\s;,"']+)/gi,
       '$1[redacted]'
     )
     .replace(/(^|[?&;\s])(p=)(?!\[redacted\])([^&\s;"']+)/g, '$1$2[redacted]');

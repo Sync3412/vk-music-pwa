@@ -316,7 +316,13 @@ export class Api {
   constructor(getConfiguredProxy, onLog = null) {
     this.getConfiguredProxy = getConfiguredProxy;
     this.onLog = typeof onLog === 'function' ? onLog : null;
+    // Direct mode: search and playback run from the listener's own network
+    // (phone VPN) instead of the relay fleet. Metadata import and cloud
+    // account routes still use the configured server origin via _serverRequest.
+    this.direct = false;
     this.vkCookies = null;
+    this.vkIdToken = null;
+    this.vkTokenProfile = '';
     this.activeBase = '';
     this._pendingHealth = null;
     this.proxyStats = loadProxyStats();
@@ -347,8 +353,60 @@ export class Api {
     }
   }
 
+  /** Switch between the relay fleet and direct client-side music traffic. */
+  setDirectMode(enabled) {
+    const next = !!enabled;
+    if (this.direct === next) return;
+    this.direct = next;
+    this.activeBase = '';
+    this._pendingHealth = null;
+    this.stopProxyWatch();
+  }
+
+  isDirect() {
+    return this.direct === true;
+  }
+
+  _directError(message = 'Прокси выключен — напрямую') {
+    const err = new Error(message);
+    err.code = 'direct';
+    return err;
+  }
+
+  _emptyProbeSummary() {
+    return {
+      tested: 0,
+      alive: 0,
+      aliveHealth: 0,
+      best: '',
+      deepTested: 0,
+      deepOk: 0,
+      ms: 0,
+      at: Date.now(),
+      results: [],
+    };
+  }
+
+  // Metadata/import/auth endpoints still belong on the configured server even
+  // when music traffic runs directly from the listener's network (direct mode).
+  _serverRequest(path, options = {}) {
+    return this.request(path, { ...options, force: true });
+  }
+
   setVkCookies(cookies) {
-    this.vkCookies = cookies && cookies.p && cookies.remixsid ? { ...cookies } : null;
+    this.vkCookies =
+      cookies && cookies.p && (cookies.remixsid || cookies.remixsid6) ? { ...cookies } : null;
+  }
+
+  setVkIdToken(token) {
+    const s = String(token || '').trim();
+    this.vkIdToken = s || null;
+  }
+
+  // Pasted vk.com web tokens are bound to the web client (6287487), so route
+  // them through the legacy-first proxy prefix that keeps client_id=6287487.
+  setVkTokenProfile(profile) {
+    this.vkTokenProfile = profile === 'web' ? 'web' : '';
   }
 
   /**
@@ -415,20 +473,65 @@ export class Api {
     // Combined Worker/Pages deployments answer on the app's own origin. Put it
     // after the known proxies so a static host (GitHub Pages, asset Worker)
     // never wins a request race with a 404 HTML page.
+    const originBase = this.sameOriginProxyOrigin();
+    if (originBase) add(originBase);
+    // On path-mounted relays (e.g. the VPS serving both the PWA and /api) the
+    // relative fallback resolves to the same base already in the list. Skip it
+    // so a non-hedged POST is not replayed against the same server twice.
+    let relativeIsSame = false;
     if (
       typeof location !== 'undefined' &&
       location &&
-      /^https?:$/.test(location.protocol || '') &&
-      location.origin
+      location.origin &&
+      /^https?:$/.test(location.protocol || '')
     ) {
-      add(location.origin);
+      try {
+        const pageUrl = location.href || `${location.origin}/`;
+        const resolved = new URL('./api', pageUrl).href.replace(/\/+$/, '');
+        relativeIsSame = list.includes(resolved);
+      } catch {
+        // malformed location: fall back to the plain relative candidate
+      }
     }
-    add('./api');
+    if (!relativeIsSame) add('./api');
     return list;
   }
 
   configuredBase() {
     return String(this.getConfiguredProxy() || '').trim().replace(/\/+$/, '');
+  }
+
+  /**
+   * The page origin is only a proxy base when the deployment serves the relay
+   * routes at the root. When the proxy is mounted under a path (e.g. /api),
+   * the bare origin answers /yt/* and /health with the SPA HTML page.
+   */
+  sameOriginProxyOrigin() {
+    if (
+      typeof location === 'undefined' ||
+      !location ||
+      !/^https?:$/.test(location.protocol || '') ||
+      !location.origin
+    ) {
+      return '';
+    }
+    const configured = [];
+    try {
+      configured.push(this.getConfiguredProxy());
+    } catch {
+      // ignore missing config accessor
+    }
+    configured.push(PROXY_URL);
+    for (const candidate of configured) {
+      if (!candidate) continue;
+      try {
+        const parsed = new URL(String(candidate), location.href || location.origin);
+        if (parsed.origin === location.origin && parsed.pathname && parsed.pathname !== '/') return '';
+      } catch {
+        // ignore malformed config entries
+      }
+    }
+    return location.origin;
   }
 
   /**
@@ -504,16 +607,11 @@ export class Api {
     for (const url of PROXY_FLEET) add(url);
     add(PROXY_URL);
     // The PWA origin itself relays proxy routes when deployed with the worker
-    // script, so a carrier that blocks every dedicated proxy hostname can still
-    // reach the app's own origin for search, streams and health.
-    if (
-      typeof location !== 'undefined' &&
-      location &&
-      /^https?:$/.test(location.protocol || '') &&
-      location.origin
-    ) {
-      add(location.origin);
-    }
+    // script at the root, so a carrier that blocks every dedicated proxy
+    // hostname can still reach the app's own origin for search, streams and
+    // health. Path-mounted relays (e.g. /api) are already in the fleet above.
+    const originBase = this.sameOriginProxyOrigin();
+    if (originBase) add(originBase);
     return list;
   }
 
@@ -667,6 +765,7 @@ export class Api {
 
   /** Sorted fleet snapshot for Settings and diagnostics. */
   fleetStatus() {
+    if (this.direct) return [];
     const configured = this.configuredBase();
     return this.probeBases().map((base, index) => {
       const stat = this.proxyStats[base];
@@ -695,6 +794,7 @@ export class Api {
    * persists scores and updates activeBase so playback starts from the winner.
    */
   async probeFleet() {
+    if (this.direct) return this._emptyProbeSummary();
     if (this._probePromise) return this._probePromise;
     this._probePromise = this._probeFleetInner().finally(() => {
       this._probePromise = null;
@@ -707,19 +807,7 @@ export class Api {
     // family-diverse subset so a blocked pages.dev/workers.dev family cannot
     // turn one background probe into 100+ radio-waking timeouts.
     const bases = this.sweepBases();
-    if (!bases.length) {
-      return {
-        tested: 0,
-        alive: 0,
-        aliveHealth: 0,
-        best: '',
-        deepTested: 0,
-        deepOk: 0,
-        ms: 0,
-        at: Date.now(),
-        results: [],
-      };
-    }
+    if (!bases.length) return this._emptyProbeSummary();
     const startedAt = Date.now();
     const probeHealth = async (base, timeoutMs = this.probeTimeoutMs) => {
       const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
@@ -814,14 +902,19 @@ export class Api {
     const addDeep = (base) => {
       if (deepList.length < PROXY_DEEP_MAX && base && !deepList.includes(base)) deepList.push(base);
     };
-    for (const base of ranked) {
-      if (deepList.length >= PROXY_DEEP_TOP) break;
-      if (byBase.get(base)?.ok) addDeep(base);
-    }
-    if (deepList.length < PROXY_DEEP_TOP) {
+    // Single-origin deployment (e.g. the self-hosted /api relay): /health is
+    // enough for the background watch. Deep stream probes would only re-run
+    // two expensive upstream resolves against the one origin every interval.
+    if (bases.length > 1) {
       for (const base of ranked) {
-        if (deepList.length >= PROXY_DEEP_MAX) break;
-        addDeep(base);
+        if (deepList.length >= PROXY_DEEP_TOP) break;
+        if (byBase.get(base)?.ok) addDeep(base);
+      }
+      if (deepList.length < PROXY_DEEP_TOP) {
+        for (const base of ranked) {
+          if (deepList.length >= PROXY_DEEP_MAX) break;
+          addDeep(base);
+        }
       }
     }
 
@@ -957,12 +1050,14 @@ export class Api {
 
   /** True when the last sweep is older than maxAgeMs. */
   probeStale(maxAgeMs = 60000) {
+    if (this.direct) return false;
     return !this._lastProbeAt || Date.now() - this._lastProbeAt > maxAgeMs;
   }
 
   /** Auto-running background tester. Returns a stop function. */
   startProxyWatch({ intervalMs = PROXY_PROBE_INTERVAL_MS, onUpdate = null, initialDelayMs = 400 } = {}) {
     this.stopProxyWatch();
+    if (this.direct) return () => this.stopProxyWatch();
     const generation = (this._watchGen = (this._watchGen || 0) + 1);
     this._watchIntervalMs = Math.max(30000, Number(intervalMs) || PROXY_PROBE_INTERVAL_MS);
     this._watchOnUpdate = typeof onUpdate === 'function' ? onUpdate : null;
@@ -972,6 +1067,12 @@ export class Api {
       this._watchTimer = setTimeout(async () => {
         this._watchTimer = null;
         if (this._watchGen !== generation) return;
+        // Background tabs and suspended iOS pages should not wake the radio
+        // for a health sweep; resume on the next visible interval instead.
+        if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+          schedule(this._watchIntervalMs);
+          return;
+        }
         let summary = null;
         try {
           summary = await this.probeFleet();
@@ -1089,6 +1190,7 @@ export class Api {
   }
 
   async health() {
+    if (this.direct) return { ok: true, direct: true, ts: Date.now() };
     const timeoutMs =
       this.networkClass === 'fast'
         ? 4000
@@ -1110,8 +1212,18 @@ export class Api {
    */
   async request(
     path,
-    { method = 'GET', body, headers = {}, allowError = false, timeoutMs = 20000, hedge = true, attemptTimeoutMs = 0 } = {}
+    {
+      method = 'GET',
+      body,
+      headers = {},
+      allowError = false,
+      timeoutMs = 20000,
+      hedge = true,
+      attemptTimeoutMs = 0,
+      force = false,
+    } = {}
   ) {
+    if (this.direct && !force) throw this._directError();
     if (!this.activeBase && this._pendingHealth) {
       try {
         await this._pendingHealth;
@@ -1127,7 +1239,7 @@ export class Api {
     const route = String(path).split('?')[0];
     const canHedge = hedge && (method === 'GET' || method === 'HEAD') && raceBases.length > 1;
     const maxActive = canHedge ? Math.min(Math.max(1, Number(this.maxHedge) || PROXY_MAX_HEDGE), raceBases.length) : 1;
-    let attemptTimeout = raceBases.length > 1 ? Math.min(timeoutMs, 6000) : timeoutMs;
+    let attemptTimeout = canHedge ? Math.min(timeoutMs, 6000) : timeoutMs;
     if (attemptTimeoutMs > 0) attemptTimeout = Math.min(timeoutMs, attemptTimeoutMs);
     const globalTimeout = timeoutMs > 0 ? timeoutMs : 0;
     return new Promise((resolve, reject) => {
@@ -1292,23 +1404,28 @@ export class Api {
   }
 
   async scSearch(query, limit = 20) {
+    // SoundCloud API has no CORS for this origin; direct mode degrades to
+    // YouTube-only search instead of silently hitting the relay.
+    if (this.direct) return [];
     const data = await this.request(`/sc/search?q=${encodeURIComponent(query)}&limit=${limit}`);
     return normalizeScCollection(data.collection);
   }
 
   async scRelated(providerId, limit = 20) {
+    if (this.direct) return [];
     const data = await this.request(`/sc/related?id=${encodeURIComponent(providerId)}&limit=${limit}`);
     return normalizeScCollection(data.collection);
   }
 
   async scStream(providerId, { progressive = false } = {}) {
+    if (this.direct) throw this._directError('SoundCloud недоступен напрямую (нужен прокси)');
     const suffix = progressive ? '&progressive=1' : '';
     return this.request(`/sc/stream?id=${encodeURIComponent(providerId)}${suffix}`);
   }
 
   /** Track metadata from a Spotify link via the worker's /sp/track route. */
   async spotifyTrack(trackId) {
-    return this.request(`/sp/track?id=${encodeURIComponent(trackId)}`);
+    return this._serverRequest(`/sp/track?id=${encodeURIComponent(trackId)}`);
   }
 
   /**
@@ -1316,7 +1433,7 @@ export class Api {
    * (or spotify: URI) -> { kind, id, name, cover, total, items }.
    */
   async spotifyLink(url) {
-    return this.request(`/sp/link?url=${encodeURIComponent(String(url || '').trim())}`, {
+    return this._serverRequest(`/sp/link?url=${encodeURIComponent(String(url || '').trim())}`, {
       hedge: false,
       timeoutMs: 30000,
       attemptTimeoutMs: 20000,
@@ -1329,7 +1446,7 @@ export class Api {
     const rawLimit = Number(limit);
     const lim = Math.max(1, Math.min(343, Math.floor(Number.isFinite(rawLimit) ? rawLimit : 100)));
     const pid = String(id || '').trim().replace(/^spotify:playlist:/, '');
-    return this.request(`/sp/playlist?id=${encodeURIComponent(pid)}&offset=${off}&limit=${lim}`, {
+    return this._serverRequest(`/sp/playlist?id=${encodeURIComponent(pid)}&offset=${off}&limit=${lim}`, {
       hedge: false,
       timeoutMs: 25000,
       attemptTimeoutMs: 15000,
@@ -1338,6 +1455,7 @@ export class Api {
 
   async ytSearch(query, limit = 20) {
     const q = String(query || '').trim();
+    if (this.direct) return this.ytAltSearch(q, limit);
     const worker = this.request(`/yt/search?q=${encodeURIComponent(q)}&limit=${limit}`).then((data) => {
       const list = Array.isArray(data && data.collection) ? data.collection : [];
       if (!list.length) {
@@ -1473,6 +1591,7 @@ export class Api {
   }
 
   ytStream(videoId) {
+    if (this.direct) throw this._directError('YouTube-прокси выключен — напрямую');
     return {
       url: `${this.base()}/yt/stream?id=${encodeURIComponent(videoId)}`,
       protocol: 'http',
@@ -1487,6 +1606,7 @@ export class Api {
   ytStreamCandidates(videoId, limit = 3) {
     const id = String(videoId || '').trim();
     if (!/^[A-Za-z0-9_-]{11}$/.test(id)) throw new Error('некорректный YouTube id');
+    if (this.direct) return [];
     const bases = [];
     const add = (value) => {
       const base = String(value || '').trim().replace(/\/+$/, '');
@@ -1514,6 +1634,7 @@ export class Api {
   ytProxyHls(videoId) {
     const id = String(videoId || '').trim();
     if (!/^[A-Za-z0-9_-]{11}$/.test(id)) throw new Error('некорректный YouTube id');
+    if (this.direct) throw this._directError('YouTube-прокси выключен — напрямую');
     return {
       url: `${this.base()}/yt/hls.m3u8?id=${encodeURIComponent(id)}`,
       protocol: 'hls',
@@ -1532,6 +1653,7 @@ export class Api {
   ytProxyHlsCandidates(videoId) {
     const id = String(videoId || '').trim();
     if (!/^[A-Za-z0-9_-]{11}$/.test(id)) throw new Error('некорректный YouTube id');
+    if (this.direct) return [];
     const bases = [];
     const add = (value) => {
       const base = String(value || '').trim().replace(/\/+$/, '');
@@ -1770,13 +1892,13 @@ export class Api {
   }
 
   async ymDevice() {
-    return this.request('/ym/device', { method: 'POST', body: '' });
+    return this._serverRequest('/ym/device', { method: 'POST', body: '' });
   }
 
   async ymToken(deviceCode) {
     // OAuth returns {"error":"authorization_pending"} while the user has not
     // confirmed yet — that is a normal poll state, not a thrown failure.
-    return this.request('/ym/token', {
+    return this._serverRequest('/ym/token', {
       method: 'POST',
       body: { device_code: deviceCode },
       allowError: true,
@@ -1792,18 +1914,35 @@ export class Api {
     } else if (body !== undefined) {
       payload = body;
     }
-    const data = await this.request(`/ym/api${path}`, { method, headers, body: payload });
+    const data = await this._serverRequest(`/ym/api${path}`, { method, headers, body: payload });
     // Yandex wraps responses in { result: ... }; mirror desktop ymRequest().
     if (data && typeof data === 'object' && data.result !== undefined) return data.result;
     return data;
   }
 
+  async vkIdExchange(payload = {}) {
+    const data = await this._serverRequest('/vkid/exchange', {
+      method: 'POST',
+      body: {
+        code: String(payload.code || ''),
+        device_id: String(payload.device_id || ''),
+        state: String(payload.state || ''),
+        code_verifier: String(payload.code_verifier || ''),
+      },
+      allowError: true,
+      hedge: false,
+      timeoutMs: 30000,
+    });
+    return data && typeof data === 'object' ? data : { ok: false, error: 'пустой ответ VK ID' };
+  }
+
   async vkWebCall(cookies, method, params = {}, version = '5.282') {
-    const data = await this.request(`/vkweb/${encodeURIComponent(method)}`, {
+    const data = await this._serverRequest(`/vkweb/${encodeURIComponent(method)}`, {
       method: 'POST',
       body: {
         p: cookies.p,
-        remixsid: cookies.remixsid,
+        remixsid: cookies.remixsid || '',
+        remixsid6: cookies.remixsid6 || '',
         remixnsid: cookies.remixnsid || '',
         params,
         v: version,
@@ -1814,12 +1953,36 @@ export class Api {
 
   async vkCall(token, method, params = {}, version = '5.131') {
     if (this.vkCookies) return this.vkWebCall(this.vkCookies, method, params, '5.282');
-    return this._vk('vkkate', token, method, params, version);
+    if (this.vkIdToken) return this._vkId(method, params, version);
+    const prefix = this.vkTokenProfile === 'web' ? 'vklegacy' : 'vkkate';
+    return this._vk(prefix, token, method, params, version);
   }
 
   async vkLegacyCall(method, token, params = {}, version = '5.131') {
     if (this.vkCookies) return this.vkWebCall(this.vkCookies, method, params, '5.282');
+    if (this.vkIdToken) return this._vkId(method, params, version);
     return this._vk('vklegacy', token, method, params, version);
+  }
+
+  // VK ID access token: api.vk.com requires it in the Authorization header,
+  // never in the query string. Routed through the Worker /vkid/* endpoint.
+  async _vkId(method, params = {}, version = '5.131') {
+    const qs = new URLSearchParams();
+    qs.set('v', version);
+    qs.set('lang', 'ru');
+    for (const [k, v] of Object.entries(params)) {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    }
+    const data = await this._serverRequest(`/vkid/${encodeURIComponent(method)}?${qs.toString()}`, {
+      headers: { authorization: `Bearer ${this.vkIdToken}` },
+      hedge: false,
+    });
+    if (data && data.error) {
+      const err = new Error(`VK ${method}: ${data.error.error_msg || 'ошибка'}`);
+      err.code = data.error.error_code;
+      throw err;
+    }
+    return data ? data.response : null;
   }
 
   async _vk(prefix, token, method, params, version) {
@@ -1832,12 +1995,120 @@ export class Api {
     for (const [k, v] of Object.entries(params)) {
       if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
     }
-    const data = await this.request(`/${prefix}/${method}?${qs.toString()}`);
+    const data = await this._serverRequest(`/${prefix}/${method}?${qs.toString()}`);
     if (data && data.error) {
       const err = new Error(`VK ${method}: ${data.error.error_msg || 'ошибка'}`);
       err.code = data.error.error_code;
       throw err;
     }
     return data ? data.response : null;
+  }
+
+  /**
+   * Normal VK login: the server exchanges login/password (and 2FA code or
+   * captcha when VK asks) for an access token. Credentials stay in memory and
+   * are never persisted by the client.
+   */
+  async vkLogin({ login = '', password = '', code = '', validationSid = '', captchaSid = '', captchaKey = '' } = {}) {
+    const payload = {
+      login: String(login || ''),
+      password: String(password || ''),
+    };
+    if (code) payload.code = String(code);
+    if (validationSid) payload.validation_sid = String(validationSid);
+    if (captchaSid) payload.captcha_sid = String(captchaSid);
+    if (captchaKey) payload.captcha_key = String(captchaKey);
+    const data = await this._serverRequest('/vklogin/token', {
+      method: 'POST',
+      body: payload,
+      allowError: true,
+      hedge: false,
+      timeoutMs: 25000,
+    });
+    return data && typeof data === 'object' ? data : { ok: false, error: 'пустой ответ VK' };
+  }
+
+  // VK ID QR login: the server mints an anonymous QR (qr.vk.ru/ca?q=...),
+  // the app polls until the VK app confirms, then the server finishes the web
+  // session itself and returns p/remixsid like vkWebLoginComplete.
+  async vkLoginQrStart() {
+    const data = await this._serverRequest('/vklogin/qr/start', {
+      method: 'POST',
+      body: {},
+      allowError: true,
+      hedge: false,
+      timeoutMs: 35000,
+    });
+    return data && typeof data === 'object' ? data : { ok: false, error: 'пустой ответ VK' };
+  }
+
+  async vkLoginQrPoll({ flowId = '' } = {}) {
+    const data = await this._serverRequest('/vklogin/qr/poll', {
+      method: 'POST',
+      body: { flowId: String(flowId || '') },
+      allowError: true,
+      hedge: false,
+      // Approval spends connect_code_auth + redirect hops + cookie settle +
+      // web_token + users.get on the server before replying.
+      timeoutMs: 100000,
+    });
+    return data && typeof data === 'object' ? data : { ok: false, state: 'error', error: 'пустой ответ VK' };
+  }
+
+  // VK ID web login: start with login only (server gets m.vk.ru csrfHash,
+  // sign_in_sat, id.vk.ru window.init and validateAccount). Password travels
+  // only in the complete call and is never stored client-side.
+  async vkWebLoginStart({ login = '' } = {}) {
+    const data = await this._serverRequest('/vklogin/web/start', {
+      method: 'POST',
+      body: { login: String(login || '') },
+      allowError: true,
+      hedge: false,
+      timeoutMs: 35000,
+    });
+    return data && typeof data === 'object' ? data : { ok: false, error: 'пустой ответ VK' };
+  }
+
+  async vkWebLoginContinue({ flowId = '' } = {}) {
+    const data = await this._serverRequest('/vklogin/web/continue', {
+      method: 'POST',
+      body: { flowId: String(flowId || '') },
+      allowError: true,
+      hedge: false,
+      timeoutMs: 30000,
+    });
+    return data && typeof data === 'object' ? data : { ok: false, error: 'пустой ответ VK' };
+  }
+
+  async vkWebLoginOtp({ flowId = '', method = '' } = {}) {
+    const body = { flowId: String(flowId || '') };
+    if (method) body.method = String(method);
+    const data = await this._serverRequest('/vklogin/web/otp', {
+      method: 'POST',
+      body,
+      allowError: true,
+      hedge: false,
+      timeoutMs: 35000,
+    });
+    return data && typeof data === 'object' ? data : { ok: false, error: 'пустой ответ VK' };
+  }
+
+  async vkWebLoginComplete({ flowId = '', password = '', code = '', captchaKey = '' } = {}) {
+    const body = {
+      flowId: String(flowId || ''),
+      password: String(password || ''),
+    };
+    if (code) body.code = String(code);
+    if (captchaKey) body.captchaKey = String(captchaKey);
+    const data = await this._serverRequest('/vklogin/web/complete', {
+      method: 'POST',
+      body,
+      allowError: true,
+      hedge: false,
+      // Server may spend up to ~20 s on connect_authorize, up to 10 s settling
+      // VK login cookies and then exchange them for web_token + users.get.
+      timeoutMs: 65000,
+    });
+    return data && typeof data === 'object' ? data : { ok: false, error: 'пустой ответ VK' };
   }
 }

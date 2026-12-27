@@ -105,6 +105,51 @@ async function withFetchMock(mock, fn) {
   assert.equal(body.v, '5.282');
 }
 
+// VK ID token: sent as Authorization Bearer to /vkid/<method>, never query token
+{
+  const calls = [];
+  const api = new Api(() => 'https://proxy.test');
+  api.setVkIdToken('vkid_access_1');
+  await withFetchMock(
+    async (url, opts) => {
+      calls.push({ url: String(url), opts });
+      return jsonResponse({ response: [{ id: 77 }] });
+    },
+    async () => {
+      const user = await api.vkCall('', 'users.get', { fields: 'photo_100' });
+      assert.equal(user[0].id, 77);
+    }
+  );
+  assert.equal(calls.length, 1);
+  const u = new URL(calls[0].url);
+  assert.equal(u.origin + u.pathname, 'https://proxy.test/vkid/users.get');
+  assert.equal(u.searchParams.get('access_token'), null);
+  assert.equal(u.searchParams.get('fields'), 'photo_100');
+  assert.equal(calls[0].opts.headers.authorization, 'Bearer vkid_access_1');
+}
+
+// Pasted web token: routed through /vklegacy with web client id 6287487
+{
+  const calls = [];
+  const api = new Api(() => 'https://proxy.test');
+  api.setVkTokenProfile('web');
+  await withFetchMock(
+    async (url, opts) => {
+      calls.push({ url: String(url), opts });
+      return jsonResponse({ response: [{ id: 55 }] });
+    },
+    async () => {
+      const user = await api.vkCall('vk1.a.WEBTOKEN', 'users.get', { fields: 'photo_100' });
+      assert.equal(user[0].id, 55);
+    }
+  );
+  assert.equal(calls.length, 1);
+  const u = new URL(calls[0].url);
+  assert.equal(u.origin + u.pathname, 'https://proxy.test/vklegacy/users.get');
+  assert.equal(u.searchParams.get('access_token'), 'vk1.a.WEBTOKEN');
+  assert.equal(u.searchParams.get('client_id'), '6287487');
+}
+
 // Cookie normalization accepts separate values, name=value pairs, or one header
 {
   assert.deepEqual(normalizeVkCookies('P1', 'R1', ''), { p: 'P1', remixsid: 'R1', remixnsid: '' });

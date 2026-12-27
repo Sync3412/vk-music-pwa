@@ -3,6 +3,16 @@
 // the exact same proxy code.
 
 import { handleAccount } from './accounts.js';
+import {
+  configureVkWeb,
+  handleVkQrStart,
+  handleVkQrPoll,
+  handleVkWebStart,
+  handleVkWebStatus,
+  handleVkWebComplete,
+  handleVkWebOtp,
+  handleVkCaptcha,
+} from './vkweb.js';
 
 const UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36';
@@ -24,6 +34,11 @@ const VK_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:153.0) Gecko/201
 // Kate Mobile's own UA: tokens issued to client 2685278 only unlock the audio
 // methods when the request looks like that client (same profile vk-musik-client uses).
 const VK_KATE_UA = 'KateMobileAndroid/56 lite-460 (Android 4.4.2; SDK 19; x86; unknown Android SDK built for x86; en)';
+// Password-grant tokens come from the VK Android app (client 2274003); retry
+// audio calls with the matching client id and UA when the Kate shape fails.
+const VK_ANDROID_UA =
+  'VKAndroidApp/8.32-16548 (Android 11; SDK 30; arm64-v8a; Google Pixel 5; ru; 1080x2340)';
+const VK_ANDROID_CLIENT_ID = '2274003';
 const VK_WEB_API = 'https://api.vk.ru/method/';
 const VK_KATE_API = 'https://api.vk.com/method/';
 const VK_LEGACY_API = 'https://api.vk.com/method/';
@@ -34,6 +49,20 @@ const VK_WEB_VERSION = '5.282';
 // Cache web_token per cookie set inside the isolate. VK binds the token to the
 // egress IP that exchanged it, so it must be minted and used by this Worker.
 const vkWebTokenCache = new Map();
+
+// VK ID web application. Both /vk-login and the redirect /vk-callback must run
+// on the registered Worker host (the only domain VK accepts as a trusted
+// redirect); the callback exchanges the code on this Worker and only then
+// bounces the access token to the PWA origin in the URL fragment.
+const VK_ID_APP_ID = '54998483';
+const VK_ID_REDIRECT_URI = 'https://vkmu-proxy-ru1.vkmu-proxy-ru1.workers.dev/vk-callback';
+const VK_ID_APP_ORIGIN = 'https://45.87.245.127.sslip.io';
+const VK_ID_AUTHORIZE_URL = 'https://id.vk.com/authorize';
+const VK_ID_OAUTH_URL = 'https://id.vk.com/oauth2/auth';
+const VK_ID_API = 'https://api.vk.com/method/';
+const VK_ID_API_VERSION = '5.199';
+const VK_ID_STATE_TTL_SECONDS = 900;
+const vkIdStateMem = new Map();
 
 const CORS_HEADERS = {
   'access-control-allow-origin': '*',
@@ -84,8 +113,69 @@ function fail(message, status = 502) {
 async function fetchWithTimeout(url, options = {}, ms = 12000) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), ms);
+  const external = options && options.signal;
+  const onExternalAbort = () => controller.abort();
+  if (external) {
+    if (external.aborted) controller.abort();
+    else external.addEventListener('abort', onExternalAbort, { once: true });
+  }
   try {
     return await fetch(url, { ...options, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    if (external) external.removeEventListener('abort', onExternalAbort);
+  }
+}
+
+// A fetch timeout only covers response headers; a stalled upstream body would
+// otherwise pin the request until the runtime's 5-minute socket timeout.
+// Read the body through a reader with its own deadline and a hard size cap.
+async function readResponseBody(res, ms = 12000, mode = 'text', maxBytes = 12 * 1024 * 1024) {
+  if (!res) throw new Error('пустой ответ');
+  if (!res.body || typeof res.body.getReader !== 'function') {
+    if (mode === 'json') return res.json();
+    if (mode === 'bytes') return new Uint8Array(await res.arrayBuffer());
+    return res.text();
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try {
+      reader.cancel().catch(() => {});
+    } catch {
+      // reader already closed by peer
+    }
+  }, ms);
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (timedOut) throw new Error('таймаут тела ответа');
+      if (!value || !value.length) continue;
+      total += value.length;
+      if (total > maxBytes) {
+        try {
+          reader.cancel().catch(() => {});
+        } catch {
+          // already closed
+        }
+        throw new Error('ответ слишком большой');
+      }
+      chunks.push(value);
+    }
+    if (timedOut) throw new Error('таймаут тела ответа');
+    let bytes = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.length;
+    }
+    if (mode === 'bytes') return bytes;
+    const text = new TextDecoder().decode(bytes);
+    return mode === 'json' ? JSON.parse(text) : text;
   } finally {
     clearTimeout(timer);
   }
@@ -122,6 +212,36 @@ async function scrapeSoundCloudClientId() {
   return null;
 }
 
+let scClientRefresh = null;
+let scClientRefreshFailedAt = 0;
+
+async function refreshScClientId(env) {
+  if (scClientRefresh) return scClientRefresh;
+  // A failed scrape costs dozens of JS bundle fetches; do not replay it on
+  // every 401/403 request until the cooldown expires.
+  if (Date.now() - scClientRefreshFailedAt < 60000) {
+    return (env && env.SC_CLIENT_ID) || scClientCache.id || FALLBACK_SC_CLIENT_ID;
+  }
+  scClientRefresh = (async () => {
+    try {
+      const found = await scrapeSoundCloudClientId();
+      if (found) {
+        scClientCache.id = found;
+        scClientCache.at = Date.now();
+        scClientRefreshFailedAt = 0;
+        return found;
+      }
+    } catch {
+      // Scraper may fail from datacenter IPs; fall through to env/fallback id.
+    }
+    scClientRefreshFailedAt = Date.now();
+    return (env && env.SC_CLIENT_ID) || scClientCache.id || FALLBACK_SC_CLIENT_ID;
+  })().finally(() => {
+    scClientRefresh = null;
+  });
+  return scClientRefresh;
+}
+
 async function getClientId(env, force = false) {
   const ttl = 6 * 3600 * 1000;
   if (!force && scClientCache.id && Date.now() - scClientCache.at < ttl) return scClientCache.id;
@@ -129,18 +249,7 @@ async function getClientId(env, force = false) {
   // always. Scraping soundcloud.com + dozens of JS bundles took seconds on a
   // cold isolate and made every first search crawl.
   if (!force) return (env && env.SC_CLIENT_ID) || FALLBACK_SC_CLIENT_ID;
-  try {
-    const found = await scrapeSoundCloudClientId();
-    if (found) {
-      scClientCache.id = found;
-      scClientCache.at = Date.now();
-      return found;
-    }
-  } catch {
-    // Scraper may fail from datacenter IPs; fall through to the env/fallback id.
-  }
-  if (env && env.SC_CLIENT_ID) return env.SC_CLIENT_ID;
-  return scClientCache.id || FALLBACK_SC_CLIENT_ID;
+  return refreshScClientId(env);
 }
 
 async function scApi(env, pathAndQuery) {
@@ -170,7 +279,7 @@ async function scApi(env, pathAndQuery) {
       continue;
     }
     if (!res.ok) throw new Error(`SoundCloud HTTP ${res.status}`);
-    return res.json();
+    return await readResponseBody(res, 12000, 'json');
   }
   throw new Error('SoundCloud: не удалось авторизовать client_id');
 }
@@ -382,68 +491,79 @@ function encodeScSegmentUrl(origin, absoluteUrl) {
 // SoundCloud switched delivery to signed HLS (fMP4) playlists. Resolve a track
 // id to the upstream stream and cache the signed URL until shortly before it
 // expires so every playlist/segment request does not hammer the API.
+const scResolveInflight = new Map();
+
 async function resolveScStream(id, env, { progressive = false } = {}) {
   const now = Date.now();
   const cacheKey = progressive ? `${id}:p` : id;
   const cached = scStreamCache.get(cacheKey);
   if (cached && cached.expiresAt > now + 30000) return cached;
-  const track = await scApi(env, `/tracks/${id}`);
-  if (!track) throw httpError('трек не найден в SoundCloud', 404);
-  if (track.policy === 'BLOCK') throw httpError('трек заблокирован SoundCloud', 451);
-  if (scTrackIsPreview(track)) throw httpError('только 30-секундный отрывок SoundCloud', 422);
-  const transcoding = pickTranscoding(track, { progressiveOnly: progressive });
-  if (!transcoding) {
-    throw httpError(
-      progressive ? 'нет прогрессивного потока SoundCloud' : 'нет доступного потока SoundCloud',
-      404
-    );
-  }
-  const cid = await getClientId(env);
-  const sep = transcoding.url.includes('?') ? '&' : '?';
-  let resolved = null;
-  for (let attempt = 0; attempt < 2; attempt++) {
-    let res;
-    try {
-      res = await fetchWithTimeout(`${transcoding.url}${sep}client_id=${encodeURIComponent(cid)}`, {
-        headers: { 'user-agent': UA, accept: 'application/json' },
-      });
-    } catch (e) {
-      if (attempt === 0) {
+  const pending = scResolveInflight.get(cacheKey);
+  if (pending) return pending;
+  const task = (async () => {
+    const track = await scApi(env, `/tracks/${id}`);
+    if (!track) throw httpError('трек не найден в SoundCloud', 404);
+    if (track.policy === 'BLOCK') throw httpError('трек заблокирован SoundCloud', 451);
+    if (scTrackIsPreview(track)) throw httpError('только 30-секундный отрывок SoundCloud', 422);
+    const transcoding = pickTranscoding(track, { progressiveOnly: progressive });
+    if (!transcoding) {
+      throw httpError(
+        progressive ? 'нет прогрессивного потока SoundCloud' : 'нет доступного потока SoundCloud',
+        404
+      );
+    }
+    const cid = await getClientId(env);
+    const sep = transcoding.url.includes('?') ? '&' : '?';
+    let resolved = null;
+    for (let attempt = 0; attempt < 2; attempt++) {
+      let res;
+      try {
+        res = await fetchWithTimeout(`${transcoding.url}${sep}client_id=${encodeURIComponent(cid)}`, {
+          headers: { 'user-agent': UA, accept: 'application/json' },
+        });
+      } catch (e) {
+        if (attempt === 0) {
+          await scDelay(120);
+          continue;
+        }
+        throw e;
+      }
+      if (res.ok) {
+        resolved = await readResponseBody(res, 12000, 'json');
+        break;
+      }
+      if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+      if ((res.status === 429 || res.status >= 500) && attempt === 0) {
         await scDelay(120);
         continue;
       }
-      throw e;
+      throw httpError(`SoundCloud stream HTTP ${res.status}`);
     }
-    if (res.ok) {
-      resolved = await res.json();
-      break;
+    if (!resolved || !resolved.url) throw httpError('SoundCloud не вернул URL потока');
+    const doneAt = Date.now();
+    let expiresAt = doneAt + 10 * 60 * 1000;
+    try {
+      const expire = Number(new URL(resolved.url).searchParams.get('expires')) * 1000;
+      if (Number.isFinite(expire) && expire > doneAt) expiresAt = Math.min(expire - 60000, doneAt + 25 * 60 * 1000);
+    } catch {
+      // Non-standard URL: keep the conservative default TTL.
     }
-    if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
-    if ((res.status === 429 || res.status >= 500) && attempt === 0) {
-      await scDelay(120);
-      continue;
-    }
-    throw httpError(`SoundCloud stream HTTP ${res.status}`);
-  }
-  if (!resolved || !resolved.url) throw httpError('SoundCloud не вернул URL потока');
-  let expiresAt = now + 10 * 60 * 1000;
-  try {
-    const expire = Number(new URL(resolved.url).searchParams.get('expires')) * 1000;
-    if (Number.isFinite(expire) && expire > now) expiresAt = Math.min(expire - 60000, now + 25 * 60 * 1000);
-  } catch {
-    // Non-standard URL: keep the conservative default TTL.
-  }
-  const formatProtocol = String((transcoding.format && transcoding.format.protocol) || '').toLowerCase();
-  const isHls = formatProtocol === 'hls' || /\.m3u8(\?|#|$)/i.test(resolved.url);
-  const entry = {
-    url: resolved.url,
-    protocol: isHls ? 'hls' : formatProtocol || 'progressive',
-    quality: transcoding.quality || '',
-    expiresAt,
-  };
-  scStreamCache.set(cacheKey, entry);
-  if (scStreamCache.size > 512) scStreamCache.delete(scStreamCache.keys().next().value);
-  return entry;
+    const formatProtocol = String((transcoding.format && transcoding.format.protocol) || '').toLowerCase();
+    const isHls = formatProtocol === 'hls' || /\.m3u8(\?|#|$)/i.test(resolved.url);
+    const entry = {
+      url: resolved.url,
+      protocol: isHls ? 'hls' : formatProtocol || 'progressive',
+      quality: transcoding.quality || '',
+      expiresAt,
+    };
+    scStreamCache.set(cacheKey, entry);
+    if (scStreamCache.size > 512) scStreamCache.delete(scStreamCache.keys().next().value);
+    return entry;
+  })().finally(() => {
+    if (scResolveInflight.get(cacheKey) === task) scResolveInflight.delete(cacheKey);
+  });
+  scResolveInflight.set(cacheKey, task);
+  return task;
 }
 
 function scIdFromUrl(url) {
@@ -735,7 +855,9 @@ function vkErrorCode(text) {
 }
 
 async function vkWebCacheKey(cookies) {
-  const data = new TextEncoder().encode(`${cookies.p}\n${cookies.remixsid}\n${cookies.remixnsid || ''}`);
+  const data = new TextEncoder().encode(
+    `${cookies.p}\n${cookies.remixsid || ''}\n${cookies.remixsid6 || ''}\n${cookies.remixnsid || ''}`
+  );
   const digest = await crypto.subtle.digest('SHA-256', data);
   return Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, '0')).join('');
 }
@@ -743,7 +865,8 @@ async function vkWebCacheKey(cookies) {
 async function exchangeVkWebToken(cookies) {
   const cookie = [
     `p=${cookies.p}`,
-    `remixsid=${cookies.remixsid}`,
+    cookies.remixsid ? `remixsid=${cookies.remixsid}` : '',
+    cookies.remixsid6 ? `remixsid6=${cookies.remixsid6}` : '',
     cookies.remixnsid ? `remixnsid=${cookies.remixnsid}` : '',
   ]
     .filter(Boolean)
@@ -854,16 +977,18 @@ async function handleVkWeb(request, url) {
   const cookies = {
     p: String(payload.p || '').trim(),
     remixsid: String(payload.remixsid || '').trim(),
+    remixsid6: String(payload.remixsid6 || '').trim(),
     remixnsid: String(payload.remixnsid || '').trim(),
   };
   if (
     !cookies.p ||
-    !cookies.remixsid ||
+    (!cookies.remixsid && !cookies.remixsid6) ||
     cookies.p.length > 4096 ||
     cookies.remixsid.length > 4096 ||
+    cookies.remixsid6.length > 4096 ||
     cookies.remixnsid.length > 4096
   ) {
-    return fail('нужны cookies VK p и remixsid', 400);
+    return fail('нужны cookies VK p и remixsid/remixsid6', 400);
   }
   const params =
     payload.params && typeof payload.params === 'object' && !Array.isArray(payload.params) ? payload.params : {};
@@ -912,25 +1037,30 @@ async function handleVk(request, url) {
   // Kate profile folds everything into a form body on api.vk.com, pins v=5.131 and
   // drops client_id (the way vk-musik-client calls the official Kate client API).
   const order = kateFirst
-    ? ['kate', 'web', 'legacy']
+    ? ['kate', 'android', 'web', 'legacy']
     : legacyFirst
-      ? ['legacy', 'web', 'kate']
-      : ['web', 'kate', 'legacy'];
+      ? ['legacy', 'web', 'kate', 'android']
+      : ['web', 'kate', 'android', 'legacy'];
   let firstResult = null;
 
   for (const profile of order) {
     const headers = { accept: 'application/json' };
     let target;
     let body;
-    if (profile === 'kate') {
+    if (profile === 'kate' || profile === 'android') {
       const params = new URLSearchParams(search.slice(1));
       if (rawBody && (contentType.toLowerCase().includes('application/x-www-form-urlencoded') || !contentType)) {
         for (const [k, v] of new URLSearchParams(rawBody)) params.append(k, v);
       }
       params.set('v', VK_KATE_VERSION);
-      params.delete('client_id');
+      if (profile === 'android') {
+        params.set('client_id', VK_ANDROID_CLIENT_ID);
+        headers['user-agent'] = VK_ANDROID_UA;
+      } else {
+        params.delete('client_id');
+        headers['user-agent'] = VK_KATE_UA;
+      }
       target = `${VK_KATE_API}${method}`;
-      headers['user-agent'] = VK_KATE_UA;
       headers['content-type'] = 'application/x-www-form-urlencoded';
       body = params.toString();
     } else {
@@ -973,6 +1103,288 @@ async function handleVk(request, url) {
     status: out.status,
     headers: { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store', ...CORS_HEADERS },
   });
+}
+
+// --- VK password login (official Android client OAuth + 2FA/captcha) --------
+// The client keeps credentials in memory only; this handler never logs or
+// echoes them. VK Android's password grant issues a token bound to this
+// server's egress IP, which /vkkate/* and /vklegacy/* then use for metadata.
+const VK_LOGIN_OAUTH = 'https://oauth.vk.com/token';
+const VK_LOGIN_API = 'https://api.vk.com/method/';
+const VK_LOGIN_VERSION = '5.131';
+const VK_LOGIN_UA = VK_ANDROID_UA;
+const VK_LOGIN_PROFILES = [
+  { id: '2274003', secret: 'hHbZxrka2uZ6jB1inYsH' }, // VK Android app
+  { id: '3140623', secret: 'VeWdmVClDCtn6ihuP1nt' }, // VK iPhone app (fallback)
+];
+
+function vkLoginClean(value, max = 300) {
+  return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function vkLoginDeviceId() {
+  let out = '';
+  for (let i = 0; i < 16; i++) out += '0123456789abcdef'[Math.floor(Math.random() * 16)];
+  return out;
+}
+
+async function vkLoginFetch(url, form) {
+  try {
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: 'POST',
+        headers: {
+          'user-agent': VK_LOGIN_UA,
+          'content-type': 'application/x-www-form-urlencoded',
+          accept: 'application/json',
+        },
+        body: form.toString(),
+      },
+      20000
+    );
+    const status = res.status;
+    const text = await res.text();
+    let data = null;
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = null;
+    }
+    return { status, data };
+  } catch (e) {
+    return {
+      status: 0,
+      data: null,
+      netError: e && e.name === 'AbortError' ? 'VK не ответил вовремя' : 'VK недоступен по сети',
+    };
+  }
+}
+
+async function vkPasswordGrant(profile, creds) {
+  const form = new URLSearchParams({
+    grant_type: 'password',
+    client_id: profile.id,
+    client_secret: profile.secret,
+    username: creds.login,
+    password: creds.password,
+    scope: 'audio,offline',
+    v: VK_LOGIN_VERSION,
+    '2fa_supported': '1',
+    lang: 'ru',
+    device_id: creds.deviceId || vkLoginDeviceId(),
+  });
+  if (creds.captchaSid) form.set('captcha_sid', creds.captchaSid);
+  if (creds.captchaKey) form.set('captcha_key', creds.captchaKey);
+  return vkLoginFetch(VK_LOGIN_OAUTH, form);
+}
+
+async function vkValidatePhone(profile, params) {
+  const form = new URLSearchParams({
+    client_id: profile.id,
+    client_secret: profile.secret,
+    validation_sid: params.validationSid,
+    code: params.code,
+    v: VK_LOGIN_VERSION,
+    lang: 'ru',
+    https: '1',
+  });
+  if (params.captchaSid) form.set('captcha_sid', params.captchaSid);
+  if (params.captchaKey) form.set('captcha_key', params.captchaKey);
+  return vkLoginFetch(VK_LOGIN_API + 'auth.validatePhone', form);
+}
+
+function vkExtractToken(data) {
+  if (!data || typeof data !== 'object' || data.error) return null;
+  const roots = [];
+  if (data.response && typeof data.response === 'object') roots.push(data.response);
+  if (data.data && typeof data.data === 'object') roots.push(data.data);
+  roots.push(data);
+  for (const root of roots) {
+    const token = vkLoginClean(root.access_token || root.accessToken || root.token, 4096);
+    if (!token) continue;
+    return {
+      token,
+      expiresIn: Math.max(0, Math.min(10 * 365 * 86400, Number(root.expires_in ?? root.expiresIn) || 0)),
+      userId: vkLoginClean(root.user_id ?? root.userId ?? root.uid ?? '', 32),
+    };
+  }
+  return null;
+}
+
+function vkSuccessFlag(data) {
+  if (!data || typeof data !== 'object' || data.error) return false;
+  const r = data.response;
+  return r === 1 || r === true || r === '1' || data.success === true || data.success === 1;
+}
+
+function vkResponseInfo(data) {
+  const errObj = data && typeof data.error === 'object' && data.error !== null ? data.error : null;
+  const rawType =
+    data && typeof data.error === 'string'
+      ? data.error
+      : (errObj && (errObj.error_type || errObj.error || errObj.error_msg)) || (data && data.error_type) || '';
+  const errorType = vkLoginClean(rawType, 80);
+  const code = Number(errObj && errObj.error_code) || Number(data && data.error_code) || 0;
+  const validationSid = vkLoginClean((data && data.validation_sid) || (errObj && errObj.validation_sid), 512);
+  const validationType = vkLoginClean((data && data.validation_type) || (errObj && errObj.validation_type) || '2fa', 32);
+  const phoneMask = vkLoginClean((data && data.phone_mask) || (errObj && errObj.phone_mask), 80);
+  const captchaSid = vkLoginClean((data && data.captcha_sid) || (errObj && errObj.captcha_sid), 128);
+  let captchaImg = String((data && data.captcha_img) || (errObj && errObj.captcha_img) || '').trim().slice(0, 500);
+  if (captchaImg.startsWith('//')) captchaImg = 'https:' + captchaImg;
+  if (!/^https?:\/\//i.test(captchaImg)) captchaImg = '';
+  let message = vkLoginClean(
+    (data && (data.error_description || data.error_msg)) || (errObj && errObj.error_msg) || '',
+    300
+  );
+  if (!message && data && typeof data.error === 'string') message = vkLoginClean(data.error, 300);
+  const needCaptcha = code === 14 || /captcha/i.test(errorType) || !!captchaSid;
+  const needValidation = !needCaptcha && (/need_validation/i.test(errorType) || !!validationSid);
+  return {
+    errorType,
+    code,
+    message,
+    validationSid,
+    validationType,
+    phoneMask,
+    captchaSid,
+    captchaImg,
+    needCaptcha,
+    needValidation,
+  };
+}
+
+function vkTokenPayload(info) {
+  return {
+    ok: true,
+    accessToken: info.token,
+    expiresIn: info.expiresIn,
+    userId: info.userId,
+  };
+}
+
+function vkLoginFailure(data, status) {
+  const info = vkResponseInfo(data);
+  const payload = {
+    ok: false,
+    error:
+      info.message ||
+      (data ? 'VK отклонил вход' : 'VK вернул некорректный ответ' + (status ? ' (HTTP ' + status + ')' : '')),
+  };
+  if (info.errorType) payload.errorType = info.errorType;
+  if (info.code) payload.code = info.code;
+  if (info.needCaptcha) {
+    payload.needCaptcha = true;
+    if (info.captchaSid) payload.captchaSid = info.captchaSid;
+    if (info.captchaImg) payload.captchaImg = info.captchaImg;
+  } else if (info.needValidation && info.validationSid) {
+    payload.needValidation = true;
+    payload.validationSid = info.validationSid;
+    payload.validationType = info.validationType;
+    if (info.phoneMask) payload.phoneMask = info.phoneMask;
+  }
+  return payload;
+}
+
+function vkShouldTryNextProfile(data) {
+  if (!data || typeof data !== 'object') return false;
+  const info = vkResponseInfo(data);
+  return (
+    /invalid_client|unknown_client/i.test(info.errorType) ||
+    /invalid_client|unknown.?client|unknown.?app|неизвестное приложение/i.test(info.message)
+  );
+}
+
+async function vkTryProfiles(call) {
+  let last = null;
+  for (const profile of VK_LOGIN_PROFILES) {
+    const out = await call(profile);
+    last = out;
+    if (out.netError || !out.data) return out;
+    if (vkExtractToken(out.data) || vkSuccessFlag(out.data)) return out;
+    if (vkShouldTryNextProfile(out.data)) continue;
+    return out;
+  }
+  return last;
+}
+
+async function handleVkLogin(request) {
+  const noStore = { 'cache-control': 'no-store' };
+  if (request.method !== 'POST') return json({ ok: false, error: 'POST required' }, 405, noStore);
+  const raw = await readBodyText(request);
+  if (raw.length > 8192) return json({ ok: false, error: 'слишком большой запрос' }, 413, noStore);
+  let body = null;
+  try {
+    body = JSON.parse(raw || '{}');
+  } catch {
+    return json({ ok: false, error: 'некорректный JSON' }, 400, noStore);
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return json({ ok: false, error: 'некорректный JSON' }, 400, noStore);
+  }
+  const rawLogin = String(body.login ?? '').trim();
+  const password = String(body.password ?? '');
+  const rawCode = String(body.code ?? '').trim();
+  const rawValidationSid = String(body.validation_sid ?? '').trim();
+  const rawCaptchaSid = String(body.captcha_sid ?? '').trim();
+  const rawCaptchaKey = String(body.captcha_key ?? '').trim();
+  if (
+    rawLogin.length > 256 ||
+    password.length > 512 ||
+    rawCode.length > 32 ||
+    rawValidationSid.length > 512 ||
+    rawCaptchaSid.length > 128 ||
+    rawCaptchaKey.length > 128
+  ) {
+    return json({ ok: false, error: 'слишком длинные данные входа' }, 400, noStore);
+  }
+  const login = vkLoginClean(rawLogin, 256);
+  const code = vkLoginClean(rawCode, 32);
+  const validationSid = vkLoginClean(rawValidationSid, 512);
+  const captchaSid = vkLoginClean(rawCaptchaSid, 128);
+  const captchaKey = vkLoginClean(rawCaptchaKey, 128);
+  const deviceId = vkLoginDeviceId();
+
+  if (validationSid) {
+    if (!code) {
+      return json({ ok: false, error: 'Введи код подтверждения из SMS или приложения VK' }, 400, noStore);
+    }
+    const out = await vkTryProfiles((profile) =>
+      vkValidatePhone(profile, { validationSid, code, captchaSid, captchaKey })
+    );
+    if (out.netError) return json({ ok: false, error: out.netError }, 502, noStore);
+    const tok = vkExtractToken(out.data);
+    if (tok) return json(vkTokenPayload(tok), 200, noStore);
+    if (vkSuccessFlag(out.data)) {
+      // Some VK clients return a bare success flag after validatePhone; fetch
+      // the token with the already-validated password grant once.
+      if (!login || !password) {
+        return json({ ok: false, error: 'VK подтвердил код, но не выдал токен — войди заново' }, 200, noStore);
+      }
+      const retry = await vkTryProfiles((profile) =>
+        vkPasswordGrant(profile, { login, password, deviceId, captchaSid, captchaKey })
+      );
+      if (retry.netError) return json({ ok: false, error: retry.netError }, 502, noStore);
+      const retryTok = vkExtractToken(retry.data);
+      if (retryTok) return json(vkTokenPayload(retryTok), 200, noStore);
+      return json(vkLoginFailure(retry.data, retry.status), 200, noStore);
+    }
+    return json(vkLoginFailure(out.data, out.status), 200, noStore);
+  }
+
+  if (!login || !password) {
+    return json({ ok: false, error: 'Введи логин (телефон или email) и пароль VK' }, 400, noStore);
+  }
+  const out = await vkTryProfiles((profile) =>
+    vkPasswordGrant(profile, { login, password, deviceId, captchaSid, captchaKey })
+  );
+  if (out.netError) return json({ ok: false, error: out.netError }, 502, noStore);
+  const tok = vkExtractToken(out.data);
+  if (tok) return json(vkTokenPayload(tok), 200, noStore);
+  if (vkSuccessFlag(out.data)) {
+    return json({ ok: false, error: 'VK не выдал access_token' }, 200, noStore);
+  }
+  return json(vkLoginFailure(out.data, out.status), 200, noStore);
 }
 
 // --- YouTube (InnerTube search + audio proxy) --------------------------------
@@ -1044,39 +1456,57 @@ let ytSessionCache = { at: 0, visitorData: '', cookie: '' };
 // the visitorData + cookies from a real youtube.com HTML visit turns the same
 // request into an accepted session from the same IP (verified with IOS/ANDROID
 // profiles). Cache the visitor session briefly to keep stream startup fast.
+let ytVisitorInflight = null;
+let ytVisitorFailedAt = 0;
+
 async function ytGetVisitor() {
   if (ytSessionCache.visitorData && Date.now() - ytSessionCache.at < 20 * 60 * 1000) {
     return ytSessionCache;
   }
-  try {
-    const res = await fetchWithTimeout(
-      'https://www.youtube.com/',
-      {
-        headers: {
-          'user-agent': YT_CHROME_UA,
-          'accept-language': 'en-US,en;q=0.9',
-          accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
-        },
-      },
-      8000
-    );
-    const html = res.ok ? await res.text() : '';
-    if (!res.ok && res.body && res.body.cancel) res.body.cancel().catch(() => {});
-    const m = html.match(/"visitorData":"([^"]+)"/);
-    let cookie = '';
+  if (ytVisitorInflight) return ytVisitorInflight;
+  if (Date.now() - ytVisitorFailedAt < 30000) return ytSessionCache;
+  ytVisitorInflight = (async () => {
     try {
-      const list = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
-      cookie = list.map((x) => String(x).split(';')[0]).filter(Boolean).join('; ');
+      const res = await fetchWithTimeout(
+        'https://www.youtube.com/',
+        {
+          headers: {
+            'user-agent': YT_CHROME_UA,
+            'accept-language': 'en-US,en;q=0.9',
+            accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8',
+          },
+        },
+        8000
+      );
+      if (!res.ok) {
+        if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+        ytVisitorFailedAt = Date.now();
+        return ytSessionCache;
+      }
+      const html = await readResponseBody(res, 8000, 'text', 4 * 1024 * 1024);
+      const m = html.match(/"visitorData":"([^"]+)"/);
+      let cookie = '';
+      try {
+        const list = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
+        cookie = list.map((x) => String(x).split(';')[0]).filter(Boolean).join('; ');
+      } catch {
+        cookie = '';
+      }
+      if (m && m[1]) {
+        ytSessionCache = { at: Date.now(), visitorData: m[1], cookie };
+        ytVisitorFailedAt = 0;
+      } else {
+        ytVisitorFailedAt = Date.now();
+      }
     } catch {
-      cookie = '';
+      // Resolve without the visitor session; profile retries still apply.
+      ytVisitorFailedAt = Date.now();
+    } finally {
+      ytVisitorInflight = null;
     }
-    if (m && m[1]) {
-      ytSessionCache = { at: Date.now(), visitorData: m[1], cookie };
-    }
-  } catch {
-    // Resolve without the visitor session; profile retries still apply.
-  }
-  return ytSessionCache;
+    return ytSessionCache;
+  })();
+  return ytVisitorInflight;
 }
 
 function ytClient(profile, session = null) {
@@ -1085,7 +1515,7 @@ function ytClient(profile, session = null) {
   return client;
 }
 
-async function ytPost(url, body, headers, timeoutMs = 12000) {
+async function ytPost(url, body, headers, timeoutMs = 12000, signal = null) {
   return fetchWithTimeout(
     url,
     {
@@ -1098,6 +1528,7 @@ async function ytPost(url, body, headers, timeoutMs = 12000) {
         ...headers,
       },
       body: JSON.stringify(body),
+      ...(signal ? { signal } : {}),
     },
     timeoutMs
   );
@@ -1237,7 +1668,7 @@ async function ytSearchInnerTube(q, lim, clientVersion) {
     if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
     throw new Error(`HTTP ${res.status}`);
   }
-  const collection = ytCollectSearch(await res.json(), lim);
+  const collection = ytCollectSearch(await readResponseBody(res, 6000, 'json'), lim);
   if (!collection.length) throw new Error('0 результатов');
   return collection;
 }
@@ -1389,7 +1820,7 @@ function ytCacheAudio(videoId, format, profile, ua) {
 // client profile at once. The public watch page still exposes
 // ytInitialPlayerResponse with direct googlevideo audio formats, so it is the
 // last resolver fallback before giving up.
-async function ytResolveAudioHtml(videoId, excluded = new Set(), session = null) {
+async function ytResolveAudioHtml(videoId, excluded = new Set(), session = null, signal = null) {
   const visitor = session || (await ytGetVisitor());
   const htmlHeaders = {
     'user-agent': YT_CHROME_UA,
@@ -1398,14 +1829,14 @@ async function ytResolveAudioHtml(videoId, excluded = new Set(), session = null)
   if (visitor && visitor.cookie) htmlHeaders.cookie = visitor.cookie;
   const res = await fetchWithTimeout(
     `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}&bpctr=9999999999&has_verified=1`,
-    { headers: htmlHeaders },
+    { headers: htmlHeaders, ...(signal ? { signal } : {}) },
     3500
   );
   if (!res.ok) {
     if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
     throw new Error(`HTML HTTP ${res.status}`);
   }
-  const data = ytExtractJsonAfter(await res.text(), 'ytInitialPlayerResponse =');
+  const data = ytExtractJsonAfter(await readResponseBody(res, 4500, 'text', 6 * 1024 * 1024), 'ytInitialPlayerResponse =');
   if (!data) throw new Error('HTML: нет ytInitialPlayerResponse');
   const status = String((data.playabilityStatus && data.playabilityStatus.status) || '');
   if (status !== 'OK') {
@@ -1705,9 +2136,10 @@ function ytInvidiousCandidates(host, data, videoId) {
   return out;
 }
 
-async function ytInvidiousProbe(candidate, { retry = true } = {}) {
+async function ytInvidiousProbe(candidate, { retry = true, signal = null } = {}) {
   let lastErr = null;
   for (let attempt = 0; attempt < (retry ? 2 : 1); attempt++) {
+    if (signal && signal.aborted) throw new Error('запрос отменён');
     let res;
     try {
       res = await fetchWithTimeout(
@@ -1720,6 +2152,7 @@ async function ytInvidiousProbe(candidate, { retry = true } = {}) {
             'accept-language': 'en-US,en;q=0.9',
             range: YT_INVIDIOUS_PROBE_RANGE,
           },
+          ...(signal ? { signal } : {}),
         },
         YT_INVIDIOUS_PROBE_TIMEOUT_MS
       );
@@ -1730,7 +2163,7 @@ async function ytInvidiousProbe(candidate, { retry = true } = {}) {
     if (res.status === 200 || res.status === 206) {
       let buf;
       try {
-        buf = new Uint8Array(await res.arrayBuffer());
+        buf = await readResponseBody(res, YT_INVIDIOUS_PROBE_TIMEOUT_MS, 'bytes', YT_INVIDIOUS_PROBE_BYTES * 2);
       } catch (e) {
         lastErr = e;
         continue;
@@ -1791,7 +2224,7 @@ function ytInvidiousExpiresAt(url) {
   return Math.max(Date.now() + 60000, expiresAt);
 }
 
-async function ytInvidiousFromHost(host, videoId, excluded) {
+async function ytInvidiousFromHost(host, videoId, excluded, signal = null) {
   const base = ytInvidiousHostBase(host);
   const startedAt = Date.now();
   const errors = [];
@@ -1828,13 +2261,13 @@ async function ytInvidiousFromHost(host, videoId, excluded) {
         contentLength: 0,
       };
       try {
-        const probe = await ytInvidiousProbe(latestCandidate, { retry: false });
+        const probe = await ytInvidiousProbe(latestCandidate, { retry: false, signal });
         const finalUrl = probe.finalUrl || latestCandidate.url;
         if (!excluded.has(finalUrl)) return makeEntry(latestCandidate, probe);
         errors.push('URL исключён');
       } catch (e) {
         errors.push(ytErrorText(e));
-        if (Date.now() - startedAt > YT_INVIDIOUS_HOST_BUDGET_MS) fail('');
+        if ((signal && signal.aborted) || Date.now() - startedAt > YT_INVIDIOUS_HOST_BUDGET_MS) fail('');
       }
     }
   }
@@ -1852,6 +2285,7 @@ async function ytInvidiousFromHost(host, videoId, excluded) {
           accept: 'application/json',
           'accept-language': 'en-US,en;q=0.9',
         },
+        ...(signal ? { signal } : {}),
       },
       YT_INVIDIOUS_API_TIMEOUT_MS
     );
@@ -1863,7 +2297,7 @@ async function ytInvidiousFromHost(host, videoId, excluded) {
     const type = String(res.headers.get('content-type') || '').toLowerCase();
     if (type.includes('json')) {
       try {
-        const data = await res.json();
+        const data = await readResponseBody(res, YT_INVIDIOUS_API_TIMEOUT_MS, 'json', 256 * 1024);
         if (data && data.error) detail = `: ${String(data.error).slice(0, 120)}`;
       } catch {
         // keep the status when the body is not readable JSON
@@ -1874,7 +2308,7 @@ async function ytInvidiousFromHost(host, videoId, excluded) {
   }
   let data;
   try {
-    data = await res.json();
+    data = await readResponseBody(res, YT_INVIDIOUS_API_TIMEOUT_MS, 'json', 1024 * 1024);
   } catch {
     fail('API не JSON');
   }
@@ -1887,9 +2321,9 @@ async function ytInvidiousFromHost(host, videoId, excluded) {
   if (!candidates.length) fail('нет audio/mp4');
   let lastErr = null;
   for (const candidate of candidates) {
-    if (Date.now() - startedAt > YT_INVIDIOUS_HOST_BUDGET_MS) break;
+    if ((signal && signal.aborted) || Date.now() - startedAt > YT_INVIDIOUS_HOST_BUDGET_MS) break;
     try {
-      const probe = await ytInvidiousProbe(candidate);
+      const probe = await ytInvidiousProbe(candidate, { signal });
       const finalUrl = probe.finalUrl || candidate.url;
       if (excluded.has(finalUrl)) {
         lastErr = new Error('URL исключён');
@@ -1917,7 +2351,7 @@ async function ytRaceWithTimeout(promises, ms) {
   }
 }
 
-async function ytResolveInvidious(videoId, { excluded = new Set(), skipped = new Set(), ctx = null } = {}) {
+async function ytResolveInvidious(videoId, { excluded = new Set(), skipped = new Set(), ctx = null, signal = null } = {}) {
   const hosts = YT_INVIDIOUS_HOSTS.filter((host) => {
     const base = ytInvidiousHostBase(host);
     if (!base) return false;
@@ -1930,10 +2364,19 @@ async function ytResolveInvidious(videoId, { excluded = new Set(), skipped = new
     return true;
   });
   if (!hosts.length) throw new Error('Invidious: все зеркала пропущены');
+  // One controller cancels every losing mirror as soon as a validated stream
+  // lands (or the OuterTube race/Invidious race settles elsewhere), so failed
+  // and slower hosts stop spending sockets and CPU in the background.
+  const raceCtrl = new AbortController();
+  const onOuterAbort = () => raceCtrl.abort();
+  if (signal) {
+    if (signal.aborted) raceCtrl.abort();
+    else signal.addEventListener('abort', onOuterAbort, { once: true });
+  }
   let entry;
   try {
     entry = await ytRaceWithTimeout(
-      hosts.map((host) => ytInvidiousFromHost(host, videoId, excluded)),
+      hosts.map((host) => ytInvidiousFromHost(host, videoId, excluded, raceCtrl.signal)),
       YT_INVIDIOUS_TOTAL_TIMEOUT_MS
     );
   } catch (agg) {
@@ -1941,6 +2384,9 @@ async function ytResolveInvidious(videoId, { excluded = new Set(), skipped = new
       .map(ytErrorText)
       .slice(0, 6);
     throw new Error(`Invidious: ${errors.join('; ')}`);
+  } finally {
+    raceCtrl.abort();
+    if (signal) signal.removeEventListener('abort', onOuterAbort);
   }
   ytAudioCache.set(videoId, entry);
   if (ytAudioCache.size > 256) ytAudioCache.delete(ytAudioCache.keys().next().value);
@@ -1951,7 +2397,7 @@ async function ytResolveInvidious(videoId, { excluded = new Set(), skipped = new
 const ytResolveInflight = new Map();
 const ytNegativeCache = new Map();
 
-async function ytPlayerProfile(videoId, profile, session, excluded) {
+async function ytPlayerProfile(videoId, profile, session, excluded, signal = null) {
   const res = await ytPost(
     YT_PLAYER_URL,
     {
@@ -1967,13 +2413,14 @@ async function ytPlayerProfile(videoId, profile, session, excluded) {
       ...(session && session.visitorData ? { 'x-goog-visitor-id': session.visitorData } : {}),
       ...(session && session.cookie ? { cookie: session.cookie } : {}),
     },
-    10000
+    10000,
+    signal
   );
   if (!res.ok) {
     if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
     throw new Error(`${profile.name}: HTTP ${res.status}`);
   }
-  const data = await res.json();
+  const data = await readResponseBody(res, 10000, 'json', 2 * 1024 * 1024);
   const playability = (data && data.playabilityStatus) || {};
   const status = String(playability.status || '');
   if (status !== 'OK') {
@@ -2059,23 +2506,32 @@ async function ytResolveAudio(videoId, { excludeUrls = null, skipProfiles = null
     // InnerTube and Invidious race from the same tick: InnerTube answers
     // fastest on networks YouTube does not bot-check, while Invidious starts
     // without a stagger so its first validated host is never delayed.
+    const invidiousAbort = new AbortController();
+    const tubeAbort = new AbortController();
     const invidiousTask = (async () => {
       if (skipped.has('INVIDIOUS')) throw new Error('YouTube: Invidious пропущен');
-      return ytResolveInvidious(videoId, { excluded, skipped, ctx });
+      return ytResolveInvidious(videoId, { excluded, skipped, ctx, signal: invidiousAbort.signal });
     })();
     const innerTubeTask = (async () => {
       const session = await ytGetVisitor();
+      if (tubeAbort.signal.aborted) throw new Error('YouTube: отменено');
       const tasks = [];
       for (const profile of YT_PROFILES) {
         if (skipped.has(profile.name)) continue;
-        tasks.push(ytPlayerProfile(videoId, profile, session, excluded));
+        tasks.push(ytPlayerProfile(videoId, profile, session, excluded, tubeAbort.signal));
       }
-      if (!skipped.has('HTML')) tasks.push(ytResolveAudioHtml(videoId, excluded, session));
+      if (!skipped.has('HTML')) tasks.push(ytResolveAudioHtml(videoId, excluded, session, tubeAbort.signal));
       if (!tasks.length) throw new Error('YouTube: все профили пропущены');
       return Promise.any(tasks);
     })();
     try {
-      const entry = await ytRaceWithTimeout([innerTubeTask, invidiousTask], YT_RESOLVE_TOTAL_TIMEOUT_MS);
+      let entry;
+      try {
+        entry = await ytRaceWithTimeout([innerTubeTask, invidiousTask], YT_RESOLVE_TOTAL_TIMEOUT_MS);
+      } finally {
+        invidiousAbort.abort();
+        tubeAbort.abort();
+      }
       ytNegativeCache.delete(videoId);
       // Every winner must land in the colo edge cache, not just Invidious:
       // HLS playlist/init/segment requests arrive in fresh isolates where the
@@ -2196,9 +2652,10 @@ async function handleYtStream(request, url, ctx = null) {
   const skipProfiles = new Set();
   let entry = tokenEntry;
 
-  async function openChunk(rangeStart, rangeEnd, { allowSwitchProfile = true, tries = 0 } = {}) {
+  async function openChunk(rangeStart, rangeEnd, { allowSwitchProfile = true, tries = 0, signal = null } = {}) {
     const maxTries = tries || YT_PROFILES.length + 1;
     for (let attempt = 0; attempt < maxTries; attempt++) {
+      if (signal && signal.aborted) throw new Error('YouTube stream: запрос отменён');
       if (!entry) entry = await ytResolveAudio(id, { excludeUrls: excluded, skipProfiles, ctx });
       const headers = {
         'user-agent': entry.ua,
@@ -2211,8 +2668,13 @@ async function handleYtStream(request, url, ctx = null) {
       }
       let res = null;
       try {
-        res = await fetchWithTimeout(entry.url, { method: 'GET', headers }, 20000);
+        res = await fetchWithTimeout(
+          entry.url,
+          { method: 'GET', headers, ...(signal ? { signal } : {}) },
+          20000
+        );
       } catch (e) {
+        if (signal && signal.aborted) throw e;
         if (attempt + 1 >= maxTries) throw e;
       }
       if (res && (res.status === 200 || res.status === 206)) return res;
@@ -2382,34 +2844,60 @@ async function handleYtStream(request, url, ctx = null) {
   }
 
   if (!firstBuf) {
-    try {
-      firstBuf = new Uint8Array(await first.arrayBuffer());
-    } catch (e) {
-      return fail(`YouTube stream: ${e && e.message ? e.message : e}`, 502);
+    const headerRange = ytParseContentRange(first.headers.get('content-range'));
+    if (first.status === 206 && headerRange && headerRange.total) total = headerRange.total;
+    // 206 responses stream straight from the upstream body: buffering the whole
+    // 256 KiB first range before responding added its full download time to
+    // every cold start. Non-206 or unknown-size responses still buffer below.
+    const canStream =
+      first.status === 206 &&
+      total > 0 &&
+      first.body &&
+      typeof first.body.getReader === 'function';
+    if (!canStream) {
+      try {
+        firstBuf = new Uint8Array(await first.arrayBuffer());
+      } catch (e) {
+        return fail(`YouTube stream: ${e && e.message ? e.message : e}`, 502);
+      }
     }
   }
   const cr = ytParseContentRange(first.headers.get('content-range'));
-  if (first.status === 200) {
-    if (!total || firstBuf.length > total) total = firstBuf.length;
+  if (firstBuf) {
+    if (first.status === 200) {
+      if (!total || firstBuf.length > total) total = firstBuf.length;
+    } else if (cr && cr.total) {
+      total = cr.total;
+    }
+    if (!total) total = desiredEnd != null ? desiredEnd + 1 : desiredStart + firstBuf.length;
   } else if (cr && cr.total) {
     total = cr.total;
   }
-  if (!total) total = desiredEnd != null ? desiredEnd + 1 : desiredStart + firstBuf.length;
+  if (!total) {
+    if (first.body && first.body.cancel) first.body.cancel().catch(() => {});
+    return fail('YouTube stream: неизвестный размер потока', 502);
+  }
   if (desiredEnd == null) desiredEnd = total - 1;
   desiredEnd = Math.min(desiredEnd, total - 1);
-  if (desiredStart >= total || desiredEnd < desiredStart) return ytRange416(total);
-
-  if (first.status === 200) {
-    // Upstream ignored Range and returned the whole file: keep only the slice.
-    const from = desiredStart;
-    const to = Math.min(desiredEnd + 1, firstBuf.length);
-    firstBuf = firstBuf.slice(from, to);
+  if (desiredStart >= total || desiredEnd < desiredStart) {
+    if (first.body && first.body.cancel) first.body.cancel().catch(() => {});
+    return ytRange416(total);
   }
-  const maxFirst = desiredEnd - desiredStart + 1;
-  if (firstBuf.length > maxFirst) firstBuf = firstBuf.slice(0, maxFirst);
-  if (!firstBuf.length) return fail('YouTube stream: пустой ответ', 502);
+
+  if (firstBuf) {
+    if (first.status === 200) {
+      // Upstream ignored Range and returned the whole file: keep only the slice.
+      const from = desiredStart;
+      const to = Math.min(desiredEnd + 1, firstBuf.length);
+      firstBuf = firstBuf.slice(from, to);
+    }
+    const maxFirst = desiredEnd - desiredStart + 1;
+    if (firstBuf.length > maxFirst) firstBuf = firstBuf.slice(0, maxFirst);
+    if (!firstBuf.length) return fail('YouTube stream: пустой ответ', 502);
+  }
 
   const status = 206;
+  const maxFirst = desiredEnd - desiredStart + 1;
   const headers = {
     'content-type': contentType,
     'accept-ranges': 'bytes',
@@ -2419,54 +2907,93 @@ async function handleYtStream(request, url, ctx = null) {
     ...CORS_HEADERS,
   };
 
-  let sentFirst = false;
   let nextOffset = desiredStart;
   let cancelled = false;
+  let pendingBuf = firstBuf;
+  let reader = firstBuf ? null : first.body.getReader();
+  const streamAbort = new AbortController();
   const body = new ReadableStream({
     async pull(controller) {
       try {
         if (cancelled) return;
-        if (sentFirst && nextOffset > desiredEnd) {
-          controller.close();
-          return;
-        }
-        let bytes;
-        if (!sentFirst) {
-          sentFirst = true;
-          bytes = firstBuf;
-        } else {
-          const end = Math.min(nextOffset + YT_STREAM_CHUNK - 1, desiredEnd);
-          const res = await openChunk(nextOffset, end, { allowSwitchProfile: false, tries: 4 });
-          if (!res) {
-            controller.error(new Error('YouTube stream: все форматы отклонили запрос'));
-            return;
+        while (nextOffset <= desiredEnd) {
+          let chunk = null;
+          if (pendingBuf) {
+            chunk = pendingBuf;
+            pendingBuf = null;
+          } else if (reader) {
+            const read = await reader.read();
+            if (cancelled) return;
+            if (read.done) {
+              reader = null;
+              continue;
+            }
+            if (read.value && read.value.length) chunk = read.value;
+          } else {
+            const end = Math.min(nextOffset + YT_STREAM_CHUNK - 1, desiredEnd);
+            const res = await openChunk(nextOffset, end, {
+              allowSwitchProfile: false,
+              tries: 4,
+              signal: streamAbort.signal,
+            });
+            if (cancelled) {
+              if (res && res.body && res.body.cancel) res.body.cancel().catch(() => {});
+              return;
+            }
+            if (!res) throw new Error('YouTube stream: все форматы отклонили запрос');
+            if (res.status !== 200 && res.status !== 206) {
+              if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+              throw new Error(`YouTube stream HTTP ${res.status}`);
+            }
+            if (res.status === 200) {
+              const whole = new Uint8Array(await res.arrayBuffer());
+              pendingBuf = nextOffset > 0 ? whole.subarray(nextOffset) : whole;
+              continue;
+            }
+            if (!res.body || typeof res.body.getReader !== 'function') {
+              pendingBuf = new Uint8Array(await res.arrayBuffer());
+              continue;
+            }
+            reader = res.body.getReader();
+            continue;
           }
-          if (res.status !== 200 && res.status !== 206) {
-            if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
-            controller.error(new Error(`YouTube stream HTTP ${res.status}`));
-            return;
-          }
-          bytes = new Uint8Array(await res.arrayBuffer());
-          if (res.status === 200) {
-            if (nextOffset > 0) bytes = bytes.slice(nextOffset);
-          }
+          if (!chunk || !chunk.length) continue;
           const remaining = desiredEnd - nextOffset + 1;
-          if (bytes.length > remaining) bytes = bytes.slice(0, remaining);
-        }
-        if (cancelled) return;
-        if (!bytes || !bytes.length) {
-          controller.error(new Error('YouTube stream: пустой фрагмент'));
+          const out = chunk.length > remaining ? chunk.subarray(0, remaining) : chunk;
+          nextOffset += out.length;
+          if (cancelled) return;
+          controller.enqueue(out);
+          if (nextOffset > desiredEnd) {
+            if (reader) {
+              const doneReader = reader;
+              reader = null;
+              try {
+                doneReader.cancel().catch(() => {});
+              } catch {
+                // connection already closed
+              }
+            }
+            controller.close();
+          }
           return;
         }
-        controller.enqueue(bytes);
-        nextOffset += bytes.length;
-        if (nextOffset > desiredEnd) controller.close();
+        controller.close();
       } catch (e) {
-        controller.error(e);
+        if (!cancelled) controller.error(e);
       }
     },
     cancel() {
       cancelled = true;
+      streamAbort.abort();
+      if (reader) {
+        const openReader = reader;
+        reader = null;
+        try {
+          openReader.cancel().catch(() => {});
+        } catch {
+          // already closed
+        }
+      }
     },
   });
   return new Response(body, { status, headers });
@@ -2586,7 +3113,7 @@ async function ytFetchFirstBytes(id, end, ctx = null, seedEntry = null) {
     if (res.status === 200 || res.status === 206) {
       let bytes;
       try {
-        bytes = new Uint8Array(await res.arrayBuffer());
+        bytes = await readResponseBody(res, 20000, 'bytes', 256 * 1024);
       } catch (e) {
         lastErr = e;
         skipEntry(entry);
@@ -3823,6 +4350,353 @@ async function handleSpotifyLink(request, url) {
   }
 }
 
+function vkIdBase64Url(bytes) {
+  let binary = '';
+  for (const b of bytes) binary += String.fromCharCode(b);
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function vkIdRandom(bytes) {
+  const buf = new Uint8Array(bytes);
+  crypto.getRandomValues(buf);
+  return vkIdBase64Url(buf);
+}
+
+async function vkIdChallenge(verifier) {
+  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier));
+  return vkIdBase64Url(new Uint8Array(digest));
+}
+
+async function vkIdStateSave(env, state, verifier) {
+  const value = JSON.stringify({ verifier, at: Date.now() });
+  if (env && env.ACCOUNTS && typeof env.ACCOUNTS.put === 'function') {
+    await env.ACCOUNTS.put(`vkid:state:${state}`, value, { expirationTtl: VK_ID_STATE_TTL_SECONDS });
+    return;
+  }
+  vkIdStateMem.set(state, { value, exp: Date.now() + VK_ID_STATE_TTL_SECONDS * 1000 });
+  if (vkIdStateMem.size > 256) vkIdStateMem.delete(vkIdStateMem.keys().next().value);
+}
+
+async function vkIdStateTake(env, state) {
+  if (env && env.ACCOUNTS && typeof env.ACCOUNTS.get === 'function') {
+    const value = await env.ACCOUNTS.get(`vkid:state:${state}`);
+    if (env.ACCOUNTS.delete) {
+      try {
+        await env.ACCOUNTS.delete(`vkid:state:${state}`);
+      } catch {
+        // deleting a spent PKCE entry is best-effort; the TTL reaps it too
+      }
+    }
+    if (!value) return null;
+    try {
+      return JSON.parse(value);
+    } catch {
+      return null;
+    }
+  }
+  const hit = vkIdStateMem.get(state);
+  vkIdStateMem.delete(state);
+  if (!hit || hit.exp < Date.now()) return null;
+  try {
+    return JSON.parse(hit.value);
+  } catch {
+    return null;
+  }
+}
+
+function vkIdAppRedirect(params) {
+  const hash = params.toString();
+  return new Response(null, {
+    status: 302,
+    headers: {
+      location: hash ? `${VK_ID_APP_ORIGIN}/#${hash}` : `${VK_ID_APP_ORIGIN}/`,
+      'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer',
+    },
+  });
+}
+
+function vkIdAppError(error, description = '') {
+  const out = new URLSearchParams();
+  out.set('vk_id_error', String(error || 'vk_id_failed').slice(0, 128));
+  if (description) out.set('vk_id_error_description', String(description).slice(0, 300));
+  return vkIdAppRedirect(out);
+}
+
+async function handleVkIdLogin(env) {
+  const state = vkIdRandom(32);
+  const verifier = vkIdRandom(48);
+  try {
+    await vkIdStateSave(env, state, verifier);
+  } catch (e) {
+    return vkIdAppError('state_store', e && e.message ? e.message : 'не удалось сохранить состояние входа');
+  }
+  const challenge = await vkIdChallenge(verifier);
+  const qs = new URLSearchParams({
+    v: '2.6.14',
+    sdk_type: 'vkid',
+    app_id: VK_ID_APP_ID,
+    redirect_uri: VK_ID_REDIRECT_URI,
+    lang_id: '3',
+    scheme: 'bright_light',
+    code_challenge: challenge,
+    code_challenge_method: 's256',
+    client_id: VK_ID_APP_ID,
+    response_type: 'code',
+    scope: '',
+    state,
+  });
+  return new Response(null, {
+    status: 302,
+    headers: {
+      location: `${VK_ID_AUTHORIZE_URL}?${qs.toString()}`,
+      'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer',
+    },
+  });
+}
+
+async function exchangeVkIdCode(code, verifier, state, deviceId) {
+  const qs = new URLSearchParams({
+    grant_type: 'authorization_code',
+    redirect_uri: VK_ID_REDIRECT_URI,
+    client_id: VK_ID_APP_ID,
+    code_verifier: verifier,
+    state,
+  });
+  if (deviceId) qs.set('device_id', deviceId);
+  let res;
+  let text = '';
+  try {
+    res = await fetchWithTimeout(
+      `${VK_ID_OAUTH_URL}?${qs.toString()}`,
+      {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/x-www-form-urlencoded',
+          'user-agent': VK_WEB_UA,
+        },
+        body: new URLSearchParams({ code }).toString(),
+      },
+      20000
+    );
+    text = await res.text();
+  } catch (e) {
+    return { ok: false, error: 'network', error_description: e && e.message ? e.message : 'сеть' };
+  }
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    return { ok: false, error: `http_${res.status}`, error_description: 'VK ID вернул не JSON' };
+  }
+  if (!data || typeof data !== 'object') {
+    return { ok: false, error: `http_${res.status}`, error_description: 'пустой ответ VK ID' };
+  }
+  if (data.error) {
+    return {
+      ok: false,
+      error: String(data.error),
+      error_description: String(data.error_description || ''),
+    };
+  }
+  const accessToken = String(data.access_token || '');
+  if (!accessToken) return { ok: false, error: 'no_token', error_description: 'VK ID не вернул access_token' };
+  return {
+    ok: true,
+    access_token: accessToken,
+    expires_in: Number(data.expires_in) || 3600,
+    user_id: String(data.user_id || ''),
+  };
+}
+
+async function handleVkIdCallback(url, env) {
+  const error = url.searchParams.get('error') || '';
+  const errorDesc = url.searchParams.get('error_description') || '';
+  if (error) return vkIdAppError(error, errorDesc);
+  const code = url.searchParams.get('code') || '';
+  const state = url.searchParams.get('state') || '';
+  const deviceId = url.searchParams.get('device_id') || '';
+  if (!code) return vkIdAppError('no_code', 'VK ID не вернул код авторизации');
+  if (!state) return vkIdAppError('no_state', 'VK ID не вернул state');
+  const saved = await vkIdStateTake(env, state);
+  if (!saved || !saved.verifier) {
+    return vkIdAppError('state_expired', 'состояние входа устарело — попробуй ещё раз');
+  }
+  // VK ID access tokens are bound to the egress IP that exchanged the code.
+  // Hand the one-time code and PKCE verifier to the PWA server over HTTPS so
+  // it exchanges the code and later calls VK API from its stable IP.
+  const forward = new URLSearchParams();
+  forward.set('code', code);
+  forward.set('state', state);
+  if (deviceId) forward.set('device_id', deviceId);
+  forward.set('verifier', saved.verifier);
+  return new Response(null, {
+    status: 302,
+    headers: {
+      location: `https://45.87.245.127.sslip.io/api/vkid-callback?${forward.toString()}`,
+      'cache-control': 'no-store',
+      'referrer-policy': 'no-referrer',
+    },
+  });
+}
+
+async function handleVkIdApi(request, url) {
+  const method = url.pathname.replace(/^\/vkid\//, '').replace(/[^a-zA-Z0-9._]/g, '');
+  if (!method) return fail('missing method', 400);
+  const auth = request.headers.get('authorization') || '';
+  const bearer = auth.replace(/^Bearer\s+/i, '').trim();
+  const token = bearer || String(request.headers.get('x-vk-token') || '').trim();
+  if (!token || token.length > 4096) return fail('missing VK ID token', 401);
+  const params = new URLSearchParams(url.search.startsWith('?') ? url.search.slice(1) : '');
+  params.delete('access_token');
+  if (!params.get('v')) params.set('v', VK_ID_API_VERSION);
+  if (!params.get('lang')) params.set('lang', 'ru');
+  if (request.method !== 'GET' && request.method !== 'HEAD') {
+    const raw = await readBodyText(request);
+    if (raw) {
+      const ct = request.headers.get('content-type') || '';
+      if (ct.toLowerCase().includes('application/json')) {
+        try {
+          const obj = JSON.parse(raw);
+          if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+            for (const [k, v] of Object.entries(obj)) {
+              if (v !== undefined && v !== null && v !== '') params.set(k, String(v));
+            }
+          }
+        } catch {
+          return fail('bad json body', 400);
+        }
+      } else {
+        for (const [k, v] of new URLSearchParams(raw)) params.set(k, v);
+      }
+    }
+  }
+  const target = `${VK_ID_API}${encodeURIComponent(method)}?${params.toString()}`;
+  let res;
+  let text = '';
+  try {
+    res = await fetchWithTimeout(
+      target,
+      {
+        method: 'GET',
+        headers: {
+          accept: 'application/json',
+          authorization: `Bearer ${token}`,
+          'user-agent': VK_WEB_UA,
+        },
+      },
+      25000
+    );
+    text = await res.text();
+  } catch (e) {
+    return fail(`VK ID API: ${e && e.message ? e.message : e}`, 502);
+  }
+  return new Response(text, {
+    status: res.status,
+    headers: {
+      'content-type': 'application/json; charset=utf-8',
+      'cache-control': 'no-store',
+      ...CORS_HEADERS,
+    },
+  });
+}
+
+async function handleVkIdExchange(request) {
+  const noStore = { 'cache-control': 'no-store' };
+  if (request.method !== 'POST') return json({ ok: false, error: 'POST required' }, 405, noStore);
+  const raw = await readBodyText(request);
+  if (raw.length > 8192) return json({ ok: false, error: 'слишком большой запрос' }, 413, noStore);
+  let body = null;
+  try {
+    body = JSON.parse(raw || '{}');
+  } catch {
+    return json({ ok: false, error: 'некорректный JSON' }, 400, noStore);
+  }
+  if (!body || typeof body !== 'object' || Array.isArray(body)) {
+    return json({ ok: false, error: 'некорректный JSON' }, 400, noStore);
+  }
+  const code = vkLoginClean(body.code, 4096);
+  const codeVerifier = vkLoginClean(body.code_verifier, 256);
+  const state = vkLoginClean(body.state, 512);
+  const deviceId = vkLoginClean(body.device_id, 256);
+  if (!code || !codeVerifier) {
+    return json({ ok: false, error: 'нужны code и code_verifier' }, 400, noStore);
+  }
+  const qs = new URLSearchParams({
+    grant_type: 'authorization_code',
+    redirect_uri: VK_ID_REDIRECT_URI,
+    client_id: VK_ID_APP_ID,
+    code_verifier: codeVerifier,
+  });
+  if (state) qs.set('state', state);
+  if (deviceId) qs.set('device_id', deviceId);
+  let res;
+  let text = '';
+  try {
+    res = await fetchWithTimeout(
+      `${VK_ID_OAUTH_URL}?${qs.toString()}`,
+      {
+        method: 'POST',
+        headers: {
+          accept: 'application/json',
+          'content-type': 'application/x-www-form-urlencoded',
+          'user-agent': VK_WEB_UA,
+        },
+        body: new URLSearchParams({ code }).toString(),
+      },
+      20000
+    );
+    text = await res.text();
+  } catch (e) {
+    return json(
+      { ok: false, error: 'VK ID недоступен: ' + (e && e.message ? e.message : 'сеть') },
+      502,
+      noStore
+    );
+  }
+  let data = null;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = null;
+  }
+  if (!data || typeof data !== 'object') {
+    return json({ ok: false, error: `VK ID вернул не JSON (${res.status})` }, 502, noStore);
+  }
+  if (data.error) {
+    return json(
+      {
+        ok: false,
+        error: String(data.error),
+        error_description: String(data.error_description || ''),
+        state: String(data.state || ''),
+      },
+      200,
+      noStore
+    );
+  }
+  const accessToken = String(data.access_token || '');
+  if (!accessToken) return json({ ok: false, error: 'VK ID не вернул access_token' }, 502, noStore);
+  return json(
+    {
+      ok: true,
+      access_token: accessToken,
+      refresh_token: String(data.refresh_token || ''),
+      token_type: String(data.token_type || 'Bearer'),
+      expires_in: Number(data.expires_in) || 3600,
+      user_id: String(data.user_id || ''),
+      id_token: String(data.id_token || ''),
+      scope: String(data.scope || ''),
+    },
+    200,
+    noStore
+  );
+}
+
+configureVkWeb({ getVkWebToken, callVkWebMethod, VK_WEB_VERSION });
+
 export async function handle(request, env = {}, ctx = null) {
   const url = new URL(request.url);
   if (request.method === 'OPTIONS') {
@@ -3862,6 +4736,19 @@ export async function handle(request, env = {}, ctx = null) {
     if (url.pathname === '/yt/hls' || url.pathname === '/yt/hls.m3u8') return await handleYtHls(request, url, ctx);
     if (url.pathname === '/yt/hls-init') return await handleYtHlsInit(request, url, ctx);
     if (url.pathname === '/yt/stream') return await handleYtStream(request, url, ctx);
+    if (url.pathname === '/vk-login') return await handleVkIdLogin(env);
+    if (url.pathname === '/vk-callback') return await handleVkIdCallback(url, env);
+    if (url.pathname === '/vkid/exchange') return await handleVkIdExchange(request);
+    if (url.pathname.startsWith('/vkid/')) return await handleVkIdApi(request, url);
+    if (url.pathname === '/vklogin/token') return await handleVkLogin(request);
+    if (url.pathname === '/vklogin/qr/start') return await handleVkQrStart(request, url, env);
+    if (url.pathname === '/vklogin/qr/poll') return await handleVkQrPoll(request, url, env);
+    if (url.pathname === '/vklogin/web/start') return await handleVkWebStart(request, url, env, ctx);
+    if (url.pathname === '/vklogin/web/status' || url.pathname === '/vklogin/web/continue')
+      return await handleVkWebStatus(request, url, env, ctx);
+    if (url.pathname === '/vklogin/web/complete') return await handleVkWebComplete(request, url, env, ctx);
+    if (url.pathname === '/vklogin/web/otp') return await handleVkWebOtp(request, url, env, ctx);
+    if (url.pathname.startsWith('/vklogin/captcha/')) return await handleVkCaptcha(request, url, env, ctx);
     if (url.pathname.startsWith('/vkweb/')) return await handleVkWeb(request, url);
     if (url.pathname.startsWith('/vk/') || url.pathname.startsWith('/vklegacy/') || url.pathname.startsWith('/vkkate/')) {
       return await handleVk(request, url);

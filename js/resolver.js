@@ -89,10 +89,14 @@ export function createInternetSearch(
     };
 
     let scPromise;
-    try {
-      scPromise = Promise.resolve(api.scSearch(q, limit));
-    } catch (e) {
-      scPromise = Promise.reject(e);
+    if (isDirectApi(api)) {
+      scPromise = Promise.resolve([]);
+    } else {
+      try {
+        scPromise = Promise.resolve(api.scSearch(q, limit));
+      } catch (e) {
+        scPromise = Promise.reject(e);
+      }
     }
     let ytPromise;
     try {
@@ -161,7 +165,15 @@ export function createInternetSearch(
     if (!hit || now() - hit.at >= ttlMs) return null;
     return { ...hit.data, cached: true, ms: 0 };
   };
+  searchInternet.clear = () => {
+    cache.clear();
+    pending.clear();
+  };
   return searchInternet;
+}
+
+function isDirectApi(api) {
+  return !!(api && typeof api.isDirect === 'function' && api.isDirect());
 }
 
 function errorText(error) {
@@ -324,7 +336,7 @@ async function streamFor(api, provider, providerId) {
  * raced with Promise.any so one blocked hostname cannot stall the track.
  */
 function ytWorkerAttempts(api, providerId, meta = {}, skipped = new Set(), probe = null, fromSourceMap = false) {
-  if (!api || skipYtKind(skipped, 'worker')) return [];
+  if (!api || isDirectApi(api) || skipYtKind(skipped, 'worker')) return [];
   let candidates = [];
   try {
     if (typeof api.ytStreamCandidates === 'function') {
@@ -508,7 +520,7 @@ function ytAltHlsAttempt(api, providerId, meta = {}, skipped = new Set()) {
  * resolves the stream and caches it) before the player switches to HLS.
  */
 function ytProxyHlsAttempt(api, providerId, meta = {}, skipped = new Set(), probe = null) {
-  if (!api || (typeof api.ytProxyHls !== 'function' && typeof api.ytProxyHlsCandidates !== 'function')) return null;
+  if (!api || isDirectApi(api) || (typeof api.ytProxyHls !== 'function' && typeof api.ytProxyHlsCandidates !== 'function')) return null;
   if (skipYtKind(skipped, 'proxy-hls')) return null;
   return (async () => {
     const id = String(providerId);
@@ -577,6 +589,7 @@ function ytProxyHlsAttempt(api, providerId, meta = {}, skipped = new Set(), prob
  * usable at all.
  */
 function ytHlsAttempt(api, providerId, meta = {}, skipped = new Set(), probe = null) {
+  if (isDirectApi(api)) return ytAltHlsAttempt(api, providerId, meta, skipped);
   if (skipYtKind(skipped, 'hls')) return null;
   const canProxy = !!(
     api &&
@@ -694,7 +707,7 @@ function ytAttemptsFor(api, providerId, meta = {}, skipped = new Set(), probe = 
   attempts.push(...ytDirectProbedAttempts(api, providerId, meta, skipped, probe));
   const altApi = ytAltApiAttempt(api, providerId, meta, skipped, probe);
   if (altApi) attempts.push(altApi);
-  attempts.push(...ytWorkerAttempts(api, providerId, meta, skipped, probe, fromSourceMap));
+  if (!isDirectApi(api)) attempts.push(...ytWorkerAttempts(api, providerId, meta, skipped, probe, fromSourceMap));
   if (includeAltHls) {
     const altHls = ytAltHlsAttempt(api, providerId, meta, skipped);
     if (altHls) attempts.push(altHls);
@@ -757,6 +770,20 @@ export async function probeStream(stream, { timeoutMs = 8000, fetchImpl = null }
       signal: controller ? controller.signal : undefined,
     });
     if (res && (res.status === 200 || res.status === 206)) {
+      const contentType = String(
+        (res.headers && typeof res.headers.get === 'function' && res.headers.get('content-type')) || ''
+      ).toLowerCase();
+      const isHls = stream.protocol === 'hls' || /\.m3u8(?:$|[?#])/i.test(url);
+      if (/text\/html|application\/xhtml\+xml/.test(contentType)) {
+        throw new Error('прокси вернул HTML вместо аудиопотока');
+      }
+      if (isHls) {
+        const text = typeof res.text === 'function' ? await res.text() : '';
+        if (!/^\uFEFF?\s*#EXTM3U/.test(text)) {
+          throw new Error('прокси вернул не HLS-плейлист');
+        }
+        return stream;
+      }
       if (res.body && typeof res.body.cancel === 'function') {
         try {
           await res.body.cancel();
@@ -857,7 +884,7 @@ export async function resolveTrackStream(
         return embed;
       }
     }
-    if (!skipped.has(provider)) {
+    if (!skipped.has(provider) && !(provider === 'soundcloud' && isDirectApi(api))) {
       if (provider === 'youtube' && typeof probe === 'function' && !skipped.has('soundcloud')) {
         // YouTube's native stream is bot-checked on the proxy for most music
         // videos; race the native probe against a SoundCloud match so a tap
@@ -952,6 +979,7 @@ export async function resolveCatalogTrack(
   { sourceMap = {}, preferredSource = '', skip = [], probe = null, preferHls = false, mobile = false } = {}
 ) {
   const skipped = skip instanceof Set ? skip : new Set(skip || []);
+  const direct = isDirectApi(api);
   const forced = forcedSource(preferredSource);
   const errors = [];
   const cached = sourceMap[track.id];
@@ -980,7 +1008,7 @@ export async function resolveCatalogTrack(
       matchArtist: String(cached.matchArtist || ''),
     };
     if (cachedProvider === 'youtube') cachedYtCandidate = { providerId: cachedId, ...cachedMeta };
-    if (!skipped.has(cachedProvider) && (!forced || cachedProvider === forced)) {
+    if (!skipped.has(cachedProvider) && (!direct || cachedProvider !== 'soundcloud') && (!forced || cachedProvider === forced)) {
       if (cachedProvider === 'youtube') {
         const cachedYtMeta = { ...cachedMeta, fromSourceMap: true };
         const ytAttempts = ytAttemptsFor(api, cachedId, cachedYtMeta, skipped, probe, {
@@ -1020,7 +1048,7 @@ export async function resolveCatalogTrack(
   const q = `${track.artist || ''} ${track.title || ''}`.trim();
   if (q.length < 2) throw new Error('пустое название трека');
 
-  const wantSc = (!forced || forced === 'soundcloud') && !skipped.has('soundcloud');
+  const wantSc = !direct && (!forced || forced === 'soundcloud') && !skipped.has('soundcloud');
   const wantYt = (!forced || forced === 'youtube') && !skipped.has('youtube');
   // SoundCloud and YouTube searches start together: whichever source matches
   // is ready without waiting out a second search round-trip, and a later
@@ -1129,7 +1157,9 @@ export async function resolveCatalogTrack(
 
   const message = forced
     ? `Трек не найден в выбранном источнике ${sourceLabel(forced)}${errors.length ? ` (${errors.join('; ')})` : ''}`
-    : `Трек не найден в SoundCloud и YouTube${errors.length ? ` (${errors.join('; ')})` : ''}`;
+    : direct
+      ? `Трек не найден в YouTube${errors.length ? ` (${errors.join('; ')})` : ''}`
+      : `Трек не найден в SoundCloud и YouTube${errors.length ? ` (${errors.join('; ')})` : ''}`;
   const err = new Error(message);
   err.providerErrors = errors;
   throw err;

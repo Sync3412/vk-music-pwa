@@ -205,4 +205,62 @@ async function withFetchMock(mock, fn) {
   assert.equal(res.status, 400);
 }
 
+// VK now also issues the session as remixsid6: /vkweb accepts it and forwards it
+{
+  const calls = [];
+  await withFetchMock(
+    async (url, opts) => {
+      calls.push({ url: String(url), opts });
+      if (String(url).startsWith('https://login.vk.ru/')) {
+        return jsonResponse({ type: 'ok', data: { access_token: 'vk1.a.SIX', expires: 3600 } });
+      }
+      if (String(url).startsWith('https://api.vk.ru/method/users.get')) {
+        return jsonResponse({ response: [{ id: 61 }] });
+      }
+      throw new Error('unexpected fetch ' + url);
+    },
+    async () => {
+      const res = await handle(
+        new Request('https://proxy.test/vkweb/users.get', {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ p: 'P6', remixsid6: 'SIX6', params: {} }),
+        })
+      );
+      const body = await res.json();
+      assert.equal(res.status, 200);
+      assert.equal(body.response[0].id, 61);
+    }
+  );
+  assert.equal(calls[0].opts.headers.cookie, 'p=P6; remixsid6=SIX6');
+}
+
+// VK ID token is forwarded in Authorization: Bearer, not in the query string
+{
+  const calls = [];
+  await withFetchMock(
+    async (url, opts) => {
+      calls.push({ url: String(url), opts });
+      return jsonResponse({ response: [{ id: 55 }] });
+    },
+    async () => {
+      const req = new Request('https://proxy.test/vkid/users.get?fields=photo_100', {
+        headers: { authorization: 'Bearer vkid_access_1' },
+      });
+      const res = await handle(req);
+      const body = await res.json();
+      assert.equal(res.status, 200);
+      assert.equal(body.response[0].id, 55);
+    }
+  );
+  assert.equal(calls.length, 1);
+  const u = new URL(calls[0].url);
+  assert.equal(u.origin + u.pathname, 'https://api.vk.com/method/users.get');
+  assert.equal(u.searchParams.get('access_token'), null);
+  assert.equal(u.searchParams.get('v'), '5.199');
+  assert.equal(u.searchParams.get('fields'), 'photo_100');
+  assert.equal(calls[0].opts.method, 'GET');
+  assert.equal(calls[0].opts.headers.authorization, 'Bearer vkid_access_1');
+}
+
 console.log('vk-proxy.test.mjs: PASS');
