@@ -44,6 +44,49 @@ const VK_KATE_API = 'https://api.vk.com/method/';
 const VK_LEGACY_API = 'https://api.vk.com/method/';
 const VK_KATE_VERSION = '5.131';
 const VK_WEB_TOKEN_URL = 'https://login.vk.ru/?act=web_token';
+// QR login state and its VK egress IP must live on one stable host. Cloudflare
+// Workers egress rotates per request, so edge runtimes relay QR start/poll to
+// the VPS Node relay, which talks to VK directly from a single IP.
+const VK_QR_RELAY_ORIGIN = 'https://45.87.245.127.sslip.io/api';
+
+function vkQrRelayNeeded() {
+  // Workers/Pages with nodejs_compat expose a process shim, so detect the edge
+  // runtime by its navigator string first and relay QR state to the Node host.
+  const ua = typeof navigator !== 'undefined' && navigator ? String(navigator.userAgent || '') : '';
+  if (/Cloudflare/i.test(ua)) return true;
+  return !(typeof process !== 'undefined' && process.versions && process.versions.node);
+}
+
+async function relayVkQrToNode(request, url) {
+  const target = `${VK_QR_RELAY_ORIGIN}${url.pathname}${url.search}`;
+  const headers = { accept: 'application/json' };
+  const contentType = request.headers.get('content-type');
+  if (contentType) headers['content-type'] = contentType;
+  const init = { method: request.method, headers };
+  if (request.method !== 'GET' && request.method !== 'HEAD') init.body = await request.text();
+  try {
+    const res = await fetch(target, { ...init, signal: AbortSignal.timeout(95000) });
+    const text = await res.text();
+    return new Response(text, {
+      status: res.status,
+      headers: {
+        'content-type': res.headers.get('content-type') || 'application/json; charset=utf-8',
+        'cache-control': 'no-store',
+        ...CORS_HEADERS,
+      },
+    });
+  } catch (e) {
+    return json(
+      {
+        ok: false,
+        state: 'network',
+        error: 'VK QR relay: ' + ((e && e.message) || 'сеть недоступна'),
+      },
+      200,
+      { 'cache-control': 'no-store', ...CORS_HEADERS }
+    );
+  }
+}
 const VK_WEB_APP_ID = '6287487';
 const VK_WEB_VERSION = '5.282';
 // Cache web_token per cookie set inside the isolate. VK binds the token to the
@@ -4741,8 +4784,14 @@ export async function handle(request, env = {}, ctx = null) {
     if (url.pathname === '/vkid/exchange') return await handleVkIdExchange(request);
     if (url.pathname.startsWith('/vkid/')) return await handleVkIdApi(request, url);
     if (url.pathname === '/vklogin/token') return await handleVkLogin(request);
-    if (url.pathname === '/vklogin/qr/start') return await handleVkQrStart(request, url, env);
-    if (url.pathname === '/vklogin/qr/poll') return await handleVkQrPoll(request, url, env);
+    if (url.pathname === '/vklogin/qr/start' || url.pathname === '/vklogin/qr/poll') {
+      if (!vkQrRelayNeeded()) {
+        return url.pathname === '/vklogin/qr/start'
+          ? await handleVkQrStart(request, url, env)
+          : await handleVkQrPoll(request, url, env);
+      }
+      return await relayVkQrToNode(request, url);
+    }
     if (url.pathname === '/vklogin/web/start') return await handleVkWebStart(request, url, env, ctx);
     if (url.pathname === '/vklogin/web/status' || url.pathname === '/vklogin/web/continue')
       return await handleVkWebStatus(request, url, env, ctx);

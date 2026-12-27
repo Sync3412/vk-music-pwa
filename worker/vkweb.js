@@ -200,8 +200,13 @@ function vkSkipProxy(url) {
 }
 
 async function vkHttpFetch(url, opts = {}) {
+  // QR login is bound by VK to the egress IP of auth.getAuthCode. WARP/proxy
+  // fallbacks rotate the IP between start and poll, so QR calls opt into a
+  // direct fetch from the single stable Node host.
   const proxy =
-    typeof globalThis !== 'undefined' && !vkSkipProxy(url) ? globalThis.__vkmuProxyFetch : null;
+    !opts.noProxy && typeof globalThis !== 'undefined' && !vkSkipProxy(url)
+      ? globalThis.__vkmuProxyFetch
+      : null;
   if (typeof proxy === 'function') {
     try {
       return await proxy(url, opts);
@@ -560,6 +565,7 @@ async function vkFetch(jar, url, opts = {}) {
       body: opts.body,
       redirect: opts.redirect || 'manual',
       signal: controller.signal,
+      noProxy: !!opts.noProxy,
     });
     jarAbsorb(jar, url, res);
     return res;
@@ -579,7 +585,7 @@ function apiHeaders() {
   };
 }
 
-async function vkApiCall(jar, appId, method, form, version = VK_ID_VERSION) {
+async function vkApiCall(jar, appId, method, form, version = VK_ID_VERSION, extra = {}) {
   const qs = new URLSearchParams({ v: version, client_id: String(appId || VK_ID_APP_ID) });
   const url = `${VK_API_ORIGIN}${method}?${qs.toString()}`;
   try {
@@ -587,6 +593,7 @@ async function vkApiCall(jar, appId, method, form, version = VK_ID_VERSION) {
       method: 'POST',
       headers: apiHeaders(),
       body: new URLSearchParams(form || {}).toString(),
+      noProxy: !!(extra && extra.noProxy),
     });
     const text = await res.text();
     let data = null;
@@ -1420,6 +1427,7 @@ async function qrStartFlow(flow, env) {
     const res = await vkFetch(jar, authPageUrl, {
       redirect: 'follow',
       headers: { accept: 'text/html,application/xhtml+xml', referer: 'https://m.vk.ru/login' },
+      noProxy: true,
     });
     status = res.status;
     html = await res.text();
@@ -1471,7 +1479,7 @@ async function qrStartFlow(flow, env) {
     verification_hash: '',
     force_regenerate: '0',
     anonymous_token: flow.anonymousToken,
-  });
+  }, VK_ID_VERSION, { noProxy: true });
   flow.jar = jarSerialize(jar);
   if (out.netError) return { error: out.netError };
   const err = apiError(out.data);
@@ -1511,6 +1519,7 @@ async function qrNavigateSession(jar, firstUrl, firstMethod = 'POST') {
         method,
         redirect: 'manual',
         timeout: 12000,
+        noProxy: true,
         headers: {
           accept: 'text/html,application/xhtml+xml',
           referer: 'https://id.vk.ru/',
@@ -1601,6 +1610,7 @@ async function qrCompleteLogin(flow, approved, env) {
   try {
     res = await vkFetch(jar, `https://${loginHost}/?act=connect_code_auth`, {
       method: 'POST',
+      noProxy: true,
       headers: {
         origin: 'https://id.vk.ru',
         referer: qr.authPageUrl || 'https://id.vk.ru/',
@@ -1651,7 +1661,11 @@ async function qrCompleteLogin(flow, approved, env) {
     if (nav && nav.error && !hasLoginCookies(cookies)) return { error: nav.error };
   }
   if (!hasLoginCookies(cookies)) {
-    cookies = await settleLoginCookies(jar, data || {}, { maxMs: 4000 });
+    cookies = await settleLoginCookies(jar, data || {}, {
+      maxMs: 4000,
+      fetchPage: (targetJar, targetUrl, fetchOpts = {}) =>
+        vkFetch(targetJar, targetUrl, { ...fetchOpts, noProxy: true }),
+    });
     flow.jar = jarSerialize(jar);
   }
   if (!hasLoginCookies(cookies)) {
@@ -1752,7 +1766,7 @@ export async function handleVkQrPoll(request, url, env) {
     auth_hash: flow.authHash,
     web_auth: '1',
     anonymous_token: flow.anonymousToken,
-  });
+  }, VK_ID_VERSION, { noProxy: true });
   flow.jar = jarSerialize(jar);
   if (out.netError) {
     return json(
