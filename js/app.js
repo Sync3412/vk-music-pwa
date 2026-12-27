@@ -1,8 +1,8 @@
-import { Api } from './api.js?v=73';
+import { Api } from './api.js?v=74';
 import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
 import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS } from './wave.js';
-import { detectDevice, applyDeviceProfile, watchDeviceProfile } from './device.js';
+import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js';
 import * as Account from './account.js';
 import { buildArtistPlaylists, artistKey } from './artists.js';
 import { Player } from './player.js';
@@ -87,6 +87,210 @@ setLogAdmin(!!(accountSync.session && accountSync.session.admin));
 let deviceProfile = detectDevice();
 applyDeviceProfile(deviceProfile);
 api.applyProfile(deviceProfile);
+
+/* ------------------------------------------------------------------ */
+/*  Platform navigation + keyboard adaptation (Android / iOS / desktop) */
+/* ------------------------------------------------------------------ */
+let currentTab = 'home';
+let tabHistoryReady = false;
+const overlayHistory = [];
+let suppressPopstate = 0;
+let swRegistration = null;
+let lastSwCheckAt = 0;
+let viewportFullHeight = 0;
+const platformBackEnabled = () => !!(deviceProfile && deviceProfile.platform === 'android');
+
+function pushHistoryState(nextState) {
+  if (typeof history === 'undefined' || typeof history.pushState !== 'function') return false;
+  try {
+    history.pushState(nextState, '');
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function trackOverlayHistory(name) {
+  if (!platformBackEnabled() || !name) return;
+  if (overlayHistory.includes(name)) return;
+  overlayHistory.push(name);
+  pushHistoryState({ vkmuOverlay: name });
+}
+
+function untrackOverlayHistory(name) {
+  const idx = overlayHistory.lastIndexOf(name);
+  if (idx >= 0) overlayHistory.splice(idx, 1);
+  if (!platformBackEnabled()) return;
+  const st = typeof history !== 'undefined' ? history.state : null;
+  if (st && st.vkmuOverlay === name) {
+    suppressPopstate++;
+    try {
+      history.back();
+    } catch {
+      suppressPopstate = Math.max(0, suppressPopstate - 1);
+    }
+  }
+}
+
+function closeOverlayFromHistory(name) {
+  if (name === 'np') closeNowPlaying({ fromHistory: true });
+  else if (name === 'queue') closeQueueSheet({ fromHistory: true });
+  else if (name === 'pl') closePlaylistSheet({ fromHistory: true });
+}
+
+function handlePlatformPopState(e) {
+  if (!platformBackEnabled()) return;
+  if (suppressPopstate > 0) {
+    suppressPopstate--;
+    return;
+  }
+  if (overlayHistory.length) {
+    closeOverlayFromHistory(overlayHistory.pop());
+    return;
+  }
+  const tab = e && e.state && typeof e.state.vkmuTab === 'string' ? e.state.vkmuTab : 'home';
+  if (tab && tab !== currentTab) setTab(tab, { fromHistory: true });
+}
+
+function blurActiveField() {
+  const active = typeof document !== 'undefined' ? document.activeElement : null;
+  if (!active || !isTextField(active)) return;
+  try {
+    active.blur();
+  } catch {
+    // ignore
+  }
+}
+
+function updateViewportVars() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  if (!deviceProfile || !deviceProfile.isMobile) return;
+  const root = document.documentElement;
+  const vv = window.visualViewport;
+  const visualH = vv && Number(vv.height) > 0 ? Math.round(Number(vv.height)) : 0;
+  const layoutH = Math.round(Number(window.innerHeight) || 0);
+  if (visualH > 0) root.style.setProperty('--vvh', `${visualH}px`);
+  if (root.dataset.keyboard !== 'true' && layoutH > 0) {
+    root.style.setProperty('--app-vh', `${layoutH}px`);
+  }
+}
+
+function refreshDeviceProfile() {
+  const next = detectDevice();
+  deviceProfile = next;
+  applyDeviceProfile(next);
+  applyDeviceTuning(next);
+}
+
+function setKeyboardOpen(open) {
+  if (typeof document === 'undefined') return;
+  const root = document.documentElement;
+  const next = open ? 'true' : 'false';
+  if (root.dataset.keyboard === next) return;
+  root.dataset.keyboard = next;
+  updateViewportVars();
+  if (!open) {
+    // With interactive-widget=resizes-content the layout viewport grows back
+    // after the keyboard closes. Re-detect once it has settled so orientation
+    // and tab layout are not left on the keyboard-shrunk dimensions.
+    setTimeout(() => {
+      if (root.dataset.keyboard === 'true') return;
+      refreshDeviceProfile();
+    }, 260);
+  }
+}
+
+function initPlatformAdaptation() {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return;
+  const root = document.documentElement;
+  const isAndroid = () => !!(deviceProfile && deviceProfile.platform === 'android');
+  window.addEventListener('popstate', handlePlatformPopState);
+  if (!deviceProfile || !deviceProfile.isMobile) {
+    updateViewportVars();
+    return;
+  }
+  viewportFullHeight = Math.round(Number(window.innerHeight) || 0);
+  let focusTimer = null;
+  let blurTimer = null;
+  document.addEventListener('focusin', (e) => {
+    if (!isAndroid() || !isTextField(e.target)) return;
+    if (blurTimer) {
+      clearTimeout(blurTimer);
+      blurTimer = null;
+    }
+    setKeyboardOpen(true);
+    if (focusTimer) clearTimeout(focusTimer);
+    // Android Chrome resizes the layout viewport when the keyboard slides in;
+    // wait a beat before scrolling the focused field fully into view.
+    focusTimer = setTimeout(() => {
+      focusTimer = null;
+      try {
+        if (e.target && typeof e.target.scrollIntoView === 'function') {
+          e.target.scrollIntoView({ block: 'center', inline: 'nearest' });
+        }
+      } catch {
+        // ignore
+      }
+      updateViewportVars();
+    }, 180);
+  });
+  document.addEventListener('focusout', () => {
+    if (!isAndroid()) return;
+    if (focusTimer) {
+      clearTimeout(focusTimer);
+      focusTimer = null;
+    }
+    if (blurTimer) clearTimeout(blurTimer);
+    blurTimer = setTimeout(() => {
+      blurTimer = null;
+      if (isTextField(document.activeElement)) return;
+      setKeyboardOpen(false);
+    }, 260);
+  });
+  const onViewportChange = () => {
+    updateViewportVars();
+    if (!isAndroid()) return;
+    const layoutH = Math.round(Number(window.innerHeight) || 0);
+    const vv = window.visualViewport;
+    const visualH = vv && Number(vv.height) > 0 ? Math.round(Number(vv.height)) : layoutH;
+    if (!layoutH) return;
+    const full = viewportFullHeight || layoutH;
+    const typing = isTextField(document.activeElement);
+    const kbOpen = root.dataset.keyboard === 'true';
+    if (!kbOpen) {
+      const shrankForKeyboard = typing && full > 0 && layoutH < full * 0.88;
+      const visualShrank = visualH > 0 && layoutH - visualH > 140;
+      if (shrankForKeyboard || visualShrank) {
+        setKeyboardOpen(true);
+      } else if (!typing) {
+        viewportFullHeight = layoutH;
+      }
+      return;
+    }
+    // Android back can hide the keyboard while the field stays focused, so
+    // rely on the layout/visual viewport restoring to full height too.
+    const layoutRestored = full > 0 && layoutH >= full * 0.9;
+    const visualRestored = full > 0 && visualH >= full * 0.9;
+    if (layoutRestored && visualRestored) setKeyboardOpen(false);
+    else if (!typing && visualRestored) setKeyboardOpen(false);
+  };
+  if (window.visualViewport && typeof window.visualViewport.addEventListener === 'function') {
+    window.visualViewport.addEventListener('resize', onViewportChange, { passive: true });
+    window.visualViewport.addEventListener('scroll', onViewportChange, { passive: true });
+  }
+  window.addEventListener('resize', onViewportChange, { passive: true });
+  window.addEventListener(
+    'orientationchange',
+    () => {
+      setTimeout(() => {
+        if (root.dataset.keyboard !== 'true') viewportFullHeight = Math.round(Number(window.innerHeight) || 0);
+        onViewportChange();
+      }, 280);
+    },
+    { passive: true }
+  );
+  updateViewportVars();
+}
 
 /* ------------------------------------------------------------------ */
 /*  Diagnostics                                                        */
@@ -929,6 +1133,7 @@ function openQueueSheet() {
   const panel = sheet.querySelector('.queue-panel');
   const backdrop = $('queueBackdrop');
   sheet.hidden = false;
+  if (wasHidden) trackOverlayHistory('queue');
   sheet.classList.remove('dragging');
   if (panel) panel.style.transform = '';
   if (backdrop) backdrop.style.opacity = '';
@@ -945,7 +1150,9 @@ function openQueueSheet() {
 
 function closeQueueSheet(options = {}) {
   const sheet = $('queueSheet');
-  if (!sheet) return;
+  if (!sheet || sheet.hidden) return;
+  const fromHistory = !!(options && options.fromHistory === true);
+  if (!fromHistory) untrackOverlayHistory('queue');
   const animate = !!(options && options.animate === true);
   const panel = sheet.querySelector('.queue-panel');
   const backdrop = $('queueBackdrop');
@@ -1661,7 +1868,11 @@ async function saveBlobFile(blob, filename, title) {
   const type = blob.type || 'application/octet-stream';
   const iOS =
     player.isIOS || /iP(hone|ad|od)/i.test((typeof navigator !== 'undefined' && navigator.userAgent) || '');
-  if (iOS && typeof File !== 'undefined' && navigator.canShare && navigator.share) {
+  // iOS WebKit cannot download blobs; Android in-app WebViews (VK, Telegram,
+  // Instagram) silently drop anchor downloads too. Use the share sheet there
+  // and keep the plain anchor download for system Chrome.
+  const androidInApp = !!(deviceProfile && deviceProfile.platform === 'android' && (deviceProfile.inApp || deviceProfile.webview));
+  if ((iOS || androidInApp) && typeof File !== 'undefined' && navigator.canShare && navigator.share) {
     try {
       const file = new File([blob], filename, { type });
       if (navigator.canShare({ files: [file] })) {
@@ -2145,6 +2356,7 @@ function openNowPlaying() {
   const wasHidden = !sheet || sheet.hidden;
   if (sheet) {
     sheet.hidden = false;
+    if (wasHidden) trackOverlayHistory('np');
     sheet.classList.remove('dragging');
     if (wasHidden && !sheetReducedMotion()) {
       sheet.style.transform = 'translate3d(0, 100%, 0)';
@@ -2162,6 +2374,9 @@ function openNowPlaying() {
 
 function closeNowPlaying(options = {}) {
   const sheet = $('npSheet');
+  if (!sheet || sheet.hidden) return;
+  const fromHistory = !!(options && options.fromHistory === true);
+  if (!fromHistory) untrackOverlayHistory('np');
   const animate = !!(options && options.animate === true);
   const finish = () => {
     if (sheet) {
@@ -4241,6 +4456,7 @@ function doSearch(ev) {
   if (ev) ev.preventDefault();
   clearTimeout(searchDebounce);
   searchDebounce = null;
+  if (deviceProfile && deviceProfile.isMobile) blurActiveField();
   const q = $('searchInput').value.replace(/\s+/g, ' ').trim();
   // Same query already in flight: the partial/final render will land on its own.
   if (q.length >= 2 && q.toLowerCase() === lastSearchQuery && $('searchBtn').disabled) return;
@@ -4473,6 +4689,7 @@ function renderPlaylistSheetList() {
 function openPlaylistSheet(track) {
   const sheet = $('playlistSheet');
   if (!sheet) return;
+  const wasHidden = sheet.hidden;
   playlistSheetTrack = track || null;
   const box = $('plSheetTrack');
   if (box) {
@@ -4490,11 +4707,15 @@ function openPlaylistSheet(track) {
   if (input) input.value = '';
   renderPlaylistSheetList();
   sheet.hidden = false;
+  if (wasHidden) trackOverlayHistory('pl');
 }
 
-function closePlaylistSheet() {
+function closePlaylistSheet(options = {}) {
   const sheet = $('playlistSheet');
-  if (sheet) sheet.hidden = true;
+  if (!sheet || sheet.hidden) return;
+  const fromHistory = !!(options && options.fromHistory === true);
+  if (!fromHistory) untrackOverlayHistory('pl');
+  sheet.hidden = true;
   playlistSheetTrack = null;
 }
 
@@ -6659,13 +6880,18 @@ function initAccountSync() {
 /* ------------------------------------------------------------------ */
 /*  Tabs + wiring                                                      */
 /* ------------------------------------------------------------------ */
-function setTab(name) {
+function setTab(name, options = {}) {
+  const prevTab = currentTab;
+  currentTab = name;
   document.querySelectorAll('.tab').forEach((sec) => {
     sec.hidden = sec.id !== `view-${name}`;
   });
   document.querySelectorAll('.tab-btn').forEach((btn) => {
     btn.classList.toggle('active', btn.dataset.tab === name);
   });
+  if (platformBackEnabled() && tabHistoryReady && !(options && options.fromHistory) && name !== prevTab) {
+    pushHistoryState({ vkmuTab: name });
+  }
   if (name === 'home') renderHome();
   if (name === 'catalog') renderCatalog();
   if (name === 'wave') renderWave();
@@ -7507,6 +7733,16 @@ function wireEvents() {
           .catch(() => {});
       }
       if (vkQrFlowId && !vkQrPollBusy) scheduleVkQrPoll(0);
+      // Android PWAs stay resident for days; check for a fresh service worker
+      // on foreground return so a deploy is not pinned behind an old shell.
+      if (swRegistration && Date.now() - lastSwCheckAt > 30 * 60 * 1000) {
+        lastSwCheckAt = Date.now();
+        try {
+          swRegistration.update().catch(() => {});
+        } catch {
+          // ignore
+        }
+      }
       if (accountHasSession()) runAccountSync({ silent: true }).catch(() => {});
     } else {
       if (activeResolveWatchdog) activeResolveWatchdog.pause();
@@ -7532,7 +7768,15 @@ function wireEvents() {
 
 function init() {
   applyDeviceProfile(deviceProfile);
+  initPlatformAdaptation();
   watchDeviceProfile((next) => {
+    // While the Android keyboard is up the layout viewport shrinks; applying
+    // that profile would flip orientation to landscape and re-layout the app
+    // mid-typing. The keyboard stylesheet owns that state; re-detect on close.
+    if (typeof document !== 'undefined' && document.documentElement.dataset.keyboard === 'true') {
+      updateViewportVars();
+      return;
+    }
     deviceProfile = next;
     applyDeviceProfile(next);
     applyDeviceTuning(next);
@@ -7555,6 +7799,7 @@ function init() {
   updatePlaybackModeButtons();
   syncPlayBtn();
   setTab('home');
+  tabHistoryReady = true;
   renderHome();
   renderFavorites();
   loadOfflineLibrary();
@@ -7580,7 +7825,13 @@ function init() {
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      navigator.serviceWorker
+        .register('./sw.js', { updateViaCache: 'none' })
+        .then((reg) => {
+          swRegistration = reg;
+          lastSwCheckAt = Date.now();
+        })
+        .catch(() => {});
     });
   }
 }

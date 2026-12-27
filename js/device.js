@@ -38,6 +38,44 @@ function versionOf(text, re) {
   return m ? Number(m[1]) || 0 : 0;
 }
 
+/**
+ * In-app browsers and WebViews need different treatment than the system
+ * browser: blob downloads often do nothing, the PWA cannot be installed, and
+ * some engines lack MSE (so HLS must fail into the embed fallback instead of
+ * feeding an .m3u8 URL to an audio element that cannot play it).
+ */
+export function detectContainer(userAgent = '', isIOS = false) {
+  const ua = String(userAgent || '');
+  const android = /Android/i.test(ua);
+  let inApp = '';
+  if (/VKAndroidApp|VKClient|VKapp|VK\.com|vk\.com/i.test(ua)) inApp = 'vk';
+  else if (/TelegramAndroid|TelegramBot|Telegram/i.test(ua)) inApp = 'telegram';
+  else if (/WhatsApp/i.test(ua)) inApp = 'whatsapp';
+  else if (/Instagram/i.test(ua)) inApp = 'instagram';
+  else if (/OKAndroid|OK\/|OdnoKlassniki/i.test(ua)) inApp = 'ok';
+  else if (/YaApp|YandexSearch/i.test(ua)) inApp = 'yandex';
+  else if (/Snapchat|TikTok|musical_ly|BytedanceWebview|FBAN|FBAV|FB_IAB|Line\//i.test(ua)) inApp = 'social';
+  let webview = false;
+  if (android) {
+    webview = /;\s*wv\)/i.test(ua) || !!inApp || /Version\/[\d.]+ Chrome\/[\d.]+ Mobile Safari/i.test(ua);
+  } else if (isIOS) {
+    webview = !/Safari\//i.test(ua) || /;\s*wv\)/i.test(ua);
+  }
+  return { inApp, webview };
+}
+
+/** True for inputs that open the on-screen keyboard (not checkboxes/buttons). */
+export function isTextField(el) {
+  if (!el || typeof el !== 'object') return false;
+  const tag = String(el.tagName || '').toUpperCase();
+  if (tag === 'TEXTAREA' || tag === 'SELECT') return true;
+  if (tag === 'INPUT') {
+    const type = String(el.type || 'text').toLowerCase();
+    return !['button', 'submit', 'reset', 'checkbox', 'radio', 'range', 'file', 'color', 'hidden', 'image'].includes(type);
+  }
+  return !!el.isContentEditable;
+}
+
 export function detectBrowser(userAgent = '', uaData = null) {
   const ua = String(userAgent || '');
   const brands = uaData && Array.isArray(uaData.brands)
@@ -105,7 +143,19 @@ export function detectDevice(input = {}) {
     : 'other';
 
   const uaMobile = /Mobi|iPhone|iPod|Windows Phone|IEMobile|Opera Mini|Android.*Mobile/i.test(ua);
-  const uaTablet = /iPad/i.test(ua) || iPadDesktop || (/Android/i.test(ua) && !/Mobile/i.test(ua)) || /Tablet|PlayBook|Silk/i.test(ua);
+  // Android tablets that ship a "Mobile Safari" UA still expose a shortest
+  // screen side >= 600 CSS px (sw600dp): trust the screen, not the UA token.
+  const shortestScreen = Math.min(
+    (screenWidth || viewportWidth || 0),
+    (screenHeight || viewportHeight || 0)
+  );
+  const androidTabletScreen = isAndroid && maxTouchPoints > 0 && shortestScreen >= 600;
+  const uaTablet =
+    /iPad/i.test(ua) ||
+    iPadDesktop ||
+    (/Android/i.test(ua) && !/Mobile/i.test(ua)) ||
+    androidTabletScreen ||
+    /Tablet|PlayBook|Silk/i.test(ua);
   const coarseInput = typeof input.coarsePointer === 'boolean' ? input.coarsePointer : null;
   const coarse = coarseInput !== null ? coarseInput : mediaMatches(input, '(pointer: coarse)');
   const touchInput = typeof input.touch === 'boolean' ? input.touch : null;
@@ -113,6 +163,13 @@ export function detectDevice(input = {}) {
     ? touchInput
     : maxTouchPoints > 0 || uaMobile || uaTablet || (typeof win !== 'undefined' && 'ontouchstart' in win);
   const uaDataMobile = uaData && typeof uaData.mobile === 'boolean' ? uaData.mobile : null;
+  const containerInfo = detectContainer(ua, isIOS);
+  const inApp = typeof input.inApp === 'string'
+    ? input.inApp
+    : typeof input.inApp === 'boolean'
+      ? (input.inApp ? containerInfo.inApp || 'app' : '')
+      : containerInfo.inApp;
+  const webview = typeof input.webview === 'boolean' ? input.webview : containerInfo.webview;
 
   let device = 'desktop';
   if (uaTablet) device = 'tablet';
@@ -155,6 +212,33 @@ export function detectDevice(input = {}) {
   const nativeHls = typeof input.canPlayHls === 'boolean'
     ? input.canPlayHls
     : !!(isIOS || (browser === 'safari' && engine === 'webkit'));
+  // MediaSource (hls.js) availability. Android WebViews without MSE cannot
+  // play HLS at all; the player raises a clear error so the resolver falls
+  // back to a progressive stream or the YouTube embed.
+  const mse = typeof input.mse === 'boolean'
+    ? input.mse
+    : (typeof window !== 'undefined' && !!(window.MediaSource || window.ManagedMediaSource));
+  const mediaSession = typeof input.mediaSession === 'boolean'
+    ? input.mediaSession
+    : (typeof navigator !== 'undefined' && !!navigator.mediaSession);
+  const webShare = typeof input.webShare === 'boolean'
+    ? input.webShare
+    : (typeof navigator !== 'undefined' && typeof navigator.share === 'function');
+  // Platform behaviour switches. Android has a system back button (history
+  // integration for sheets/tabs) and an overlay keyboard that hides bottom
+  // chrome; iOS relies on safe areas and the silent media unlock.
+  const features = {
+    hardwareBack: platform === 'android',
+    keyboardInset: platform === 'android',
+    silentUnlock: !!isIOS,
+    nativeHls,
+    mse,
+    mediaSession,
+    webShare,
+    inApp: !!inApp,
+    webview: !!webview,
+    pwaInstall: !webview && !inApp && (platform === 'android' || platform === 'windows' || platform === 'chromeos'),
+  };
 
   // Startup heuristics: faster connections/devices can afford deeper prefetch
   // and a wider race; slow/data-saver profiles keep traffic bounded.
@@ -217,6 +301,10 @@ export function detectDevice(input = {}) {
     engine: isIOS ? 'webkit' : engine,
     standalone,
     displayMode: standalone ? 'standalone' : 'browser',
+    inApp: inApp || '',
+    webview: !!webview,
+    container: inApp || (webview ? 'webview' : standalone ? 'pwa' : 'browser'),
+    features,
     nativeHls,
     viewport: { width, height, screenWidth, screenHeight, dpr, orientation, size },
     layout,
@@ -244,7 +332,8 @@ export function detectDevice(input = {}) {
     loadTimeoutMs,
   };
   const version = osVersion ? ` ${osVersion}` : '';
-  profile.label = `${platform}${version} · ${device} · ${browser}${browserVersion ? ' ' + browserVersion : ''} · ${width}×${height}@${dpr}${standalone ? ' · pwa' : ''}`;
+  const containerTag = inApp ? ` · ${inApp}${webview ? ' in-app' : ''}` : webview ? ' · webview' : standalone ? ' · pwa' : '';
+  profile.label = `${platform}${version} · ${device} · ${browser}${browserVersion ? ' ' + browserVersion : ''} · ${width}×${height}@${dpr}${containerTag}`;
   profile.diag = {
     platform,
     osVersion,
@@ -252,6 +341,10 @@ export function detectDevice(input = {}) {
     browser,
     browserVersion,
     engine: profile.engine,
+    inApp: inApp || '',
+    webview: !!webview,
+    container: profile.container,
+    features,
     touch: profile.touch,
     pointer: profile.pointer,
     standalone,
@@ -288,6 +381,9 @@ export function applyDeviceProfile(profile, root = null) {
   dataset.platform = profile.platform;
   dataset.browser = profile.browser;
   dataset.engine = profile.engine || '';
+  dataset.inApp = profile.inApp || '';
+  dataset.webview = profile.webview ? 'true' : 'false';
+  if (dataset.keyboard === undefined) dataset.keyboard = 'false';
   dataset.pointer = profile.pointer;
   dataset.touch = profile.touch ? 'true' : 'false';
   dataset.standalone = profile.standalone ? 'true' : 'false';

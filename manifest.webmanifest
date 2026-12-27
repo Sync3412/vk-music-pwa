@@ -1,16 +1,20 @@
 {
+  "id": "./",
   "name": "VK Music Uncensored",
   "short_name": "VK Music",
-  "description": "Импорт каталога и плейлистов из VK и Яндекс Музыки, поиск и воспроизведение через SoundCloud и YouTube. PWA для iPhone.",
+  "description": "Музыка и подкасты из VK, Яндекс Музыки, Spotify и SoundCloud. Бесконечная волна, импорт плейлистов, PWA для iPhone и Android.",
   "lang": "ru",
+  "dir": "ltr",
   "start_url": "./",
   "scope": "./",
   "display": "standalone",
-  "orientation": "portrait",
+  "display_override": ["standalone", "minimal-ui"],
+  "orientation": "any",
   "background_color": "#0b0c10",
   "theme_color": "#0b0c10",
+  "prefer_related_applications": false,
   "icons": [
-    { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "./icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
     { "src": "./icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" }
   ]
 }

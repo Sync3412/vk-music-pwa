@@ -33,6 +33,10 @@ body {
 html {
   background: #05060a;
   -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  /* Chrome Android otherwise exposes pull-to-refresh on the top edge of the
+     full-screen player even when body has overscroll-behavior:none. */
+  overscroll-behavior-y: none;
 }
 
 body {
@@ -3105,14 +3109,77 @@ html[data-device="phone"][data-platform="android"] .row-item {
   padding-bottom: 10px;
 }
 
+html[data-device="phone"][data-platform="android"] input,
+html[data-device="phone"][data-platform="android"] select,
+html[data-device="phone"][data-platform="android"] textarea {
+  font-size: 16px;
+}
+
 html[data-device="phone"][data-platform="android"][data-standalone="true"] .topbar {
   padding-top: calc(env(safe-area-inset-top, 0px) + 8px);
 }
 
+html[data-device="phone"][data-platform="android"] .np-panel {
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 20px);
+}
+
+html[data-device="phone"][data-platform="android"] .queue-panel {
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
+}
+
+/* Android WebView / in-app browsers: no backdrop blur (GPU budget is
+   unknown) and no pull-to-refresh while the app is installed. */
+html[data-platform="android"][data-in-app]:not([data-in-app=""]) .topbar,
+html[data-platform="android"][data-webview="true"] .topbar,
+html[data-platform="android"][data-in-app]:not([data-in-app=""]) .tabbar,
+html[data-platform="android"][data-webview="true"] .tabbar,
+html[data-platform="android"][data-in-app]:not([data-in-app=""]) .player-bar,
+html[data-platform="android"][data-webview="true"] .player-bar {
+  -webkit-backdrop-filter: none;
+  backdrop-filter: none;
+  background: rgba(11, 12, 16, 0.98);
+}
+
+/* Android keyboard: hide the bottom chrome while typing, reclaim the space
+   for results and the form instead of letting the keyboard cover the tab bar. */
+html[data-keyboard="true"] .tabbar,
+html[data-keyboard="true"] .player-bar {
+  display: none !important;
+}
+
+html[data-keyboard="true"] #view {
+  padding-bottom: 18px;
+}
+
+html[data-keyboard="true"] body {
+  overscroll-behavior: none;
+}
+
+html[data-keyboard="true"] .toast {
+  bottom: 18px;
+}
+
 /* Phone landscape: compact chrome, smaller now-playing art, side-safe insets */
+html[data-device="phone"][data-orientation="landscape"] #app,
+html[data-device="phone"][data-orientation="landscape"] .tabbar,
+html[data-device="phone"][data-orientation="landscape"] .queue-panel {
+  max-width: 100%;
+}
+
+html[data-device="phone"][data-orientation="landscape"] #view {
+  padding-left: max(20px, env(safe-area-inset-left, 0px));
+  padding-right: max(20px, env(safe-area-inset-right, 0px));
+}
+
 html[data-device="phone"][data-orientation="landscape"] .topbar {
   padding-top: calc(env(safe-area-inset-top, 0px) + 6px);
   padding-bottom: 6px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px));
+  padding-right: max(16px, env(safe-area-inset-right, 0px));
+}
+
+html[data-device="phone"][data-orientation="landscape"] .np-panel {
+  max-width: 720px;
 }
 
 html[data-device="phone"][data-orientation="landscape"] .np-art-wrap {
@@ -3168,18 +3235,44 @@ html[data-save-data="true"] .btn.glass,
 html[data-save-data="true"] .artist-play,
 html[data-save-data="true"] .playlist-play,
 html[data-save-data="true"] .playlist-del,
-html[data-save-data="true"] .queue-backdrop {
+html[data-save-data="true"] .queue-backdrop,
+html[data-save-data="true"] .player-bar,
+html[data-low-end="true"] .topbar,
+html[data-low-end="true"] .tabbar,
+html[data-low-end="true"] .btn.glass,
+html[data-low-end="true"] .artist-play,
+html[data-low-end="true"] .playlist-play,
+html[data-low-end="true"] .playlist-del,
+html[data-low-end="true"] .queue-backdrop,
+html[data-low-end="true"] .player-bar {
   -webkit-backdrop-filter: none;
   backdrop-filter: none;
 }
 
 html[data-save-data="true"] .topbar,
-html[data-save-data="true"] .tabbar {
+html[data-save-data="true"] .tabbar,
+html[data-low-end="true"] .topbar,
+html[data-low-end="true"] .tabbar {
   background: rgba(11, 12, 16, 0.98);
 }
 
-html[data-save-data="true"] .wave-orb {
+html[data-save-data="true"] .player-bar,
+html[data-low-end="true"] .player-bar {
+  background: rgba(26, 30, 42, 0.98);
+}
+
+html[data-save-data="true"] .wave-orb,
+html[data-low-end="true"] .wave-orb {
   display: none;
+}
+
+/* Full-screen blurred cover art is the single most expensive layer on
+   low-RAM Android phones: replace the 64 px blur with a flat tinted backdrop. */
+html[data-save-data="true"] .np-bg,
+html[data-low-end="true"] .np-bg {
+  filter: none;
+  opacity: 0.28;
+  transform: none;
 }
 
 html[data-reduced-motion="true"] *,

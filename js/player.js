@@ -49,6 +49,7 @@ export class Player {
     this.isIOS =
       /iP(hone|ad|od)/i.test(ua) ||
       (typeof navigator !== 'undefined' && navigator.platform === 'MacIntel' && (navigator.maxTouchPoints || 0) > 1);
+    this.isAndroid = /Android/i.test(ua);
     // Chrome (desktop/Android) reports "maybe" for application/vnd.apple.mpegurl
     // but cannot play HLS fMP4 byte-range playlists natively; only Safari/WebKit
     // gets the native path, everything else uses hls.js when available.
@@ -634,6 +635,11 @@ export class Player {
    */
   unlock() {
     if (this._mode === 'youtube') return;
+    // Android Chrome grants playback from a user interaction on the page and
+    // does not need WebKit's silent-clip gesture grant. Playing and pausing a
+    // throwaway WAV there can steal audio focus and queue stale media events
+    // right as the real stream is being assigned.
+    if (this.isAndroid) return;
     if (this._unlocked || this._unlocking || this._unlockSource || this.audio.src || this.hls) return;
     try {
       this._unlocking = true;
@@ -887,6 +893,18 @@ export class Player {
       typeof window !== 'undefined' &&
       window.Hls &&
       window.Hls.isSupported();
+    if (isHls && !this.nativeHls && !useHlsJs) {
+      // Android WebViews without MSE (and stripped in-app engines lacking
+      // hls.js) cannot play an .m3u8 at all. Fail loudly so the retry chain
+      // switches to another source or the YouTube embed instead of handing a
+      // playlist URL to <audio> and stalling on MediaError 4.
+      this._currentUrl = '';
+      this._wantPlay = false;
+      const err = new Error('HLS не поддерживается этим браузером');
+      err.code = 'HLS_UNSUPPORTED';
+      if (this.handlers.onError) this.handlers.onError(err);
+      return;
+    }
     if (useHlsJs) {
       const Hls = window.Hls;
       // Detach the previous progressive source before MSE takes over the element.
