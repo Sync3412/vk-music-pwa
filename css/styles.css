@@ -3354,6 +3354,22 @@ html[data-reduced-motion="true"] *::after {
   height: 100%;
 }
 
+.vk-qr-otp {
+  width: 100%;
+  max-width: 320px;
+  margin-top: 0;
+}
+
+.vk-qr-otp input[type='text'] {
+  text-align: center;
+  letter-spacing: 0.12em;
+  font-weight: 600;
+}
+
+.vk-qr-otp .row {
+  justify-content: center;
+}
+
 .vk-qr-actions {
   display: flex;
   flex-direction: column;

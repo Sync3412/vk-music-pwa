@@ -13,7 +13,7 @@
   <link rel="manifest" href="./manifest.webmanifest">
   <link rel="apple-touch-icon" href="./icons/apple-touch-icon.png">
   <link rel="icon" href="./icons/icon-192.png">
-  <link rel="stylesheet" href="./css/styles.css?v=71">
+  <link rel="stylesheet" href="./css/styles.css?v=72">
 </head>
 <body>
   <div id="app">
@@ -296,6 +296,13 @@
                   </div>
                 </div>
                 <div id="vkQrHint" class="hint">Открой VK на телефоне → «Сканировать QR» → наведи на код → подтверди вход. На этом же телефоне нажми «Открыть VK на этом телефоне».</div>
+                <div id="vkQrOtpBox" class="code-box vk-qr-otp" hidden>
+                  <label class="field-label" for="vkQrOtpInput">Код подтверждения VK из приложения или SMS</label>
+                  <input id="vkQrOtpInput" type="text" inputmode="numeric" autocomplete="one-time-code" placeholder="код подтверждения" maxlength="12" />
+                  <div class="row wrap">
+                    <button id="vkQrOtpBtn" class="btn primary" type="button">Подтвердить код</button>
+                  </div>
+                </div>
               </div>
               <div class="row wrap">
                 <button id="vkQrStartBtn" class="btn primary" type="button">Войти по QR-коду в VK</button>
@@ -556,6 +563,6 @@
   <script src="./vendor/vkid-sdk.js"></script>
   <script src="./vendor/hls.min.js"></script>
   <script src="./vendor/qrcode.js"></script>
-  <script type="module" src="./js/app.js?v=71"></script>
+  <script type="module" src="./js/app.js?v=72"></script>
 </body>
 </html>

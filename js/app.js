@@ -1,4 +1,4 @@
-import { Api } from './api.js?v=71';
+import { Api } from './api.js?v=72';
 import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
 import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS } from './wave.js';
@@ -5096,6 +5096,8 @@ let vkQrPollTimer = null;
 let vkQrPollBusy = false;
 let vkQrTicker = null;
 let vkQrGeneration = 0;
+let vkQrOtpAccepted = false;
+let vkQrOtpBusy = false;
 
 function vkLog(text) {
   appendScopedLog('vkLog', text);
@@ -5179,12 +5181,34 @@ function resetVkQr() {
   vkQrExpiresAt = 0;
   vkQrBusy = false;
   vkQrStatus = 'idle';
+  vkQrOtpAccepted = false;
+  vkQrOtpBusy = false;
   const box = $('vkQrBox');
   if (box) box.hidden = true;
   const code = $('vkQrCode');
-  if (code) code.innerHTML = '';
+  if (code) {
+    code.innerHTML = '';
+    code.hidden = false;
+  }
   const link = $('vkQrPhoneLink');
-  if (link) link.setAttribute('href', '#');
+  if (link) {
+    link.setAttribute('href', '#');
+    link.hidden = false;
+  }
+  const hint = $('vkQrHint');
+  if (hint) hint.hidden = false;
+  const otpBox = $('vkQrOtpBox');
+  if (otpBox) otpBox.hidden = true;
+  const otpInput = $('vkQrOtpInput');
+  if (otpInput) {
+    otpInput.value = '';
+    otpInput.disabled = false;
+  }
+  const otpBtn = $('vkQrOtpBtn');
+  if (otpBtn) {
+    otpBtn.disabled = false;
+    otpBtn.textContent = 'Подтвердить код';
+  }
   const start = $('vkQrStartBtn');
   if (start) {
     start.hidden = false;
@@ -5205,7 +5229,9 @@ function vkQrFormatLeft(ms) {
 function renderVkQrStatus() {
   if (!vkQrFlowId) return;
   const left = vkQrFormatLeft(vkQrExpiresAt - Date.now());
-  if (vkQrStatus === 'scanned') {
+  if (vkQrStatus === 'need_otp') {
+    setVkLoginState(`VK просит подтвердить вход — введи код из приложения VK или SMS · QR действует ${left}`, false);
+  } else if (vkQrStatus === 'scanned') {
     setVkLoginState(`QR отсканирован — подтверди вход в приложении VK · ${left}`, false);
   } else if (vkQrStatus === 'completing') {
     setVkLoginState('VK подтвердил вход — завершаю вход и импорт…', false);
@@ -5309,6 +5335,94 @@ function cancelVkQr() {
   setVkLoginState('', false);
 }
 
+function showVkQrOtp(res) {
+  stopVkQrTimers();
+  vkQrStatus = 'need_otp';
+  const codeEl = $('vkQrCode');
+  if (codeEl) codeEl.hidden = true;
+  const link = $('vkQrPhoneLink');
+  if (link) link.hidden = true;
+  const hint = $('vkQrHint');
+  if (hint) hint.hidden = true;
+  const otpBox = $('vkQrOtpBox');
+  if (otpBox) otpBox.hidden = false;
+  setVkLoginState(
+    (res && res.error) || 'VK просит подтвердить вход — введи код подтверждения из приложения VK или SMS',
+    false
+  );
+  const input = $('vkQrOtpInput');
+  if (input) {
+    input.disabled = false;
+    input.focus();
+    if (input.select) input.select();
+  }
+  const btn = $('vkQrOtpBtn');
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = 'Подтвердить код';
+  }
+}
+
+async function submitVkQrOtp() {
+  if (vkQrOtpBusy || !vkQrFlowId) return;
+  const input = $('vkQrOtpInput');
+  const code = String((input && input.value) || '').replace(/\s+/g, '');
+  if (!code) {
+    setVkLoginState('Введи код подтверждения из приложения VK или SMS', true);
+    if (input) input.focus();
+    return;
+  }
+  const gen = vkQrGeneration;
+  const flowId = vkQrFlowId;
+  vkQrOtpBusy = true;
+  const btn = $('vkQrOtpBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.textContent = 'Проверяю код…';
+  }
+  let res = null;
+  try {
+    res = await api.vkLoginQrValidate({ flowId, code });
+  } catch (e) {
+    res = { ok: false, state: 'network', error: (e && e.message) || 'ошибка сети' };
+  }
+  if (gen !== vkQrGeneration || flowId !== vkQrFlowId) return;
+  vkQrOtpBusy = false;
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = 'Подтвердить код';
+  }
+  if (res && res.ok && res.state === 'otp_accepted') {
+    vkQrOtpAccepted = true;
+    if (input) input.value = '';
+    const otpBox = $('vkQrOtpBox');
+    if (otpBox) otpBox.hidden = true;
+    vkQrStatus = 'completing';
+    setVkLoginState('Код принят — завершаю вход и импорт…', false);
+    startVkQrTicker();
+    scheduleVkQrPoll(1200);
+    return;
+  }
+  const state = String((res && res.state) || 'error');
+  if (state === 'otp_incorrect') {
+    setVkLoginState((res && res.error) || 'Неверный код — попробуй ещё раз', true);
+    if (input) {
+      input.focus();
+      if (input.select) input.select();
+    }
+    return;
+  }
+  if (state === 'expired') {
+    finishVkQrWithError((res && res.error) || 'QR-код истёк — нажми «Показать новый QR-код»');
+    return;
+  }
+  if (state === 'network') {
+    setVkLoginState((res && res.error) || 'Сеть недоступна — попробуй ещё раз', true);
+    return;
+  }
+  setVkLoginState((res && res.error) || 'VK не принял код — попробуй ещё раз', true);
+}
+
 async function pollVkQr() {
   if (vkQrPollBusy || !vkQrFlowId || vkQrBusy) return;
   const gen = vkQrGeneration;
@@ -5333,6 +5447,14 @@ async function pollVkQr() {
     return;
   }
   const state = String(res.state || (res.ok ? 'waiting' : 'error'));
+  if (state === 'need_otp') {
+    if (vkQrOtpAccepted) {
+      scheduleVkQrPoll(1500);
+      return;
+    }
+    showVkQrOtp(res);
+    return;
+  }
   if (!res.ok) {
     if (state === 'network' || (!res.state && res.error)) {
       if (Date.now() > vkQrExpiresAt + 5000) {
@@ -5353,11 +5475,17 @@ async function pollVkQr() {
     finishVkQrWithError(res.error || 'Вход по QR отклонён в приложении VK');
     return;
   }
-  if (state === 'need_password' || state === 'need_otp' || state === 'error') {
+  if (state === 'need_password' || state === 'error') {
     finishVkQrWithError(res.error || 'VK не завершил QR-вход');
     return;
   }
   if (state === 'scanned' || state === 'completing' || state === 'waiting') {
+    if (vkQrOtpAccepted) {
+      vkQrStatus = 'completing';
+      setVkLoginState('Код принят — завершаю вход и импорт…', false);
+      scheduleVkQrPoll(1500);
+      return;
+    }
     vkQrStatus = state;
     renderVkQrStatus();
     scheduleVkQrPoll(state === 'scanned' ? 1500 : state === 'completing' ? 3000 : 2000);
@@ -7187,6 +7315,13 @@ function wireEvents() {
   $('vkQrStartBtn').addEventListener('click', startVkQrLogin);
   $('vkQrRefreshBtn').addEventListener('click', startVkQrLogin);
   $('vkQrCancelBtn').addEventListener('click', cancelVkQr);
+  $('vkQrOtpBtn').addEventListener('click', submitVkQrOtp);
+  $('vkQrOtpInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      submitVkQrOtp();
+    }
+  });
   $('vkLoginBtn').addEventListener('click', submitVkLogin);
   $('vkOtpBtn').addEventListener('click', submitVkWebOtp);
   for (const id of ['vkLoginInput', 'vkPassInput', 'vk2faInput']) {

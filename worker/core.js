@@ -7,6 +7,7 @@ import {
   configureVkWeb,
   handleVkQrStart,
   handleVkQrPoll,
+  handleVkQrValidate,
   handleVkWebStart,
   handleVkWebStatus,
   handleVkWebComplete,
@@ -4784,11 +4785,15 @@ export async function handle(request, env = {}, ctx = null) {
     if (url.pathname === '/vkid/exchange') return await handleVkIdExchange(request);
     if (url.pathname.startsWith('/vkid/')) return await handleVkIdApi(request, url);
     if (url.pathname === '/vklogin/token') return await handleVkLogin(request);
-    if (url.pathname === '/vklogin/qr/start' || url.pathname === '/vklogin/qr/poll') {
+    if (
+      url.pathname === '/vklogin/qr/start' ||
+      url.pathname === '/vklogin/qr/poll' ||
+      url.pathname === '/vklogin/qr/validate'
+    ) {
       if (!vkQrRelayNeeded()) {
-        return url.pathname === '/vklogin/qr/start'
-          ? await handleVkQrStart(request, url, env)
-          : await handleVkQrPoll(request, url, env);
+        if (url.pathname === '/vklogin/qr/start') return await handleVkQrStart(request, url, env);
+        if (url.pathname === '/vklogin/qr/poll') return await handleVkQrPoll(request, url, env);
+        return await handleVkQrValidate(request, url, env);
       }
       return await relayVkQrToNode(request, url);
     }

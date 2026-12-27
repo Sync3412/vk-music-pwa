@@ -1156,6 +1156,8 @@ function cookieResponse(data, cookies, status = 200, extraHeaders = {}) {
   };
   let authStatus = 0;
   let checkCalls = 0;
+  let validateStatus = 0;
+  let lastValidationCode = '';
   const mock = async (url, opts = {}) => {
     const u = String(url);
     calls.push({ u, opts });
@@ -1188,6 +1190,13 @@ function cookieResponse(data, cookies, status = 200, extraHeaders = {}) {
       const response = { status: authStatus, expires_in: 1800 };
       if (authStatus === 2) response.super_app_token = 'super-qr';
       return jsonResponse({ response });
+    }
+    if (u.includes('auth.validateAuthCode')) {
+      const body = new URLSearchParams(String(opts.body || ''));
+      assert.equal(body.get('auth_hash'), 'qr-hash');
+      assert.equal(body.get('anonymous_token'), 'anon-qr');
+      lastValidationCode = body.get('validation_code');
+      return jsonResponse({ response: { status: validateStatus } });
     }
     throw new Error('unexpected ' + u);
   };
@@ -1248,6 +1257,44 @@ function cookieResponse(data, cookies, status = 200, extraHeaders = {}) {
   const otpBody = await otp.json();
   assert.equal(otpBody.ok, false);
   assert.equal(otpBody.state, 'need_otp');
+  assert.equal(otpBody.needOtp, true);
+  const otpFlow = JSON.parse(await env.ACCOUNTS.get('vkweb:flow:qr-otp'));
+  assert.equal(otpFlow.stage, 'qr_need_otp');
+  assert.equal(otpFlow.authHash, 'qr-hash');
+
+  const validateQr = (id, code) =>
+    handle(
+      new Request('https://proxy.test/vklogin/qr/validate', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ flowId: id, code }),
+      }),
+      env
+    );
+  validateStatus = 1;
+  const badCode = await withFetchMock(mock, () => validateQr('qr-otp', '111 222'));
+  const badCodeBody = await badCode.json();
+  assert.equal(badCodeBody.ok, false);
+  assert.equal(badCodeBody.state, 'otp_incorrect');
+  assert.equal(lastValidationCode, '111222');
+  assert.ok(await env.ACCOUNTS.get('vkweb:flow:qr-otp'));
+  validateStatus = 0;
+  const goodCode = await withFetchMock(mock, () => validateQr('qr-otp', '123456'));
+  const goodCodeBody = await goodCode.json();
+  assert.equal(goodCodeBody.ok, true);
+  assert.equal(goodCodeBody.state, 'otp_accepted');
+  assert.equal(lastValidationCode, '123456');
+  const acceptedFlow = JSON.parse(await env.ACCOUNTS.get('vkweb:flow:qr-otp'));
+  assert.equal(acceptedFlow.stage, 'qr_otp_ok');
+  // VK can keep returning NEED_OTP briefly after the code was accepted.
+  const stillOtp = await withFetchMock(mock, () => pollQr('qr-otp'));
+  const stillOtpBody = await stillOtp.json();
+  assert.equal(stillOtpBody.ok, true);
+  assert.equal(stillOtpBody.state, 'scanned');
+  validateStatus = 2;
+  const sessionGone = await withFetchMock(mock, () => validateQr('qr-otp', '123456'));
+  assert.equal((await sessionGone.json()).state, 'expired');
+  assert.equal(await env.ACCOUNTS.get('vkweb:flow:qr-otp'), null);
 
   await seedQrFlow(env, 'qr-expired', { qrExpiresAt: Date.now() - 10000 });
   const before = checkCalls;
@@ -1431,6 +1478,18 @@ function cookieResponse(data, cookies, status = 200, extraHeaders = {}) {
   assert.equal(calls[1].url, 'https://relay.example/api/vklogin/qr/poll');
   assert.equal(calls[1].opts.method, 'POST');
   assert.deepEqual(JSON.parse(calls[1].opts.body), { flowId: 'qr-flow' });
+
+  const validated = await withFetchMock(
+    async (url, opts = {}) => {
+      calls.push({ url: String(url), opts });
+      return jsonResponse({ ok: true, state: 'otp_accepted' });
+    },
+    () => api.vkLoginQrValidate({ flowId: 'qr-flow', code: '123456' })
+  );
+  assert.equal(validated.state, 'otp_accepted');
+  assert.equal(calls[2].url, 'https://relay.example/api/vklogin/qr/validate');
+  assert.equal(calls[2].opts.method, 'POST');
+  assert.deepEqual(JSON.parse(calls[2].opts.body), { flowId: 'qr-flow', code: '123456' });
 }
 
 console.log('vk-login.test.mjs: PASS');

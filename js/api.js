@@ -2055,6 +2055,17 @@ export class Api {
     return data && typeof data === 'object' ? data : { ok: false, state: 'error', error: 'пустой ответ VK' };
   }
 
+  async vkLoginQrValidate({ flowId = '', code = '' } = {}) {
+    const data = await this._serverRequest('/vklogin/qr/validate', {
+      method: 'POST',
+      body: { flowId: String(flowId || ''), code: String(code || '') },
+      allowError: true,
+      hedge: false,
+      timeoutMs: 35000,
+    });
+    return data && typeof data === 'object' ? data : { ok: false, state: 'error', error: 'пустой ответ VK' };
+  }
+
   // VK ID web login: start with login only (server gets m.vk.ru csrfHash,
   // sign_in_sat, id.vk.ru window.init and validateAccount). Password travels
   // only in the complete call and is never stored client-side.

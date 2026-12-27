@@ -1854,12 +1854,24 @@ export async function handleVkQrPoll(request, url, env) {
     return json({ ok: false, state: 'expired', error: 'QR-код истёк — обнови' }, 200, noStore());
   }
   if (status === VK_QR_NEED_OTP) {
-    await flowDelete(env, flow.id);
+    if (flow.stage === 'qr_otp_ok') {
+      // The code was already accepted; VK can still report NEED_OTP for a
+      // moment while it flips the auth_hash into APPROVED. Keep polling.
+      return json(
+        { ok: true, state: 'scanned', status, expiresAt: flow.qrExpiresAt, qrUrl: flow.authUrl },
+        200,
+        noStore()
+      );
+    }
+    flow.stage = 'qr_need_otp';
+    await flowSave(env, flow);
     return json(
       {
         ok: false,
         state: 'need_otp',
-        error: 'VK требует дополнительное подтверждение — попробуй войти по QR ещё раз',
+        needOtp: true,
+        flowId: flow.id,
+        error: 'VK просит подтвердить вход — введи код подтверждения из приложения VK или SMS',
       },
       200,
       noStore()
@@ -1874,6 +1886,94 @@ export async function handleVkQrPoll(request, url, env) {
       expiresAt: flow.qrExpiresAt,
       qrUrl: flow.authUrl,
     },
+    200,
+    noStore()
+  );
+}
+
+// VK asks for a confirmation code after the QR scan for some accounts
+// (status NEED_OTP). auth.validateAuthCode checks it against the same auth_hash;
+// status 0 = accepted, 1 = wrong code, 2 = session expired.
+export async function handleVkQrValidate(request, url, env) {
+  if (request.method !== 'POST') return json({ ok: false, error: 'POST required' }, 405, noStore());
+  const raw = await readLimitedBody(request, 4096);
+  if (raw === null) return json({ ok: false, error: 'слишком длинный запрос' }, 413, noStore());
+  let body = null;
+  try {
+    body = JSON.parse(raw || '{}');
+  } catch {
+    return json({ ok: false, error: 'неверный JSON' }, 400, noStore());
+  }
+  const id = String((body && body.flowId) || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '')
+    .slice(0, 80);
+  if (!id) return json({ ok: false, state: 'expired', error: 'QR-код истёк — обнови' }, 200, noStore());
+  const code = String((body && body.code) || '')
+    .replace(/\s+/g, '')
+    .slice(0, 20);
+  if (!code) {
+    return json({ ok: false, state: 'otp_incorrect', error: 'Введи код подтверждения' }, 200, noStore());
+  }
+  const flow = await flowGet(env, id);
+  if (!flow || flow.kind !== 'qr' || !flow.authHash || !flow.anonymousToken) {
+    return json({ ok: false, state: 'expired', error: 'QR-код истёк — обнови' }, 200, noStore());
+  }
+  if (flow.qrExpiresAt && Date.now() > Number(flow.qrExpiresAt) + 5000) {
+    await flowDelete(env, flow.id);
+    return json({ ok: false, state: 'expired', error: 'QR-код истёк — обнови' }, 200, noStore());
+  }
+  const jar = jarLoad(flow.jar);
+  const out = await vkApiCall(
+    jar,
+    flow.appId,
+    'auth.validateAuthCode',
+    {
+      auth_hash: flow.authHash,
+      validation_code: code,
+      anonymous_token: flow.anonymousToken,
+    },
+    VK_ID_VERSION,
+    { noProxy: true }
+  );
+  flow.jar = jarSerialize(jar);
+  if (out.netError) {
+    return json({ ok: false, state: 'network', error: out.netError }, 200, noStore());
+  }
+  const err = apiError(out.data);
+  if (err) {
+    return json(
+      {
+        ok: false,
+        state: 'error',
+        error: errorText(out.data, 'VK не принял код подтверждения'),
+        code: err.code,
+      },
+      200,
+      noStore()
+    );
+  }
+  const resp =
+    out.data && out.data.response && typeof out.data.response === 'object' ? out.data.response : {};
+  const status = Number(resp.status);
+  if (status === 0) {
+    flow.stage = 'qr_otp_ok';
+    await flowSave(env, flow);
+    return json({ ok: true, state: 'otp_accepted', flowId: flow.id }, 200, noStore());
+  }
+  if (status === 1) {
+    return json(
+      { ok: false, state: 'otp_incorrect', flowId: flow.id, error: 'Неверный код — попробуй ещё раз' },
+      200,
+      noStore()
+    );
+  }
+  if (status === 2) {
+    await flowDelete(env, flow.id);
+    return json({ ok: false, state: 'expired', error: 'QR-код истёк — обнови' }, 200, noStore());
+  }
+  await flowSave(env, flow);
+  return json(
+    { ok: false, state: 'error', error: 'VK не принял код подтверждения' },
     200,
     noStore()
   );
