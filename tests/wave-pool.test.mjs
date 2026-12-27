@@ -79,6 +79,14 @@ const recsFallback = await Vk.fetchRecommendations(vkApi, 'web-cookies', null, {
 assert.equal(recsFallback.length, 1);
 assert.equal(recsFallback[0].id, 'vk:42:8');
 assert.ok(vkCalls.some((c) => c.legacy && c.method === 'audio.getRecommendations'));
+// VK Wave seed: valid owner_id_audio_id becomes target_audio; junk is ignored.
+const beforeSeed = vkCalls.length;
+await Vk.fetchRecommendations(vkApi, 'web-cookies', '42', { count: 5, targetAudio: '-200_7' });
+assert.equal(vkCalls[beforeSeed].params.target_audio, '-200_7');
+await Vk.fetchRecommendations(vkApi, 'web-cookies', '42', { count: 5, targetAudio: 'not-a-key' });
+assert.equal(vkCalls[beforeSeed + 1].params.target_audio, undefined);
+await Vk.fetchRecommendations(vkApi, 'web-cookies', '42', { count: 5, targetAudio: { sourceKey: '42_9' } });
+assert.equal(vkCalls[beforeSeed + 2].params.target_audio, '42_9');
 
 // Yandex rotor wave parsing + station fallback.
 const ymCalls = [];
@@ -114,5 +122,67 @@ assert.equal(ymTracks[0].metrics.recommended, 'yandex-wave');
 assert.equal(ymCalls[0].path, '/rotor/session/new');
 assert.equal(ymCalls[0].opts.method, 'POST');
 assert.equal(ymCalls[0].opts.body.seeds[0], 'user:onyourwave');
+
+// Rotor session capture + feedback payload: the wave keeps the session from
+// /rotor/session/new and reports like/skip/finish events back with the
+// trackId:albumId identifier Rotor expects.
+{
+  const calls = [];
+  const api = {
+    async ymApi(token, path, opts) {
+      calls.push({ token, path, opts });
+      if (path === '/rotor/session/new') {
+        return {
+          radioSessionId: 'sess-1',
+          batchId: 'batch-9',
+          sequence: [
+            {
+              type: 'track',
+              track: {
+                id: '123',
+                title: 'Session Track',
+                artists: [{ name: 'Ya Band' }],
+                duration_ms: 180000,
+                albums: [{ id: 77, title: 'Album' }],
+              },
+            },
+          ],
+        };
+      }
+      return {};
+    },
+  };
+  const res = await Yandex.fetchWaveSession(api, 'tok', { limit: 5 });
+  assert.equal(res.tracks.length, 1);
+  assert.equal(res.tracks[0].metrics.yandexAlbumId, '77');
+  assert.deepEqual(res.session, { sessionId: 'sess-1', batchId: 'batch-9' });
+  assert.equal(Yandex.rotorTrackId(res.tracks[0]), '123:77');
+  assert.equal(Yandex.rotorTrackId({ id: 'ym:55', sourceKey: '55' }), '55');
+  assert.equal(Yandex.rotorTrackId({ id: 'vk:1:2', source: 'vk' }), '');
+
+  const sent = await Yandex.sendRotorFeedback(api, 'tok', res.session, {
+    type: 'trackFinished',
+    trackId: Yandex.rotorTrackId(res.tracks[0]),
+    playedSeconds: 180,
+    trackLengthSeconds: 180,
+    timestamp: '2026-12-28T10:00:00.000Z',
+  });
+  assert.equal(sent, true);
+  const fb = calls.find((c) => c.path === '/rotor/session/sess-1/feedback');
+  assert.ok(fb, 'feedback posted to the session endpoint');
+  assert.equal(fb.opts.method, 'POST');
+  assert.equal(fb.opts.body.from, 'vkmu-pwa');
+  assert.equal(fb.opts.body.batchId, 'batch-9');
+  assert.equal(fb.opts.body.event.type, 'trackFinished');
+  assert.equal(fb.opts.body.event.trackId, '123:77');
+  assert.equal(fb.opts.body.event.totalPlayedSeconds, 180);
+  assert.equal(fb.opts.body.event.trackLengthSeconds, 180);
+  assert.equal(fb.opts.body.event.timestamp, '2026-12-28T10:00:00.000Z');
+  // Missing session or type is a no-op, never a request.
+  const before = calls.length;
+  assert.equal(await Yandex.sendRotorFeedback(api, 'tok', null, { type: 'skip' }), false);
+  assert.equal(await Yandex.sendRotorFeedback(api, 'tok', res.session, {}), false);
+  assert.equal(calls.length, before);
+}
 
 console.log('wave-pool.test.mjs: PASS');

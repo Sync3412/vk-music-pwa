@@ -62,6 +62,10 @@ export class Player {
     this._wantPlay = false;
     this._currentUrl = '';
     this._lastPositionAt = 0;
+    // Last MediaMetadata fields pushed to the OS. Re-setting identical
+    // metadata makes Android browsers re-post the media notification, which
+    // vibrates on phones whose media channel alerts on updates.
+    this._mediaSig = '';
     this._loadSeq = 0;
     this._unlocked = false;
     this._unlocking = false;
@@ -104,11 +108,15 @@ export class Player {
     this.audio.addEventListener('play', () => {
       if (this._unlocking || this._unlockSource) return;
       this._setPlaybackState('playing');
+      this.updatePositionState();
       emit('onPlay');
     });
     this.audio.addEventListener('pause', () => {
       if (this._unlocking || this._unlockSource) return;
       this._setPlaybackState('paused');
+      // Freeze the lock-screen timeline where playback stopped; the system
+      // extrapolates position between updates while playing.
+      this.updatePositionState();
       emit('onPause');
     });
     this.audio.addEventListener('waiting', () => {
@@ -145,11 +153,6 @@ export class Player {
     this.audio.addEventListener('timeupdate', () => {
       if (this._unlocking || this._unlockSource) return;
       emit('onTime', this.audio.currentTime, this.audio.duration);
-      const now = Date.now();
-      if (now - this._lastPositionAt >= 900) {
-        this._lastPositionAt = now;
-        this.updatePositionState();
-      }
     });
     this.audio.addEventListener('seeked', () => {
       if (!this._unlocking && !this._unlockSource) this.updatePositionState();
@@ -355,11 +358,6 @@ export class Player {
       const t = this._ytCurrentTime();
       yt.time = t;
       this._emit('onTime', t, yt.duration);
-      const now = Date.now();
-      if (now - (yt.lastPosAt || 0) >= 900) {
-        yt.lastPosAt = now;
-        this.updatePositionState();
-      }
     }, 250);
   }
 
@@ -386,6 +384,7 @@ export class Player {
       yt.baseAt = Date.now();
       if (prev !== 1) {
         this._setPlaybackState('playing');
+        this.updatePositionState();
         this._emit('onWaiting', false);
         this._emit('onPlay');
         this.setupMediaSession();
@@ -396,6 +395,7 @@ export class Player {
       if (prev !== 2) {
         this._emit('onWaiting', false);
         this._setPlaybackState('paused');
+        this.updatePositionState();
         this._emit('onPause');
       }
     } else if (next === 0) {
@@ -748,9 +748,14 @@ export class Player {
         artwork.push({ src: track.cover, sizes: '500x500', type: 'image/jpeg' });
       }
       const album = (track && track.album) || (liked ? '♥ В избранном' : '');
+      const title = (track && track.title) || 'VK Music Uncensored';
+      const artist = (track && track.artist) || '';
+      const sig = JSON.stringify([title, artist, album, track && track.cover ? track.cover : '']);
+      if (sig === this._mediaSig) return;
+      this._mediaSig = sig;
       navigator.mediaSession.metadata = new window.MediaMetadata({
-        title: (track && track.title) || 'VK Music Uncensored',
-        artist: (track && track.artist) || '',
+        title,
+        artist,
         album,
         artwork,
       });

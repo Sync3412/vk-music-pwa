@@ -11,6 +11,17 @@
 //  - a novelty bonus for never-played tracks (tuned by the Знакомое/Новое mode).
 
 const MAX_WEIGHT = 60;
+// Mode profiles mirror the Yandex/VK wave controls: how much of the queue is
+// allowed to be new-to-the-listener material vs. familiar favourites/plays.
+export const WAVE_MODE_PROFILES = {
+  familiar: { novelty: 0.15, freshShare: 0.16, discoveryShare: 0.18, diversity: 0.25 },
+  balanced: { novelty: 0.5, freshShare: 0.5, discoveryShare: 0.5, diversity: 0.55 },
+  fresh: { novelty: 0.85, freshShare: 0.84, discoveryShare: 0.82, diversity: 0.88 },
+};
+export const WAVE_MODE_KEYS = Object.keys(WAVE_MODE_PROFILES);
+export function normalizeWaveMode(mode) {
+  return typeof mode === 'string' && WAVE_MODE_PROFILES[mode] ? mode : '';
+}
 const WAVE_FILTER_LANGS = new Set(['any', 'ru', 'en', 'other', 'none']);
 const WAVE_FILTER_SOURCES = new Set(['vk', 'yandex', 'soundcloud', 'youtube']);
 const REMIX_TITLE_RE = /\b(remix|rmx|mashup|slowed|sped\s*up|speed\s*up|nightcore|bass\s*boosted|8d(?:\s+audio)?|reverb|karaoke)\b/i;
@@ -697,9 +708,10 @@ export function buildWave(data, {
   avoid = null,
   random = Math.random,
   now = Date.now(),
-  discoveryShare = 0.6,
-  novelty = 0.5,
+  discoveryShare = null,
+  novelty = null,
   diversity = null,
+  mode = null,
   dislikes = null,
   filters = null,
   fallback = false,
@@ -714,6 +726,29 @@ export function buildWave(data, {
     if (id !== undefined && id !== null && id !== '') disliked.add(String(id));
   }
   const filter = normalizeWaveFilters(filters);
+  const modeKey = normalizeWaveMode(mode);
+  const modeProfile = modeKey ? WAVE_MODE_PROFILES[modeKey] : null;
+  // null/undefined mean "use the mode profile (or engine default)" — plain
+  // Number(null) would silently collapse everything to zero.
+  const finiteOrNull = (value) => {
+    if (value === null || value === undefined || value === '') return null;
+    const n = Number(value);
+    return Number.isFinite(n) ? n : null;
+  };
+  const noveltyOverride = finiteOrNull(novelty);
+  const shareOverride = finiteOrNull(discoveryShare);
+  const diversityOverride = finiteOrNull(diversity);
+  const nov = clamp(
+    noveltyOverride !== null ? noveltyOverride : modeProfile ? modeProfile.novelty : 0.5,
+    0,
+    1
+  );
+  const shareBase = shareOverride !== null ? shareOverride : modeProfile ? modeProfile.discoveryShare : 0.6;
+  const div = clamp(
+    diversityOverride !== null ? diversityOverride : modeProfile ? modeProfile.diversity : nov,
+    0,
+    1
+  );
   const all = Object.entries(tracks)
     .filter(([, t]) => t && typeof t === 'object')
     .map(([id, t]) => ({ ...t, id: t.id || id }));
@@ -759,8 +794,6 @@ export function buildWave(data, {
     if (!candidates.length) candidates = filteredAll;
   }
 
-  const nov = clamp(Number.isFinite(Number(novelty)) ? Number(novelty) : 0.5, 0, 1);
-  const div = clamp(Number.isFinite(Number(diversity)) ? Number(diversity) : nov, 0, 1);
   const ctx = context && typeof context === 'object' ? context : null;
   const affinity = buildAffinity(data || {}, now);
   const weighted = candidates
@@ -768,9 +801,10 @@ export function buildWave(data, {
       let weight = trackWeight(t, data || {}, affinity, now, ctx);
       const st = stats[t.id] || {};
       const m = t.metrics || {};
+      const isNew = !st.plays && !st.lastPlayedAt && !favorites.has(t.id) && !m.sourceLiked && !m.vkLike;
       // Never-played tracks get an exploration boost; Знакомое keeps it low,
       // Новое pushes the wave toward unfamiliar corners of the library.
-      if (!st.plays && !favorites.has(t.id) && !m.sourceLiked && !m.vkLike && !m.recommended) {
+      if (isNew && !m.recommended) {
         weight += 0.25 + nov * 1.35;
       }
       // Freshness nudge: tracks from the last couple of years and VK/Yandex
@@ -781,18 +815,39 @@ export function buildWave(data, {
         if (ageDays >= 0 && ageDays < 365) weight += 0.25;
       }
       if (m.recommended) weight += 0.2;
+      if (modeKey) {
+        // Familiar mode lifts heard/favourited material; fresh mode lifts
+        // never-played tracks and recommendations. The quota below enforces
+        // the mode even when the catalogue is small.
+        weight *= isNew ? 0.78 + nov * 0.9 : 1.28 - nov * 0.62;
+      }
       return {
         id: t.id,
         artist: artistKey(t),
         genre: primaryGenre(t),
         moods: trackMoods(t),
         pool: poolIds.has(String(t.id)),
+        isNew,
         rank: tierRank.get(String(t.id)) || 0,
         weight: clamp(weight, 0.15, MAX_WEIGHT),
       };
     })
     // Descending order makes the RNG behaviour predictable for tests and tie-breaks stable.
     .sort((a, b) => b.weight - a.weight || String(a.id).localeCompare(String(b.id)));
+
+  // Share of never-played tracks for this mode. Skip streaks pull the wave
+  // back toward familiar ground; completed tracks reopen discovery a little.
+  let freshQuota = null;
+  if (modeKey) {
+    let freshShare = modeProfile.freshShare;
+    if (ctx) {
+      const streak = Math.max(0, Number(ctx.skipStreak) || 0);
+      const done = Math.max(0, Number(ctx.recentCompletions) || 0);
+      freshShare -= Math.min(0.18, streak * 0.03);
+      freshShare += Math.min(0.08, done * 0.02);
+    }
+    freshQuota = Math.round(count * clamp(freshShare, 0.05, 0.95));
+  }
 
   const artistCap = Math.max(2, Math.round(count / (3 + div * 5)));
   const genreCap = Math.max(2, Math.ceil(count / (2 + div * 3)));
@@ -824,17 +879,19 @@ export function buildWave(data, {
     return Math.max(0.005, w);
   };
 
-  const chooseFrom = (list) => {
+  const chooseFrom = (list, allowed = null) => {
     let minRank = Infinity;
     for (const c of list) {
+      if (allowed && !allowed(c)) continue;
       const rank = c.rank || 0;
       if (rank < minRank) minRank = rank;
     }
+    if (!Number.isFinite(minRank)) return null;
     let total = 0;
     const effective = new Array(list.length);
     for (let i = 0; i < list.length; i++) {
       const c = list[i];
-      if ((c.rank || 0) !== minRank) {
+      if ((allowed && !allowed(c)) || (c.rank || 0) !== minRank) {
         effective[i] = 0;
         continue;
       }
@@ -845,8 +902,8 @@ export function buildWave(data, {
     if (!(total > 0)) {
       // Every remaining item was masked out: fall back to the first of the
       // lowest present tier so the queue still fills.
-      let idx = list.findIndex((c) => (c.rank || 0) === minRank);
-      if (idx < 0) idx = 0;
+      let idx = list.findIndex((c) => (c.rank || 0) === minRank && (!allowed || allowed(c)));
+      if (idx < 0) return null;
       return list.splice(idx, 1)[0];
     }
     let roll = clamp(Number(random()), 0, 0.999999999) * total;
@@ -881,15 +938,15 @@ export function buildWave(data, {
 
   const poolWeighted = weighted.filter((c) => c.pool);
   const restWeighted = weighted.filter((c) => !c.pool);
-  const hasPool = discoveryShare > 0 && poolWeighted.length > 0 && restWeighted.length > 0;
+  const hasPool = shareBase > 0 && poolWeighted.length > 0 && restWeighted.length > 0;
   let poolQuota = 0;
   let restQuota = 0;
   if (hasPool) {
     const streak = ctx ? Math.max(0, Number(ctx.skipStreak) || 0) : 0;
-    const share = Math.max(0.15, Math.min(1, clamp(discoveryShare, 0, 1) - Math.min(0.25, streak * 0.06)));
+    const share = Math.max(0.15, Math.min(1, clamp(shareBase, 0, 1) - Math.min(0.25, streak * 0.06)));
     poolQuota = Math.min(poolWeighted.length, Math.min(count, Math.max(1, Math.round(count * share))));
     restQuota = count - poolQuota;
-  } else if (poolWeighted.length && !restWeighted.length && discoveryShare > 0) {
+  } else if (poolWeighted.length && !restWeighted.length && shareBase > 0) {
     poolQuota = count;
     restQuota = 0;
   } else {
@@ -905,6 +962,7 @@ export function buildWave(data, {
   const restList = restWeighted.slice();
   let poolTaken = 0;
   let restTaken = 0;
+  let newTaken = 0;
   while (picked.length < count && (poolList.length || restList.length)) {
     const canPool = poolList.length > 0 && (poolTaken < poolQuota || restList.length === 0);
     const canRest = restList.length > 0 && (restTaken < restQuota || poolList.length === 0);
@@ -920,8 +978,30 @@ export function buildWave(data, {
     } else if (canPool) list = poolList;
     else if (canRest) list = restList;
     else break;
-    const chosen = chooseFrom(list);
+    // Enforce the mode's familiar/new balance. Exhausting one bucket relaxes
+    // the quota only for the remaining picks (never before it is exhausted).
+    let allowed = null;
+    if (freshQuota !== null) {
+      const slotsLeft = count - picked.length;
+      const newLeft = freshQuota - newTaken;
+      if (newLeft >= slotsLeft) allowed = (c) => !!c.isNew;
+      else if (newLeft <= 0) allowed = (c) => !c.isNew;
+    }
+    let chosen = chooseFrom(list, allowed);
+    if (!chosen) {
+      const other = list === poolList ? restList : poolList;
+      if (other.length) chosen = chooseFrom(other, allowed);
+    }
+    if (!chosen) {
+      // No eligible candidate anywhere (quota bucket exhausted in both lists):
+      // relax the mode quota only now, preferring the other list so a pool
+      // quota cannot silently force an unwanted "new" pick in Знакомое.
+      const other = list === poolList ? restList : poolList;
+      if (other.length) chosen = chooseFrom(other, null);
+      if (!chosen) chosen = chooseFrom(list, null);
+    }
     if (!chosen) break;
+    if (chosen.isNew) newTaken++;
     if (chosen.pool) poolTaken++;
     else restTaken++;
     registerPick(chosen);

@@ -84,6 +84,8 @@ export function parseTrack(raw) {
   if (tr.explicit) metrics.explicit = true;
   const genreRaw = tr.genre || (albums[0] && albums[0].genre);
   if (typeof genreRaw === 'string' && genreRaw.trim()) metrics.genre = genreRaw.trim();
+  const albumId = (albums[0] && albums[0].id) ?? tr.album_id;
+  if (albumId !== undefined && albumId !== null && albumId !== '') metrics.yandexAlbumId = String(albumId);
   return {
     id: `ym:${tr.id}`,
     source: 'yandex',
@@ -182,14 +184,35 @@ function extractSequence(sequence) {
   return { direct, ids };
 }
 
+const ROTOR_FEEDBACK_FROM = 'vkmu-pwa';
+
+/** Yandex track id in Rotor's `trackId:albumId` feedback format. */
+export function rotorTrackId(track) {
+  if (!track) return '';
+  const raw = String(track.sourceKey || '').trim() || (String(track.id || '').startsWith('ym:') ? String(track.id).slice(3) : '');
+  if (!raw) return '';
+  const album = String((track.metrics && track.metrics.yandexAlbumId) || '').trim();
+  return album ? `${raw}:${album}` : raw;
+}
+
+function rotorSessionOf(res) {
+  if (!res || typeof res !== 'object') return null;
+  const sessionId = res.radioSessionId || res.sessionId || '';
+  if (!sessionId) return null;
+  return { sessionId: String(sessionId), batchId: String(res.batchId || '') };
+}
+
 /**
  * Yandex "Моя волна": request the user's onyourwave rotor session and take
  * track metadata only. Stream URLs are never requested. Falls back to the
  * station endpoint for API versions where /rotor/session/new is unavailable.
+ * Returns the batch together with its Rotor session so the app can send
+ * like/skip/finish feedback back into the station.
  */
-export async function fetchWaveTracks(api, token, { limit = 30 } = {}) {
+export async function fetchWaveSession(api, token, { limit = 30 } = {}) {
   const cap = Math.max(1, Math.min(100, Number(limit) || 30));
   let sequence = null;
+  let session = null;
   let lastError = null;
   const attempts = [
     () =>
@@ -204,6 +227,7 @@ export async function fetchWaveTracks(api, token, { limit = 30 } = {}) {
       const res = await call();
       if (res && Array.isArray(res.sequence) && res.sequence.length) {
         sequence = res.sequence;
+        session = rotorSessionOf(res);
         break;
       }
     } catch (e) {
@@ -212,7 +236,7 @@ export async function fetchWaveTracks(api, token, { limit = 30 } = {}) {
   }
   if (!sequence) {
     if (lastError) throw lastError;
-    return [];
+    return { tracks: [], session: null };
   }
   const { direct, ids } = extractSequence(sequence);
   const out = [];
@@ -231,7 +255,38 @@ export async function fetchWaveTracks(api, token, { limit = 30 } = {}) {
       // Only direct tracks made it into the response.
     }
   }
-  return out.slice(0, cap);
+  return { tracks: out.slice(0, cap), session };
+}
+
+export async function fetchWaveTracks(api, token, opts = {}) {
+  const { tracks } = await fetchWaveSession(api, token, opts);
+  return tracks;
+}
+
+/**
+ * Rotor feedback: trackStarted / trackFinished / skip / like / unlike.
+ * Mirrors the desktop clients' `/rotor/session/{id}/feedback` payload. Errors
+ * are thrown for the caller to swallow: wave playback must never depend on it.
+ */
+export async function sendRotorFeedback(
+  api,
+  token,
+  session,
+  { type, trackId = '', playedSeconds = 0, trackLengthSeconds = 0, timestamp = new Date().toISOString() } = {}
+) {
+  if (!api || !token || !session || !session.sessionId || !type) return false;
+  const event = { timestamp: String(timestamp), type: String(type), from: ROTOR_FEEDBACK_FROM };
+  if (trackId) event.trackId = String(trackId);
+  const played = Number(playedSeconds);
+  if (Number.isFinite(played) && played > 0) event.totalPlayedSeconds = Math.round(played * 1000) / 1000;
+  const len = Number(trackLengthSeconds);
+  if (Number.isFinite(len) && len > 0) event.trackLengthSeconds = Math.round(len * 1000) / 1000;
+  const body = { from: ROTOR_FEEDBACK_FROM, batchId: String(session.batchId || ''), event };
+  await api.ymApi(token, `/rotor/session/${encodeURIComponent(session.sessionId)}/feedback`, {
+    method: 'POST',
+    body,
+  });
+  return true;
 }
 
 export async function importYandex(api, token, log = () => {}) {

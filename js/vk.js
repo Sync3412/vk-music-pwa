@@ -229,12 +229,17 @@ async function fetchPlaylistAudios(api, token, playlist) {
  * dropped). The caller feeds the result into the wavePool. Works with cookies
  * (web_token via /vkweb) and with a legacy token (Kate/legacy profiles).
  */
-export async function fetchRecommendations(api, token, userId, { count = 50, offset = 0 } = {}) {
+export async function fetchRecommendations(api, token, userId, { count = 50, offset = 0, targetAudio = '' } = {}) {
   const params = {
     count: Math.max(1, Math.min(300, Number(count) || 50)),
     offset: Math.max(0, Number(offset) || 0),
   };
   if (userId !== undefined && userId !== null && userId !== '') params.user_id = userId;
+  // VK Wave seeds recommendations with the track the listener is on or just
+  // finished (`owner_id_audio_id`); without it VK falls back to generic recs.
+  const seed = targetAudio && typeof targetAudio === 'object' ? targetAudio.sourceKey : targetAudio;
+  const seedStr = String(seed || '').trim();
+  if (/^-?\d+_\d+$/.test(seedStr)) params.target_audio = seedStr;
   let resp;
   try {
     resp = await api.vkCall(token, 'audio.getRecommendations', params);

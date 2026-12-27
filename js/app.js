@@ -1,4 +1,4 @@
-import { Api } from './api.js?v=75';
+import { Api } from './api.js?v=76';
 import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
 import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS } from './wave.js';
@@ -507,9 +507,30 @@ const WAVE_EXTERNAL_TTL_MS = 10 * 60 * 1000;
 const WAVE_EXTERNAL_RETRY_MS = 60 * 1000;
 const waveExternal = { fetchedAt: 0, attemptedAt: 0, busy: null, offset: 0 };
 const WAVE_MODES = {
-  familiar: { novelty: 0.25, label: 'Знакомое' },
-  balanced: { novelty: 0.5, label: 'Баланс' },
-  fresh: { novelty: 0.8, label: 'Новое' },
+  familiar: {
+    novelty: 0.15,
+    freshShare: 0.16,
+    discoveryShare: 0.18,
+    diversity: 0.25,
+    label: 'Знакомое',
+    hint: 'любимое и уже знакомое, новинок минимум',
+  },
+  balanced: {
+    novelty: 0.5,
+    freshShare: 0.5,
+    discoveryShare: 0.5,
+    diversity: 0.55,
+    label: 'Баланс',
+    hint: 'половина знакомого, половина нового',
+  },
+  fresh: {
+    novelty: 0.85,
+    freshShare: 0.84,
+    discoveryShare: 0.82,
+    diversity: 0.88,
+    label: 'Новое',
+    hint: 'новые треки и рекомендации, без повторов',
+  },
 };
 const WAVE_LANGUAGE_LABELS = { any: 'любой', ru: 'русский', en: 'английский', other: 'другой язык', none: 'без слов' };
 const WAVE_GENRE_LABELS = {
@@ -576,6 +597,26 @@ let autoSkipStreak = 0;
 // Lightweight session feedback used by the adaptive wave (not persisted; long
 // term stats live in state.waveStats).
 const sessionWave = { skipStreak: 0, recentSkips: 0, recentCompletions: 0, lastEventAt: 0 };
+// Rotor session from the latest Yandex wave batch. Feedback is best-effort and
+// only sent for Yandex tracks while the session is fresh (sessions expire).
+const rotorWave = { session: null, sessionAt: 0 };
+const ROTOR_SESSION_TTL_MS = 6 * 3600_000;
+
+function pushRotorFeedback(type, track, playedSeconds = 0) {
+  const token = state.config && state.config.yandexToken;
+  const session = rotorWave.session;
+  if (!token || !session || !session.sessionId) return;
+  if (!rotorWave.sessionAt || Date.now() - rotorWave.sessionAt > ROTOR_SESSION_TTL_MS) return;
+  if (!track || (track.source !== 'yandex' && !String(track.id || '').startsWith('ym:'))) return;
+  const trackId = Yandex.rotorTrackId(track);
+  if (!trackId) return;
+  Yandex.sendRotorFeedback(api, token, session, {
+    type,
+    trackId,
+    playedSeconds,
+    trackLengthSeconds: (Number(track.durationMs) || 0) / 1000,
+  }).catch(() => {});
+}
 
 function isMobileClient() {
   try {
@@ -729,6 +770,9 @@ function noteSkipSignal(id, reason = 'skip') {
   sessionWave.recentSkips += 1;
   sessionWave.lastEventAt = Date.now();
   if (sessionWave.skipStreak >= 3) sessionWave.recentCompletions = 0;
+  const skippedTrack = waveTracksMap()[id] || (currentTrack && currentTrack.id === id ? currentTrack : null);
+  const played = currentTrack && currentTrack.id === id ? Number(player.currentTime) || 0 : 0;
+  pushRotorFeedback('skip', skippedTrack, played);
   if (reason) trace('wave', 'feedback-skip', { id, reason, skipStreak: sessionWave.skipStreak });
 }
 function noteCompletionSignal(id) {
@@ -742,6 +786,9 @@ function noteCompletionSignal(id) {
   sessionWave.recentCompletions += 1;
   sessionWave.recentSkips = 0;
   sessionWave.lastEventAt = Date.now();
+  const doneTrack = waveTracksMap()[id] || (currentTrack && currentTrack.id === id ? currentTrack : null);
+  const lengthSec = doneTrack ? (Number(doneTrack.durationMs) || 0) / 1000 : 0;
+  pushRotorFeedback('trackFinished', doneTrack, lengthSec);
 }
 function waveRecentArtists(limit = 4) {
   const lookup = waveTracksMap();
@@ -3238,6 +3285,7 @@ async function playQueue(index, { userGesture = false } = {}) {
   state.waveStats[track.id] = st;
   Store.pushHistory(state, track, st.lastPlayedAt);
   persist();
+  pushRotorFeedback('trackStarted', track, 0);
 
   const ready = prefetchTake(track.id);
   if (ready) prefetching.delete(track.id);
@@ -3503,14 +3551,16 @@ function waveActiveFilterLabels() {
 function waveBuildOptions(count, excludeIds = [], avoid = null) {
   const mode = waveModeConfig();
   const disliked = new Set(state.waveDisliked || []);
-  const exclude = [...new Set([...(excludeIds || []).map(String), ...disliked])];
+  const modeExclude = mode.novelty >= 0.7 ? recentPlayedIds(24) : [];
+  const exclude = [...new Set([...(excludeIds || []).map(String), ...modeExclude, ...disliked])];
   return {
     count,
     exclude,
     avoid,
-    discoveryShare: Math.min(0.85, Math.max(0.2, 0.25 + 0.55 * mode.novelty)),
+    mode: waveModeKey(),
+    discoveryShare: mode.discoveryShare,
     novelty: mode.novelty,
-    diversity: mode.novelty,
+    diversity: mode.diversity,
     dislikes: [...disliked],
     filters: waveFilters(),
     context: waveContext(),
@@ -3582,6 +3632,23 @@ function wavePoolUnseenCount() {
   return n;
 }
 
+function waveVkTargetAudio() {
+  const map = waveTracksMap();
+  const seeds = [];
+  if (currentTrack) seeds.push(currentTrack);
+  const recent = Object.entries(state.waveStats || {})
+    .filter(([, st]) => st && st.lastPlayedAt)
+    .sort((a, b) => Number(b[1].lastPlayedAt) - Number(a[1].lastPlayedAt))
+    .slice(0, 12);
+  for (const [id] of recent) if (map[id]) seeds.push(map[id]);
+  for (const t of seeds) {
+    if (!t || t.source !== 'vk') continue;
+    const key = String(t.sourceKey || '').trim();
+    if (/^-?\d+_\d+$/.test(key)) return key;
+  }
+  return '';
+}
+
 async function runWaveExternalFetch() {
   const providers = waveExternalProviders();
   const offset = Math.max(0, Number(waveExternal.offset) || 0);
@@ -3591,14 +3658,16 @@ async function runWaveExternalFetch() {
       Vk.fetchRecommendations(api, state.config.vkToken || 'web-cookies', state.config.vkUid || null, {
         count: 50,
         offset,
+        targetAudio: waveVkTargetAudio(),
       }).then((tracks) => ({ provider: 'vk', tracks, offset }))
     );
   }
   if (providers.yandex) {
     jobs.push(
-      Yandex.fetchWaveTracks(api, state.config.yandexToken, { limit: 50 }).then((tracks) => ({
+      Yandex.fetchWaveSession(api, state.config.yandexToken, { limit: 50 }).then((res) => ({
         provider: 'yandex',
-        tracks,
+        tracks: Array.isArray(res && res.tracks) ? res.tracks : [],
+        session: (res && res.session) || null,
       }))
     );
   }
@@ -3620,6 +3689,10 @@ async function runWaveExternalFetch() {
       if (r.value.provider === 'vk') {
         if (list.length) waveExternal.offset = offset + list.length;
         else if (offset > 0) waveExternal.offset = 0;
+      }
+      if (r.value.provider === 'yandex' && r.value.session) {
+        rotorWave.session = r.value.session;
+        rotorWave.sessionAt = Date.now();
       }
     } else {
       const msg = (r.reason && r.reason.message) || 'failed';
@@ -3897,8 +3970,9 @@ async function discoverForWave(excludeTracks = [], { limit = null } = {}) {
 
 function waveHintText() {
   const providers = waveExternalProviders();
+  const mode = waveModeConfig();
   const ext = [providers.vk ? 'VK' : '', providers.yandex ? 'Яндекс' : ''].filter(Boolean);
-  const base = 'Бесконечная: избранное, история, похожие треки из SoundCloud';
+  const base = `Бесконечная (${mode.label.toLowerCase()}: ${mode.hint}): избранное, история, похожие треки из SoundCloud`;
   const active = waveActiveFilterLabels();
   const filterLine = active.length ? ` Фильтр: ${active.join(', ')}.` : '';
   const { dropped } = waveEffectiveFilter();
@@ -4106,7 +4180,7 @@ function setWaveMode(mode) {
     waveQueue = newWaveBatch(20, recentPlayedIds());
     renderWave();
   }
-  toast(`Волна: ${WAVE_MODES[mode].label.toLowerCase()}`, 1600);
+  toast(`Волна: ${WAVE_MODES[mode].label.toLowerCase()} — ${WAVE_MODES[mode].hint}`, 2200);
 }
 
 function buildWavePreview(count = 20) {
@@ -4149,7 +4223,12 @@ function rebalanceWaveFuture() {
   const keep = Math.min(queue.tracks.length, queue.index + 2);
   const head = queue.tracks.slice(0, keep);
   const headIds = new Set(head.map((t) => t.id));
-  const keepFuture = queue.tracks.slice(keep).filter((t) => t && t.discovered && !headIds.has(t.id));
+  // Знакомое rebuilds the whole tail from the local library; Баланс/Новое keep
+  // already discovered online tracks so switching mode does not churn them.
+  const keepDiscovered = waveModeKey() !== 'familiar';
+  const keepFuture = queue.tracks
+    .slice(keep)
+    .filter((t) => t && (keepDiscovered ? t.discovered : false) && !headIds.has(t.id));
   const keepFutureIds = new Set(keepFuture.map((t) => t.id));
   const exclude = queue.tracks
     .slice(Math.max(0, queue.index - 12), keep)
@@ -4294,6 +4373,7 @@ async function dislikeTrack(track, { silent = false } = {}) {
     return;
   }
   state.waveDisliked.unshift(id);
+  pushRotorFeedback('unlike', track, 0);
   if (state.waveDisliked.length > 500) state.waveDisliked.length = 500;
   Store.bumpStats(state, id, 'dislikes');
   persist();
@@ -4996,6 +5076,7 @@ function toggleFavTrack(track, { silent = false } = {}) {
   if (!track) return;
   const on = Store.toggleFavorite(state, track);
   persist();
+  pushRotorFeedback(on ? 'like' : 'unlike', track, 0);
   if (!silent) toast(on ? 'Добавлено в избранное' : 'Убрано из избранного', 1500);
   renderSearch();
   renderFavorites();
