@@ -1,4 +1,4 @@
-import { Api } from './api.js?v=72';
+import { Api } from './api.js?v=73';
 import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
 import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS } from './wave.js';
@@ -132,8 +132,8 @@ function accountIsLogAdmin() {
 }
 
 function appendScopedLog(id, text) {
+  if (!accountIsLogAdmin()) return;
   const clean = scrubSecrets(text);
-  if (!accountIsLogAdmin() && !isErrorLogText(clean)) return;
   const pre = $(id);
   if (!pre) return;
   pre.hidden = false;
@@ -150,9 +150,7 @@ function resetScopedLog(id) {
 
 function syncLogAccessUI() {
   const admin = accountIsLogAdmin();
-  const wasAdmin = isLogAdmin();
   setLogAdmin(admin);
-  if (wasAdmin && !admin) pruneNonErrorLogs();
   const quick = $('quickLogsBtn');
   if (quick) quick.hidden = !admin;
   const title = $('logsCardTitle');
@@ -541,6 +539,21 @@ function noteCompletionSignal(id) {
   sessionWave.recentSkips = 0;
   sessionWave.lastEventAt = Date.now();
 }
+function waveRecentArtists(limit = 4) {
+  const lookup = waveTracksMap();
+  const recent = Object.entries(state.waveStats || {})
+    .filter(([id, st]) => st && st.lastPlayedAt && lookup[id])
+    .sort((a, b) => Number(b[1].lastPlayedAt) - Number(a[1].lastPlayedAt))
+    .slice(0, limit);
+  const out = [];
+  const add = (artist) => {
+    const key = String(artist || '').trim().toLowerCase();
+    if (key && !out.includes(key)) out.push(key);
+  };
+  if (currentTrack) add(currentTrack.artist);
+  for (const [id] of recent) add(lookup[id].artist);
+  return out;
+}
 function waveContext() {
   return {
     hour: new Date().getHours(),
@@ -548,6 +561,9 @@ function waveContext() {
     recentSkips: sessionWave.recentSkips,
     recentCompletions: sessionWave.recentCompletions,
     device: deviceProfile.device || 'desktop',
+    lastTrackId: currentTrack ? String(currentTrack.id) : '',
+    lastArtist: currentTrack ? String(currentTrack.artist || '').trim().toLowerCase() : '',
+    recentArtists: waveRecentArtists(4),
   };
 }
 
@@ -2254,6 +2270,49 @@ function trackFromSearch(r) {
  * dead /yt/stream or expired SoundCloud match falls through to the other
  * provider inside the resolver instead of surfacing MediaError 4.
  */
+// Server-side one-call resolver: SoundCloud search + match ranking + stream
+// resolution happen inside one proxy request instead of three sequential
+// mobile round-trips. Returns null whenever the server has no match so the
+// existing local resolver (sourceMap / YouTube / embed) still runs unchanged.
+async function serverFastStream(track, { preferredSource = '', skip = [] } = {}) {
+  if (typeof api.trackPlay !== 'function') return null;
+  if (preferredSource === 'youtube') return null;
+  const skipped = skip instanceof Set ? skip : new Set(skip || []);
+  if (skipped.has('soundcloud')) return null;
+  let resp = null;
+  try {
+    if (isOnlineTrack(track)) {
+      if (track.source !== 'soundcloud') return null;
+      const id = String(track.sourceKey || track.providerId || '').replace(/[^0-9]/g, '');
+      if (!id) return null;
+      resp = await api.trackPlay({ provider: 'soundcloud', id });
+    } else {
+      const title = String(track.title || '').trim();
+      const artist = String(track.artist || '').trim();
+      if (!title && !artist) return null;
+      resp = await api.trackPlay({ title, artist, durationMs: Number(track.durationMs) || 0 });
+    }
+  } catch {
+    return null;
+  }
+  if (!resp || !resp.ok || !resp.stream || !resp.stream.url) return null;
+  const providerId = String(resp.providerId || '');
+  if (!providerId) return null;
+  return {
+    provider: 'soundcloud',
+    providerId,
+    score: Number(resp.score) || 1,
+    matchTitle: String(resp.title || track.title || ''),
+    matchArtist: String(resp.artist || track.artist || ''),
+    stream: {
+      ...resp.stream,
+      provider: 'soundcloud',
+      providerId,
+      verified: true,
+    },
+  };
+}
+
 async function getStream(track, { skip = [] } = {}) {
   const preferredSource = isOnlineTrack(track) ? '' : Store.getSourcePref(state, track.id) || '';
   const startedAt = Date.now();
@@ -2281,6 +2340,9 @@ async function getStream(track, { skip = [] } = {}) {
   // YouTube direct extraction from the Cloudflare proxy is usually bot-checked
   // and takes several seconds to fail; do not stall the embed fallback on it.
   const probe = async (stream) => {
+    // Server-resolved streams were just validated by /track/play; probing an
+    // HLS playlist again would download the whole manifest a second time.
+    if (stream && stream.verified) return stream;
     const probeStarted = Date.now();
     const info = {
       url: safeStreamUrl(stream && stream.url),
@@ -2312,6 +2374,47 @@ async function getStream(track, { skip = [] } = {}) {
       throw e;
     }
   };
+  const fast = await serverFastStream(track, { preferredSource, skip });
+  if (fast) {
+    if (!isOnlineTrack(track) && fast.providerId) {
+      const prev = state.sourceMap[track.id];
+      const entry = {
+        provider: fast.provider,
+        providerId: fast.providerId,
+        score: fast.score,
+        matchTitle: fast.matchTitle || '',
+        matchArtist: fast.matchArtist || '',
+        at: Date.now(),
+      };
+      if (
+        !prev ||
+        prev.provider !== entry.provider ||
+        String(prev.providerId) !== String(entry.providerId) ||
+        prev.score !== entry.score
+      ) {
+        state.sourceMap[track.id] = entry;
+        persist();
+      }
+    }
+    setNet(true);
+    const stream = {
+      ...fast.stream,
+      provider: fast.provider,
+      providerId: fast.providerId,
+      score: fast.score !== undefined ? fast.score : 1,
+      matchTitle: fast.matchTitle || '',
+    };
+    trace('resolve', 'done', {
+      provider: stream.provider || '',
+      providerId: stream.providerId || '',
+      embed: false,
+      fromSourceMap: false,
+      score: fast.score,
+      fast: true,
+      ms: Date.now() - startedAt,
+    });
+    return stream;
+  }
   try {
     const resolved = await resolveTrackStream(api, track, {
       sourceMap: state.sourceMap,
@@ -2750,8 +2853,13 @@ function warmStreamBytes(stream) {
   if (!stream || stream.embed || typeof fetch !== 'function') return;
   if (deviceProfile && deviceProfile.saveData) return;
   if (stream.ytKind === 'direct' || stream.ytKind === 'alt-hls' || stream.alt === 'invidious') return;
+  // HLS manifests ignore Range and return the full playlist: a "2-byte warm
+  // request" would download and throw away 30-50 KB, then hls.js fetches it
+  // again. Progressive streams only.
+  if (stream.protocol === 'hls') return;
   const url = String(stream.url || '');
   if (!/^https?:\/\//i.test(url)) return;
+  if (/\.m3u8(?:$|[?#])/i.test(url)) return;
   try {
     fetch(url, { method: 'GET', headers: { range: 'bytes=0-1' }, cache: 'no-store', priority: 'low' })
       .then((res) => {

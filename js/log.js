@@ -2,16 +2,56 @@
 // Tokens, cookies and query-string secrets are never written; the formatter
 // scrubs key=value secrets on top as a second line of defence.
 //
-// Visibility: only accounts flagged admin by the account Worker get the full
-// diagnostic stream. Everyone else stores and sees error lines only.
+// Visibility: only accounts flagged admin by the account Worker get the
+// diagnostic stream. Every other account keeps nothing: logEvent is a no-op,
+// nothing is persisted, stored lines from older builds are wiped on login.
 const KEY = 'vkmu_pwa_logs_v1';
 const MAX_LINES = 400;
 const MAX_LINE_LEN = 700;
 
 let logAdmin = false;
+let lines = [];
+
+function loadStoredLines() {
+  const st = storage();
+  if (!st) return [];
+  try {
+    const raw = st.getItem(KEY);
+    if (!raw) return [];
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string').slice(-MAX_LINES) : [];
+  } catch {
+    return [];
+  }
+}
+
+function dropStorage() {
+  const st = storage();
+  if (!st) return;
+  try {
+    st.removeItem(KEY);
+  } catch {
+    // ignore
+  }
+}
 
 export function setLogAdmin(flag) {
-  logAdmin = !!flag;
+  const next = !!flag;
+  if (next === logAdmin) {
+    // Non-admin startup still sweeps lines left behind by older builds.
+    if (!logAdmin) {
+      lines = [];
+      dropStorage();
+    }
+    return;
+  }
+  logAdmin = next;
+  if (logAdmin) {
+    lines = loadStoredLines();
+  } else {
+    lines = [];
+    dropStorage();
+  }
 }
 
 export function isLogAdmin() {
@@ -52,21 +92,6 @@ function storage() {
     return null;
   }
 }
-
-function loadLines() {
-  const st = storage();
-  if (!st) return [];
-  try {
-    const raw = st.getItem(KEY);
-    if (!raw) return [];
-    const arr = JSON.parse(raw);
-    return Array.isArray(arr) ? arr.filter((x) => typeof x === 'string').slice(-MAX_LINES) : [];
-  } catch {
-    return [];
-  }
-}
-
-let lines = loadLines();
 
 function persist() {
   const st = storage();
@@ -131,8 +156,7 @@ function formatData(data) {
 }
 
 export function logEvent(scope, message, data) {
-  const isError = isErrorLogEvent(message, data);
-  if (!logAdmin && !isError) return false;
+  if (!logAdmin) return false;
   let line = `${localStamp(new Date())} [${scope}] ${message}`;
   if (data !== undefined) {
     const extra = formatData(data);
@@ -146,23 +170,21 @@ export function logEvent(scope, message, data) {
 }
 
 export function getLogLines() {
-  return logAdmin ? lines.slice() : lines.filter((line) => isErrorLogText(line));
+  return logAdmin ? lines.slice() : [];
 }
 
 export function clearLogs() {
   lines = [];
-  const st = storage();
-  if (st) {
-    try {
-      st.removeItem(KEY);
-    } catch {
-      // ignore
-    }
-  }
+  dropStorage();
 }
 
 /** Drop verbose lines from storage when the admin session ends. */
 export function pruneNonErrorLogs() {
+  if (!logAdmin) {
+    lines = [];
+    dropStorage();
+    return;
+  }
   const next = lines.filter((line) => isErrorLogText(line));
   if (next.length === lines.length) return;
   lines = next;
@@ -170,10 +192,7 @@ export function pruneNonErrorLogs() {
 }
 
 export function buildDiagnostics(meta = {}) {
-  if (!logAdmin) {
-    const errors = lines.filter((line) => isErrorLogText(line));
-    return [`--- ошибки (${errors.length}) ---`, ...(errors.length ? errors : ['(ошибок нет)'])].join('\n');
-  }
+  if (!logAdmin) return '';
   const head = [];
   for (const [k, v] of Object.entries(meta)) {
     if (v === undefined || v === null || v === '') continue;

@@ -120,6 +120,7 @@ const scClientCache = { id: '', at: 0 };
 const SEARCH_CACHE_TTL_MS = 15 * 60 * 1000;
 const scSearchCache = new Map();
 const ytSearchCache = new Map();
+const trackPlayCache = new Map();
 
 function cacheGet(map, key) {
   const hit = map.get(key);
@@ -387,17 +388,27 @@ function normalizeScCollection(raw, lim) {
   return collection;
 }
 
+async function scSearchCollection(env, query, lim = 20) {
+  const q = String(query || '').replace(/\s+/g, ' ').trim();
+  if (q.length < 2) return [];
+  const cap = Math.min(50, Math.max(1, Number(lim) || 20));
+  const cacheKey = `${q.toLowerCase()}|${cap}`;
+  const cached = cacheGet(scSearchCache, cacheKey);
+  if (cached) return cached.collection || [];
+  const data = await scApi(env, `/search/tracks?q=${encodeURIComponent(q)}&limit=${cap}&app_locale=ru`);
+  const collection = normalizeScCollection(data && data.collection, cap);
+  cacheSet(scSearchCache, cacheKey, { collection, query: q });
+  return collection;
+}
+
 async function handleScSearch(url, env) {
   const q = String(url.searchParams.get('q') || '').trim();
   if (q.length < 2) return json({ collection: [], query: q }, 200, { 'cache-control': 'public, max-age=60' });
   const lim = Math.min(50, Math.max(1, Number(url.searchParams.get('limit')) || 20));
-  const cacheKey = `${q.toLowerCase()}|${lim}`;
-  const cached = cacheGet(scSearchCache, cacheKey);
+  const cached = cacheGet(scSearchCache, `${q.toLowerCase()}|${lim}`);
   if (cached) return json(cached, 200, { 'cache-control': 'public, max-age=120' });
-  const data = await scApi(env, `/search/tracks?q=${encodeURIComponent(q)}&limit=${lim}&app_locale=ru`);
-  const collection = normalizeScCollection(data && data.collection, lim);
+  const collection = await scSearchCollection(env, q, lim);
   const payload = { collection, query: q };
-  cacheSet(scSearchCache, cacheKey, payload);
   return json(payload, 200, { 'cache-control': 'public, max-age=120' });
 }
 
@@ -632,6 +643,193 @@ async function handleScStream(url, env, origin) {
     return json({ url: streamUrl, protocol: entry.protocol, quality: entry.quality });
   } catch (e) {
     return fail(e && e.message ? e.message : e, (e && e.status) || 502);
+  }
+}
+
+// Normalizes a title/artist for SoundCloud candidate matching.
+function normTrackText(value) {
+  return String(value || '')
+    .toLowerCase()
+    .replace(/[([{][^)\]}]*(?:official|video|audio|lyrics?|hd|hq|4k|visualizer|remaster\w*|explicit|clean|clip|premiere|version)[^)\]}]*[)\]}]/gi, ' ')
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+function trackTokenList(text, limit = 12) {
+  const out = [];
+  for (const t of normTrackText(text).split(' ')) {
+    if (t.length >= 2 && !out.includes(t) && out.length < limit) out.push(t);
+  }
+  return out;
+}
+
+function trackTokenCoverage(wanted, have) {
+  if (!wanted || !wanted.length) return 0;
+  const set = new Set(have || []);
+  let hit = 0;
+  for (const t of wanted) if (set.has(t)) hit++;
+  return hit / wanted.length;
+}
+
+const SC_MATCH_BAD_WORDS = ['cover', 'karaoke', 'instrumental', 'remix', 'rmx', 'mashup', 'slowed', 'sped up', 'nightcore', '8d', 'reverb', 'parody'];
+
+/** Score a SoundCloud search candidate against wanted { title, artist, durationMs }; -1 rejects it. */
+function scMatchScore(wanted, cand) {
+  if (!cand) return -1;
+  const wantedSec = Math.max(0, Number(wanted.durationMs) || 0) / 1000;
+  const candSec = Math.max(0, Number(cand.durationSec) || 0);
+  if (cand.preview === true) return -1;
+  if (candSec > 0 && candSec <= 35 && !(wantedSec > 0 && wantedSec <= 35)) return -1;
+  const wantTitle = trackTokenList(wanted.title);
+  const wantArtist = trackTokenList(wanted.artist);
+  const candTitle = trackTokenList(cand.title);
+  const candArtist = trackTokenList(`${cand.artist || ''} ${cand.title || ''}`);
+  const titleCov = trackTokenCoverage(wantTitle, candTitle);
+  const artistCov = wantArtist.length ? trackTokenCoverage(wantArtist, candArtist) : 0.7;
+  // The song title is the identity: an unrelated title must never pass just
+  // because the artist name matches (radio channels post many different songs).
+  if (wantTitle.length && titleCov < 0.4) return -1;
+  if (!wantTitle.length && artistCov < 0.5) return -1;
+  if (wantArtist.length && artistCov < 0.34 && titleCov < 0.75) return -1;
+  let score = titleCov * 2.2 + artistCov * 1.6;
+  const wantedTitle = normTrackText(wanted.title);
+  const candTitleNorm = normTrackText(cand.title);
+  if (wantedTitle.length >= 3 && (candTitleNorm === wantedTitle || candTitleNorm.includes(wantedTitle))) score += 0.7;
+  if (wantedSec > 0 && candSec > 0) {
+    const diff = Math.abs(candSec - wantedSec);
+    if (diff <= 6) score += 1.4;
+    else if (diff <= 15) score += 1.1;
+    else if (diff <= 30) score += 0.7;
+    else if (diff <= 60) score += 0.3;
+    else score -= 0.4;
+  } else {
+    score += 0.5;
+  }
+  const wantedLower = `${wanted.title || ''} ${wanted.artist || ''}`.toLowerCase();
+  for (const bad of SC_MATCH_BAD_WORDS) {
+    if (candTitle.includes(bad) && !wantedLower.includes(bad)) score -= 0.9;
+  }
+  return score;
+}
+
+async function findScStreamMatch(env, wanted) {
+  const title = String(wanted.title || '').trim();
+  const artist = String(wanted.artist || '').trim();
+  if (!title && !artist) return null;
+  const cacheKey = `${normTrackText(artist)}|${normTrackText(title)}|${Math.round((Number(wanted.durationMs) || 0) / 5000)}`;
+  let ranked = cacheGet(trackPlayCache, cacheKey);
+  if (!ranked) {
+    const queries = [];
+    const addQuery = (v) => {
+      const q = String(v || '').replace(/\s+/g, ' ').trim();
+      if (q.length >= 2 && !queries.some((x) => x.toLowerCase() === q.toLowerCase())) queries.push(q);
+    };
+    addQuery(`${artist} ${title}`);
+    addQuery(title);
+    const settled = await Promise.allSettled(queries.slice(0, 2).map((q) => scSearchCollection(env, q, 10)));
+    const merged = [];
+    const seen = new Set();
+    for (const s of settled) {
+      if (s.status !== 'fulfilled') continue;
+      for (const c of s.value || []) {
+        const id = String(c.providerId || '');
+        if (!id || seen.has(id)) continue;
+        seen.add(id);
+        const score = scMatchScore({ title, artist, durationMs: wanted.durationMs }, c);
+        if (score >= 2.0) merged.push({ cand: c, score: Math.round(score * 100) / 100 });
+      }
+    }
+    merged.sort((a, b) => b.score - a.score);
+    ranked = merged.slice(0, 4);
+    if (ranked.length) cacheSet(trackPlayCache, cacheKey, ranked);
+  }
+  if (!ranked || !ranked.length) return null;
+  let lastErr = null;
+  for (const item of ranked) {
+    try {
+      const entry = await resolveScStream(item.cand.providerId, env);
+      return { cand: item.cand, score: item.score, entry };
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  if (lastErr) throw lastErr;
+  return null;
+}
+
+function scPlayableStream(origin, providerId, entry) {
+  const streamUrl =
+    entry.protocol === 'hls'
+      ? `${origin}/sc/hls.m3u8?id=${providerId}`
+      : `${origin}/sc/audio?id=${providerId}`;
+  return {
+    url: streamUrl,
+    protocol: entry.protocol,
+    quality: entry.quality,
+    provider: 'soundcloud',
+    providerId,
+    verified: true,
+  };
+}
+
+// One-round-trip playback resolver: the server searches SoundCloud, ranks the
+// candidates and resolves the stream itself, so the phone does not spend three
+// sequential RTTs (search -> stream -> probe) before audio starts.
+async function handleTrackPlay(request, url, env, origin) {
+  if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
+  const noStoreHeaders = { 'cache-control': 'no-store' };
+  const provider = String(url.searchParams.get('provider') || '').toLowerCase();
+  const id = String(url.searchParams.get('id') || '').replace(/[^0-9]/g, '');
+  if (provider === 'soundcloud' && id) {
+    try {
+      const entry = await resolveScStream(id, env);
+      return json(
+        {
+          ok: true,
+          provider: 'soundcloud',
+          providerId: id,
+          stream: scPlayableStream(origin, id, entry),
+        },
+        200,
+        noStoreHeaders
+      );
+    } catch (e) {
+      return json(
+        { ok: false, provider: 'soundcloud', providerId: id, error: e && e.message ? e.message : String(e) },
+        200,
+        noStoreHeaders
+      );
+    }
+  }
+  const title = String(url.searchParams.get('title') || '').slice(0, 200);
+  const artist = String(url.searchParams.get('artist') || '').slice(0, 200);
+  const durationMs = Math.max(0, Number(url.searchParams.get('dur')) || 0);
+  if (!title && !artist) return json({ ok: false, error: 'нужны title/artist или provider+id' }, 400, noStoreHeaders);
+  try {
+    const match = await findScStreamMatch(env, { title, artist, durationMs });
+    if (!match) return json({ ok: false, provider: 'soundcloud', error: 'SoundCloud: нет подходящего трека' }, 200, noStoreHeaders);
+    const c = match.cand;
+    return json(
+      {
+        ok: true,
+        provider: 'soundcloud',
+        providerId: c.providerId,
+        title: c.title,
+        artist: c.artist,
+        durationSec: c.durationSec,
+        cover: c.cover,
+        score: match.score,
+        stream: scPlayableStream(origin, c.providerId, match.entry),
+      },
+      200,
+      noStoreHeaders
+    );
+  } catch (e) {
+    return json(
+      { ok: false, provider: 'soundcloud', error: e && e.message ? e.message : String(e) },
+      200,
+      noStoreHeaders
+    );
   }
 }
 
@@ -4762,6 +4960,7 @@ export async function handle(request, env = {}, ctx = null) {
     const origin = (
       ctx && typeof ctx.baseUrl === 'string' && ctx.baseUrl ? ctx.baseUrl : url.origin
     ).replace(/\/+$/, '');
+    if (url.pathname === '/track/play') return await handleTrackPlay(request, url, env, origin);
     if (url.pathname === '/sc/search') return await handleScSearch(url, env);
     if (url.pathname === '/sc/related') return await handleScRelated(url, env);
     if (url.pathname === '/sc/stream') return await handleScStream(url, env, origin);
@@ -4831,6 +5030,8 @@ export const __test__ = {
   spNormalizeHashMap,
   spErrorDetail,
   rewriteScPlaylist,
+  scMatchScore,
+  normTrackText,
   base64UrlEncode,
   base64UrlDecode,
   ytInvidiousCandidates,

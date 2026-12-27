@@ -419,6 +419,22 @@ function genreKey(track) {
   return g === undefined || g === null || g === '' ? '' : String(g);
 }
 
+/** Every genre signal a track carries: VK genreId plus canonical keys from names/title. */
+function genreKeysOf(track) {
+  const out = [];
+  const g = genreKey(track);
+  if (g) out.push(g);
+  for (const name of trackGenres(track)) {
+    if (name && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+/** Primary genre label used for diversity caps and sequence spacing. */
+function primaryGenre(track) {
+  return genreKey(track) || trackGenres(track)[0] || '';
+}
+
 function playlistTrackIds(playlist) {
   return Array.isArray(playlist && playlist.trackIds) ? playlist.trackIds : [];
 }
@@ -450,6 +466,7 @@ function buildAffinity(data, nowMs = Date.now()) {
 
   const artistRaw = new Map();
   const genreRaw = new Map();
+  const moodRaw = new Map();
   const add = (map, key, value) => {
     if (!key || !value) return;
     map.set(key, (map.get(key) || 0) + value);
@@ -507,13 +524,21 @@ function buildAffinity(data, nowMs = Date.now()) {
     const dislikeCount = (disliked.has(id) ? 1 : 0) + Math.max(0, Number(st.dislikes) || 0);
     if (dislikeCount) seed -= Math.min(7, dislikeCount * 3.5);
     add(artistRaw, a, seed);
-    add(genreRaw, g, seed * 0.6);
+    // Spread the genre signal across the VK genreId and canonical genre keys
+    // so a rock track with no genreId still feeds the rock affinity map.
+    for (const gk of genreKeysOf(t)) add(genreRaw, gk, seed * 0.6);
+    // Mood affinity: completed/energetic tracks nudge the wave toward their moods.
+    if (seed > 0) {
+      for (const mood of trackMoods(t)) add(moodRaw, mood, seed * 0.25);
+    }
   }
 
   const artist = new Map();
   for (const [key, raw] of artistRaw) artist.set(key, clamp(raw * 0.4, -1.8, 4));
   const genre = new Map();
   for (const [key, raw] of genreRaw) genre.set(key, clamp(raw * 0.3, -1.2, 1.6));
+  const moods = new Map();
+  for (const [key, raw] of moodRaw) moods.set(key, clamp(raw * 0.2, -0.8, 0.8));
 
   // Co-occurrence: tracks sharing playlists with liked/favorite seeds get a bonus.
   const coocRaw = new Map();
@@ -531,7 +556,7 @@ function buildAffinity(data, nowMs = Date.now()) {
   const cooccurrence = new Map();
   for (const [id, raw] of coocRaw) cooccurrence.set(id, clamp(raw * 0.55, 0, 2.6));
 
-  return { artist, genre, cooccurrence };
+  return { artist, genre, cooccurrence, moods };
 }
 
 /** Mood that fits the hour of the day for gentle time-of-day blending. */
@@ -579,8 +604,11 @@ function trackWeight(track, data, affinity, nowMs, context = null) {
   if (wavePool[id]) w += 1;
 
   w += affinity.artist.get(artistKey(track)) || 0;
-  w += affinity.genre.get(genreKey(track)) || 0;
+  for (const gk of genreKeysOf(track)) w += affinity.genre.get(gk) || 0;
   w += affinity.cooccurrence.get(id) || 0;
+  if (affinity.moods) {
+    for (const mood of trackMoods(track)) w += affinity.moods.get(mood) || 0;
+  }
 
   const plays = Number(st.plays) || 0;
   const completions = Number(st.completions) || 0;
@@ -622,6 +650,17 @@ function trackWeight(track, data, affinity, nowMs, context = null) {
     }
     const recentCompletions = Math.max(0, Number(context.recentCompletions) || 0);
     if (recentCompletions >= 2 && !plays && !favorites.has(id)) w *= 1.08;
+    // Session history: the artist/track that just played steps back so the
+    // wave does not repeat the same name twice in a row.
+    const lastArtist = String(context.lastArtist || '').trim().toLowerCase();
+    if (lastArtist && artistKey(track) === lastArtist && !favorites.has(id)) w *= 0.72;
+    const lastTrackId = String(context.lastTrackId || '');
+    if (lastTrackId && String(id) === lastTrackId) w *= 0.6;
+    const recentArtists = Array.isArray(context.recentArtists) ? context.recentArtists : [];
+    if (recentArtists.length && !favorites.has(id)) {
+      const a = artistKey(track);
+      if (a && recentArtists.some((x) => String(x || '').trim().toLowerCase() === a)) w *= 0.86;
+    }
   }
 
   if (st.lastPlayedAt) {
@@ -734,12 +773,22 @@ export function buildWave(data, {
       if (!st.plays && !favorites.has(t.id) && !m.sourceLiked && !m.vkLike && !m.recommended) {
         weight += 0.25 + nov * 1.35;
       }
+      // Freshness nudge: tracks from the last couple of years and VK/Yandex
+      // recommendations sit a little higher, matching the "wave" feel.
+      const date = Number(m.date);
+      if (date > 0) {
+        const ageDays = (now / 1000 - date) / 86400;
+        if (ageDays >= 0 && ageDays < 365) weight += 0.25;
+      }
+      if (m.recommended) weight += 0.2;
       return {
         id: t.id,
         artist: artistKey(t),
-        genre: genreKey(t),
+        genre: primaryGenre(t),
+        moods: trackMoods(t),
+        pool: poolIds.has(String(t.id)),
         rank: tierRank.get(String(t.id)) || 0,
-        weight,
+        weight: clamp(weight, 0.15, MAX_WEIGHT),
       };
     })
     // Descending order makes the RNG behaviour predictable for tests and tie-breaks stable.
@@ -749,71 +798,133 @@ export function buildWave(data, {
   const genreCap = Math.max(2, Math.ceil(count / (2 + div * 3)));
   const artistCounts = new Map();
   const genreCounts = new Map();
+  const moodCounts = new Map();
   const picked = [];
   let lastArtist = null;
+  let lastGenre = null;
+  let lastMoods = [];
 
-  const sampleInto = (list, limit) => {
-    const local = [];
-    while (local.length < limit && list.length) {
-      let total = 0;
-      const effective = new Array(list.length);
-      let minRank = Infinity;
-      for (const c of list) {
-        const rank = c.rank || 0;
-        if (rank < minRank) minRank = rank;
-      }
-      for (let i = 0; i < list.length; i++) {
-        const c = list[i];
-        if ((c.rank || 0) !== minRank) {
-          effective[i] = 0;
-          continue;
-        }
-        let w = c.weight;
-        if (lastArtist && c.artist === lastArtist) w *= 0.08;
-        if ((artistCounts.get(c.artist) || 0) >= artistCap) w *= 0.05;
-        if (c.genre && (genreCounts.get(c.genre) || 0) >= genreCap) w *= 0.35;
-        w = Math.max(0.005, w);
-        effective[i] = w;
-        total += w;
-      }
-      let roll = clamp(Number(random()), 0, 0.999999999) * total;
-      let idx = 0;
-      for (; idx < list.length - 1; idx++) {
-        roll -= effective[idx];
-        if (roll < 0) break;
-      }
-      const chosen = list.splice(idx, 1)[0];
-      local.push(chosen);
-      artistCounts.set(chosen.artist, (artistCounts.get(chosen.artist) || 0) + 1);
-      if (chosen.genre) genreCounts.set(chosen.genre, (genreCounts.get(chosen.genre) || 0) + 1);
-      lastArtist = chosen.artist;
+  // Effective weight of one candidate against what the sequence has already
+  // played: same artist/genre/mood gets pulled down, caps soft-block repeats.
+  const effectiveWeight = (c) => {
+    let w = c.weight;
+    if (lastArtist && c.artist === lastArtist) w *= 0.08;
+    if ((artistCounts.get(c.artist) || 0) >= artistCap) w *= 0.05;
+    if (c.genre) {
+      if (lastGenre && c.genre === lastGenre) w *= 0.5;
+      if ((genreCounts.get(c.genre) || 0) >= genreCap) w *= 0.35;
     }
-    return local;
+    if (c.moods && c.moods.length && lastMoods.length) {
+      const overlap = c.moods.some((m) => lastMoods.includes(m));
+      if (overlap) w *= 0.78;
+      for (const m of c.moods) {
+        if ((moodCounts.get(m) || 0) >= Math.max(2, Math.ceil(count / 2))) w *= 0.7;
+      }
+    }
+    return Math.max(0.005, w);
   };
 
-  const poolWeighted = weighted.filter((c) => poolIds.has(c.id));
-  const restWeighted = weighted.filter((c) => !poolIds.has(c.id));
+  const chooseFrom = (list) => {
+    let minRank = Infinity;
+    for (const c of list) {
+      const rank = c.rank || 0;
+      if (rank < minRank) minRank = rank;
+    }
+    let total = 0;
+    const effective = new Array(list.length);
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      if ((c.rank || 0) !== minRank) {
+        effective[i] = 0;
+        continue;
+      }
+      const w = effectiveWeight(c);
+      effective[i] = w;
+      total += w;
+    }
+    if (!(total > 0)) {
+      // Every remaining item was masked out: fall back to the first of the
+      // lowest present tier so the queue still fills.
+      let idx = list.findIndex((c) => (c.rank || 0) === minRank);
+      if (idx < 0) idx = 0;
+      return list.splice(idx, 1)[0];
+    }
+    let roll = clamp(Number(random()), 0, 0.999999999) * total;
+    let idx = 0;
+    for (; idx < list.length - 1; idx++) {
+      roll -= effective[idx];
+      if (roll < 0) break;
+    }
+    while (idx < list.length && !(effective[idx] > 0)) idx++;
+    if (idx >= list.length) {
+      for (let i = 0; i < list.length; i++) {
+        if (effective[i] > 0) {
+          idx = i;
+          break;
+        }
+      }
+    }
+    return list.splice(idx, 1)[0];
+  };
 
-  if (discoveryShare > 0 && poolWeighted.length && restWeighted.length) {
+  const registerPick = (chosen) => {
+    picked.push(chosen);
+    artistCounts.set(chosen.artist, (artistCounts.get(chosen.artist) || 0) + 1);
+    if (chosen.genre) genreCounts.set(chosen.genre, (genreCounts.get(chosen.genre) || 0) + 1);
+    if (chosen.moods && chosen.moods.length) {
+      for (const m of chosen.moods) moodCounts.set(m, (moodCounts.get(m) || 0) + 1);
+    }
+    lastArtist = chosen.artist;
+    lastGenre = chosen.genre || null;
+    lastMoods = chosen.moods || [];
+  };
+
+  const poolWeighted = weighted.filter((c) => c.pool);
+  const restWeighted = weighted.filter((c) => !c.pool);
+  const hasPool = discoveryShare > 0 && poolWeighted.length > 0 && restWeighted.length > 0;
+  let poolQuota = 0;
+  let restQuota = 0;
+  if (hasPool) {
     const streak = ctx ? Math.max(0, Number(ctx.skipStreak) || 0) : 0;
     const share = Math.max(0.15, Math.min(1, clamp(discoveryShare, 0, 1) - Math.min(0.25, streak * 0.06)));
-    const poolQuota = Math.min(poolWeighted.length, Math.max(1, Math.round(count * share)));
-    const poolPicks = sampleInto(poolWeighted, poolQuota);
-    const restPicks = sampleInto(restWeighted, count - poolPicks.length);
-    picked.push(...poolPicks, ...restPicks);
-    if (picked.length < count && poolWeighted.length) {
-      picked.push(...sampleInto(poolWeighted, count - picked.length));
-    }
-    if (picked.length < count && restWeighted.length) {
-      picked.push(...sampleInto(restWeighted, count - picked.length));
-    }
-    // Mix the groups randomly instead of playing all recommendations first.
-    for (let i = picked.length - 1; i > 0; i--) {
-      const j = Math.floor(clamp(Number(random()), 0, 0.999999999) * (i + 1));
-      [picked[i], picked[j]] = [picked[j], picked[i]];
-    }
+    poolQuota = Math.min(poolWeighted.length, Math.min(count, Math.max(1, Math.round(count * share))));
+    restQuota = count - poolQuota;
+  } else if (poolWeighted.length && !restWeighted.length && discoveryShare > 0) {
+    poolQuota = count;
+    restQuota = 0;
   } else {
-    picked.push(...sampleInto(weighted, count));
+    poolQuota = 0;
+    restQuota = count;
+  }
+
+  // Stepwise sequence builder: pool (VK/Yandex recommendations) and library
+  // alternate toward the quota, and each pick updates the diversity state so
+  // the next choice avoids the same artist/genre/mood. No final shuffle: the
+  // order itself is the adaptive sequence.
+  const poolList = poolWeighted.slice();
+  const restList = restWeighted.slice();
+  let poolTaken = 0;
+  let restTaken = 0;
+  while (picked.length < count && (poolList.length || restList.length)) {
+    const canPool = poolList.length > 0 && (poolTaken < poolQuota || restList.length === 0);
+    const canRest = restList.length > 0 && (restTaken < restQuota || poolList.length === 0);
+    let list = null;
+    if (canPool && canRest) {
+      if (poolTaken >= poolQuota) list = restList;
+      else if (restTaken >= restQuota) list = poolList;
+      else {
+        const poolLeft = poolQuota - poolTaken;
+        const restLeft = restQuota - restTaken;
+        list = Number(random()) < poolLeft / (poolLeft + restLeft) ? poolList : restList;
+      }
+    } else if (canPool) list = poolList;
+    else if (canRest) list = restList;
+    else break;
+    const chosen = chooseFrom(list);
+    if (!chosen) break;
+    if (chosen.pool) poolTaken++;
+    else restTaken++;
+    registerPick(chosen);
   }
   return picked.map((c) => c.id);
 }
@@ -909,6 +1020,46 @@ export function pickDiscoverySeeds(data, {
     out.push(chosen.track);
   }
   return out;
+}
+
+/**
+ * Compact snapshot of the listener's adaptive wave state (taste maps, session
+ * counters). Exposed for diagnostics and tests; the UI and discovery can use it
+ * to explain why the wave leaned the way it did.
+ */
+export function waveProfile(data, { now = Date.now(), context = null } = {}) {
+  const nowMs = Number(now) || Date.now();
+  const affinity = buildAffinity(data || {}, nowMs);
+  const top = (map, limit = 3) =>
+    [...map.entries()]
+      .filter(([, value]) => value > 0)
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, limit)
+      .map(([key, weight]) => ({ key, weight: Math.round(weight * 100) / 100 }));
+  const stats = (data && data.waveStats) || {};
+  let plays = 0;
+  let completions = 0;
+  let skips = 0;
+  let dislikes = 0;
+  for (const st of Object.values(stats)) {
+    plays += Number(st && st.plays) || 0;
+    completions += Number(st && st.completions) || 0;
+    skips += Number(st && st.skips) || 0;
+    dislikes += Number(st && st.dislikes) || 0;
+  }
+  const ctx = context && typeof context === 'object' ? context : {};
+  return {
+    hourMood: moodForHour(ctx.hour),
+    topArtists: top(affinity.artist),
+    topGenres: top(affinity.genre),
+    topMoods: top(affinity.moods || new Map()),
+    completionRate: plays > 0 ? Math.round((completions / plays) * 1000) / 1000 : 0,
+    skipRate: plays > 0 ? Math.round((skips / plays) * 1000) / 1000 : 0,
+    skipStreak: Math.max(0, Number(ctx.skipStreak) || 0),
+    recentCompletions: Math.max(0, Number(ctx.recentCompletions) || 0),
+    trackCount: Object.keys((data && data.tracks) || {}).length,
+    dislikedCount: collectDislikes(data).size,
+  };
 }
 
 export { trackWeight, buildAffinity, logNorm, MAX_WEIGHT };

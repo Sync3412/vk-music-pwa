@@ -1235,7 +1235,12 @@ export class Api {
     if (this.activeBase) bases.push(this.activeBase);
     for (const b of this.rankedBases()) if (!bases.includes(b)) bases.push(b);
     for (const b of this.candidates()) if (!bases.includes(b)) bases.push(b);
-    const raceBases = diversifyBases(bases);
+    // The VPS relay keeps its own account/auth KV store, so login flows that
+    // depend on shared Cloudflare KV state must never race it. QR routes are
+    // exempt: Cloudflare relays them to the VPS anyway, so both paths share
+    // the same flow store there.
+    const stateful = /^\/vklogin\/(?:web|token|captcha)/.test(String(path));
+    const raceBases = diversifyBases(stateful ? bases.filter((b) => !/sslip\.io/i.test(b)) : bases);
     const route = String(path).split('?')[0];
     const canHedge = hedge && (method === 'GET' || method === 'HEAD') && raceBases.length > 1;
     const maxActive = canHedge ? Math.min(Math.max(1, Number(this.maxHedge) || PROXY_MAX_HEDGE), raceBases.length) : 1;
@@ -1401,6 +1406,28 @@ export class Api {
     } finally {
       if (timer) clearTimeout(timer);
     }
+  }
+
+  /**
+   * One-call playback resolver. provider+id resolves a known SoundCloud track;
+   * title+artist+dur lets the server search and rank a SoundCloud match and
+   * return a ready stream (verified: true skips the client probe).
+   */
+  async trackPlay({ provider = '', id = '', title = '', artist = '', durationMs = 0 } = {}) {
+    if (this.direct) throw this._directError('прокси выключен');
+    const qs = new URLSearchParams();
+    if (provider) qs.set('provider', String(provider));
+    if (id) qs.set('id', String(id));
+    if (title) qs.set('title', String(title));
+    if (artist) qs.set('artist', String(artist));
+    if (durationMs) qs.set('dur', String(Math.round(Number(durationMs) || 0)));
+    const data = await this.request(`/track/play?${qs.toString()}`, {
+      allowError: true,
+      hedge: true,
+      timeoutMs: 8000,
+      attemptTimeoutMs: 6000,
+    });
+    return data && typeof data === 'object' ? data : { ok: false, error: 'пустой ответ' };
   }
 
   async scSearch(query, limit = 20) {

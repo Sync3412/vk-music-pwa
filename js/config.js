@@ -34,6 +34,11 @@ const LEGACY = [
   'https://vkmu-proxy-alt10.vkmu-proxy-ru1.workers.dev',
   'https://vkmu-proxy-alt11.vkmu-proxy-ru1.workers.dev',
   'https://vkmu-proxy-alt12.vkmu-proxy-ru1.workers.dev',
+  // Own VPS relay (Node + nginx, same worker/core.js). Datacenter egress with
+  // fast international link: measured 2-3x faster than Cloudflare workers for
+  // SoundCloud resolve/HLS control requests, so the fleet ranker lifts it to
+  // the top once its health probe reports the lower latency.
+  'https://45.87.245.127.sslip.io/api',
 ];
 
 const WK_WORKERS = Array.from({ length: 81 }, (_, i) => {
@@ -66,4 +71,4 @@ export const PROXY_NET_KEY = 'vkmu_proxy_net_v1';
 // Accounts + cloud library Worker (worker/wrangler.toml, KV binding ACCOUNTS).
 // A future Windows port talks to this same base URL; see docs/ACCOUNT_API.md.
 export const ACCOUNT_URL = 'https://vkmu-accounts.vkmu-proxy-ru1.workers.dev';
-export const APP_VERSION = '0.9.11';
+export const APP_VERSION = '0.9.12';

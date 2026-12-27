@@ -57,7 +57,8 @@ function installMemoryStorage() {
   assert.ok(PROXY_FLEET.includes('https://wk81.vkmu-proxy-ru1.workers.dev'));
   assert.ok(PROXY_FLEET.includes('https://m1x7q.pages.dev'));
   assert.ok(PROXY_FLEET.includes('https://n6x4k.pages.dev'));
-  assert.equal(PROXY_FLEET.length, 114);
+  assert.ok(PROXY_FLEET.includes('https://45.87.245.127.sslip.io/api'), 'own VPS relay is part of the fleet');
+  assert.equal(PROXY_FLEET.length, 115);
   const neutral = PROXY_FLEET.filter((b) => !/proxy/i.test(b));
   assert.ok(neutral.length >= 12, 'at least 12 fleet hosts avoid the word proxy');
 }

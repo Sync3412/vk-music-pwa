@@ -902,8 +902,13 @@ export class Player {
       const hls = new Hls({
         enableWorker: true,
         startFragPrefetch: true,
-        maxBufferLength: 30,
-        backBufferLength: 30,
+        // Audio HLS is ~160 kbps: 60s ahead is ~1.2 MB, cheap to buffer and
+        // smooths out cellular stalls; 60s back keeps seeks instant.
+        maxBufferLength: 60,
+        maxMaxBufferLength: 120,
+        backBufferLength: 60,
+        manifestLoadingMaxRetry: 2,
+        fragLoadingMaxRetry: 2,
       });
       this.hls = hls;
       hls.on(Hls.Events.MEDIA_ATTACHED, () => {
