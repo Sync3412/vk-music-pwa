@@ -25,7 +25,7 @@ export function normalizeWaveMode(mode) {
 // Engine identity + reference weights so UI diagnostics and tests can explain
 // which signal moved a recommendation. ARGUS-style decomposition: taste graph,
 // short-term session state, context, seed intent, social layer, exploration.
-export const WAVE_ENGINE_VERSION = 'argus-hybrid-4';
+export const WAVE_ENGINE_VERSION = 'argus-hybrid-5';
 export const WAVE_SIGNAL_WEIGHTS = Object.freeze({
   favorite: 12,
   sourceLike: 5,
@@ -624,6 +624,83 @@ export function cosineSimilarity(a, b) {
   }
   if (!(na > 0) || !(nb > 0)) return 0;
   return dot / Math.sqrt(na * nb);
+}
+
+/**
+ * Radio transition score between two tracks in [0, 1]. Cosine similarity in
+ * the ARGUS embedding space is the base; explicit artist spacing, shared
+ * genre/mood and language continuity polish the handoff so consecutive queue
+ * rows flow like a VK radio stream instead of random weight order.
+ */
+export function trackTransitionScore(a, b) {
+  if (!a || !b) return 0.5;
+  if (a.id !== undefined && b.id !== undefined && String(a.id) === String(b.id)) return 0;
+  const sim = cosineSimilarity(trackEmbedding(a), trackEmbedding(b));
+  let score = clamp((sim + 1) / 2, 0, 1);
+  const artistA = artistKey(a);
+  const artistB = artistKey(b);
+  if (artistA && artistB && artistA === artistB) score -= 0.55;
+  const ga = genreKeysOf(a);
+  const gb = genreKeysOf(b);
+  if (ga.length && gb.length) score += ga.some((g) => gb.includes(g)) ? 0.12 : -0.08;
+  const ma = trackMoods(a);
+  const mb = trackMoods(b);
+  if (ma.length && mb.length) score += ma.some((m) => mb.includes(m)) ? 0.08 : -0.04;
+  const la = trackLanguage(a);
+  const lb = trackLanguage(b);
+  if (la !== lb && la !== 'none' && lb !== 'none') score -= 0.05;
+  return clamp(score, 0, 1);
+}
+
+/**
+ * Smooth a generated wave batch into a radio-like sequence. The greedy scan
+ * looks `lookahead` rows ahead from the previous track (the queue tail anchor
+ * for appended batches) and:
+ *  - always pulls a different artist next when the current pick repeats the
+ *    previous artist and any alternative exists in the window;
+ *  - swaps in a clearly better transition (score margin 0.07) otherwise.
+ * The batch itself is never dropped, extended or duplicated: same tracks,
+ * better order. deterministic for tests.
+ */
+export function smoothWaveSequence(tracks, { anchor = null, lookahead = 6 } = {}) {
+  const out = (Array.isArray(tracks) ? tracks : []).filter((t) => t && typeof t === 'object');
+  if (out.length < 2) return out.slice();
+  const win = Math.max(1, Math.min(12, Math.floor(Number(lookahead) || 6)));
+  let prev = anchor && typeof anchor === 'object' ? anchor : null;
+  for (let i = 0; i < out.length; i++) {
+    const cur = out[i];
+    if (!prev) {
+      prev = cur;
+      continue;
+    }
+    const prevArtist = artistKey(prev);
+    const curArtist = artistKey(cur);
+    const curRepeatsArtist = !!prevArtist && curArtist === prevArtist;
+    const curScore = trackTransitionScore(prev, cur);
+    let bestJ = -1;
+    let bestScore = curScore;
+    const end = Math.min(out.length, i + win + 1);
+    for (let j = i + 1; j < end; j++) {
+      const cand = out[j];
+      const candArtist = artistKey(cand);
+      if (prevArtist && candArtist === prevArtist) continue;
+      const score = trackTransitionScore(prev, cand);
+      if (score > bestScore) {
+        bestScore = score;
+        bestJ = j;
+      }
+    }
+    if (
+      bestJ >= 0 &&
+      (curRepeatsArtist ? bestScore >= curScore || !curArtist : bestScore >= curScore + 0.07)
+    ) {
+      const tmp = out[i];
+      out[i] = out[bestJ];
+      out[bestJ] = tmp;
+    }
+    prev = out[i];
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ */

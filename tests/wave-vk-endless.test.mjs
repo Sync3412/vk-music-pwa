@@ -58,7 +58,7 @@ const plainTrack = {
 /* ------------------------------------------------------------------ */
 /*  VK-style metrics: every available signal is normalized            */
 /* ------------------------------------------------------------------ */
-assert.equal(WAVE_ENGINE_VERSION, 'argus-hybrid-4');
+assert.equal(WAVE_ENGINE_VERSION, 'argus-hybrid-5');
 
 {
   const hot = trackMetrics(richTrack, NOW);

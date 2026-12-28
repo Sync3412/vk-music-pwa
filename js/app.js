@@ -1,19 +1,19 @@
-import { Api } from './api.js?v=80';
-import * as Store from './store.js?v=80';
-import { pickBest, artistScore } from './score.js?v=80';
-import { buildAffinity, buildWave, buildEmergencyWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, learnWaveFeedback } from './wave.js?v=80';
-import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js?v=80';
-import * as Account from './account.js?v=80';
-import { buildArtistPlaylists, artistKey } from './artists.js?v=80';
-import { Player } from './player.js?v=80';
-import { APP_VERSION } from './config.js?v=80';
-import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js?v=80';
-import { createWatchdog } from './watchdog.js?v=80';
-import { importSpotifyLinks } from './spotify.js?v=80';
-import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js?v=80';
-import { trackBadges, badgeText, providerLabel } from './source.js?v=80';
-import * as Yandex from './yandex.js?v=80';
-import * as Vk from './vk.js?v=80';
+import { Api } from './api.js?v=81';
+import * as Store from './store.js?v=81';
+import { pickBest, artistScore } from './score.js?v=81';
+import { buildAffinity, buildWave, buildEmergencyWave, smoothWaveSequence, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, learnWaveFeedback } from './wave.js?v=81';
+import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js?v=81';
+import * as Account from './account.js?v=81';
+import { buildArtistPlaylists, artistKey } from './artists.js?v=81';
+import { Player } from './player.js?v=81';
+import { APP_VERSION } from './config.js?v=81';
+import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js?v=81';
+import { createWatchdog } from './watchdog.js?v=81';
+import { importSpotifyLinks } from './spotify.js?v=81';
+import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js?v=81';
+import { trackBadges, badgeText, providerLabel } from './source.js?v=81';
+import * as Yandex from './yandex.js?v=81';
+import * as Vk from './vk.js?v=81';
 import {
   batchSummary,
   buildFilename,
@@ -23,8 +23,8 @@ import {
   parseHlsMediaPlaylist,
   partitionDownloads,
   progressLabel,
-} from './download.js?v=80';
-import * as Offline from './offline.js?v=80';
+} from './download.js?v=81';
+import * as Offline from './offline.js?v=81';
 import {
   normalizeRepeat,
   nextRepeatMode,
@@ -35,7 +35,7 @@ import {
   queueRemoveAt,
   queuePlayNext,
   stepQueueIndex,
-} from './queue.js?v=80';
+} from './queue.js?v=81';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) =>
@@ -505,6 +505,15 @@ const WAVE_BUFFER_TARGET = 24;
 const WAVE_EXTEND_BATCH = 24;
 const WAVE_DISCOVERY_MIN_AHEAD = 16;
 const WAVE_POOL_MIN_UNSEEN = 20;
+// Prewarm the first preview rows while the wave tab is idle so tapping
+// "Включить волну" plays from the prefetch cache inside the tap gesture.
+const WAVE_PREWARM_COUNT = 3;
+const WAVE_PREWARM_SAVE_DATA_COUNT = 1;
+// If the server fast-stream path has not answered within this window, start
+// the local SoundCloud/YouTube resolver in parallel and take whichever
+// validated stream arrives first.
+const FAST_STREAM_HEDGE_MS = 650;
+let wavePrewarmTimer = null;
 const waveSeen = new Map(); // discovered online ids -> timestamp, TTL 24h
 const WAVE_SEEN_TTL_MS = 24 * 3600 * 1000;
 const WAVE_RECENT_SHOWN_MS = 12 * 3600 * 1000;
@@ -2718,101 +2727,139 @@ async function getStream(track, { skip = [] } = {}) {
       throw e;
     }
   };
-  const fast = await serverFastStream(track, { preferredSource, skip });
-  if (fast) {
-    if (!isOnlineTrack(track) && fast.providerId) {
-      const prev = state.sourceMap[track.id];
-      const entry = {
+  const persistSourceMap = (provider, providerId, score, matchTitle, matchArtist) => {
+    if (isOnlineTrack(track) || !provider || !providerId) return;
+    const prev = state.sourceMap[track.id];
+    const entry = {
+      provider,
+      providerId,
+      score,
+      matchTitle: matchTitle || '',
+      matchArtist: matchArtist || '',
+      at: Date.now(),
+    };
+    if (
+      !prev ||
+      prev.provider !== entry.provider ||
+      String(prev.providerId) !== String(entry.providerId) ||
+      prev.score !== entry.score
+    ) {
+      state.sourceMap[track.id] = entry;
+      persist();
+    }
+  };
+
+  const runFastPath = () =>
+    serverFastStream(track, { preferredSource, skip }).then((fast) => {
+      if (!fast) return null;
+      persistSourceMap(fast.provider, fast.providerId, fast.score, fast.matchTitle, fast.matchArtist);
+      setNet(true);
+      const stream = {
+        ...fast.stream,
         provider: fast.provider,
         providerId: fast.providerId,
-        score: fast.score,
+        score: fast.score !== undefined ? fast.score : 1,
         matchTitle: fast.matchTitle || '',
-        matchArtist: fast.matchArtist || '',
-        at: Date.now(),
       };
-      if (
-        !prev ||
-        prev.provider !== entry.provider ||
-        String(prev.providerId) !== String(entry.providerId) ||
-        prev.score !== entry.score
-      ) {
-        state.sourceMap[track.id] = entry;
-        persist();
-      }
-    }
-    setNet(true);
-    const stream = {
-      ...fast.stream,
-      provider: fast.provider,
-      providerId: fast.providerId,
-      score: fast.score !== undefined ? fast.score : 1,
-      matchTitle: fast.matchTitle || '',
-    };
-    trace('resolve', 'done', {
-      provider: stream.provider || '',
-      providerId: stream.providerId || '',
-      embed: false,
-      fromSourceMap: false,
-      score: fast.score,
-      fast: true,
-      ms: Date.now() - startedAt,
+      trace('resolve', 'done', {
+        provider: stream.provider || '',
+        providerId: stream.providerId || '',
+        embed: false,
+        fromSourceMap: false,
+        score: fast.score,
+        fast: true,
+        hedged: true,
+        ms: Date.now() - startedAt,
+      });
+      return stream;
     });
-    return stream;
-  }
-  try {
-    const resolved = await resolveTrackStream(api, track, {
+
+  const runLocalPath = () =>
+    resolveTrackStream(api, track, {
       sourceMap: state.sourceMap,
       preferredSource,
       skip,
       probe,
       preferHls: player.isIOS,
       mobile: IS_MOBILE,
-    });
-    if (!isOnlineTrack(track) && !resolved.fromSourceMap && resolved.provider && resolved.providerId) {
-      const prev = state.sourceMap[track.id];
-      const entry = {
-        provider: resolved.provider,
-        providerId: resolved.providerId,
-        score: resolved.score,
-        matchTitle: resolved.matchTitle || '',
-        matchArtist: resolved.matchArtist || '',
-        at: Date.now(),
-      };
-      if (
-        !prev ||
-        prev.provider !== entry.provider ||
-        String(prev.providerId) !== String(entry.providerId) ||
-        prev.score !== entry.score
-      ) {
-        state.sourceMap[track.id] = entry;
-        persist();
+    })
+      .then((resolved) => {
+        if (!resolved.fromSourceMap) {
+          persistSourceMap(
+            resolved.provider,
+            resolved.providerId,
+            resolved.score,
+            resolved.matchTitle,
+            resolved.matchArtist
+          );
+        }
+        setNet(true);
+        const stream = {
+          ...resolved.stream,
+          provider: resolved.provider,
+          providerId: resolved.providerId,
+          score: resolved.score !== undefined ? resolved.score : 1,
+          matchTitle: resolved.matchTitle || '',
+        };
+        trace('resolve', 'done', {
+          provider: stream.provider || '',
+          providerId: stream.providerId || '',
+          embed: !!stream.embed,
+          fromSourceMap: !!resolved.fromSourceMap,
+          score: resolved.score,
+          fast: false,
+          hedged: true,
+          ms: Date.now() - startedAt,
+          errors: shortErrors(resolved.providerErrors),
+        });
+        return stream;
+      })
+      .catch((e) => {
+        trace('resolve', 'FAILED', {
+          ms: Date.now() - startedAt,
+          error: e && e.message ? e.message : String(e),
+          providerErrors: shortErrors(e && e.providerErrors),
+        });
+        throw e;
+      });
+
+  // Hedge the server fast-stream path with the local resolver. If the server
+  // has not answered inside FAST_STREAM_HEDGE_MS (or came back empty/failed),
+  // the SoundCloud/YouTube resolver starts in parallel and whichever validated
+  // stream arrives first wins. Fast server answers never trigger the second
+  // round of network requests.
+  let releaseLocal = null;
+  const localGate = new Promise((resolve) => {
+    releaseLocal = resolve;
+  });
+  const hedgeTimer = setTimeout(() => releaseLocal('hedge'), FAST_STREAM_HEDGE_MS);
+  const fastMiss = (why) => Object.assign(new Error('fast stream miss'), { fastMiss: true, why });
+  const fastPromise = runFastPath().then(
+    (stream) => {
+      if (stream) {
+        clearTimeout(hedgeTimer);
+        return stream;
       }
+      releaseLocal('fast-miss');
+      throw fastMiss('empty');
+    },
+    () => {
+      releaseLocal('fast-error');
+      throw fastMiss('error');
     }
-    setNet(true);
-    const stream = {
-      ...resolved.stream,
-      provider: resolved.provider,
-      providerId: resolved.providerId,
-      score: resolved.score !== undefined ? resolved.score : 1,
-      matchTitle: resolved.matchTitle || '',
-    };
-    trace('resolve', 'done', {
-      provider: stream.provider || '',
-      providerId: stream.providerId || '',
-      embed: !!stream.embed,
-      fromSourceMap: !!resolved.fromSourceMap,
-      score: resolved.score,
-      ms: Date.now() - startedAt,
-      errors: shortErrors(resolved.providerErrors),
-    });
-    return stream;
-  } catch (e) {
-    trace('resolve', 'FAILED', {
-      ms: Date.now() - startedAt,
-      error: e && e.message ? e.message : String(e),
-      providerErrors: shortErrors(e && e.providerErrors),
-    });
-    throw e;
+  );
+  const localPromise = localGate.then((trigger) => {
+    trace('resolve', 'hedge-local', { track: track.id, trigger });
+    return runLocalPath();
+  });
+  try {
+    return await Promise.any([fastPromise, localPromise]);
+  } catch (agg) {
+    const errors = agg && Array.isArray(agg.errors) ? agg.errors : [];
+    const real = errors.find((e) => !(e && e.fastMiss));
+    throw real || errors[0] || agg;
+  } finally {
+    clearTimeout(hedgeTimer);
   }
 }
 
@@ -3218,7 +3265,10 @@ function warmStreamBytes(stream) {
 function prefetchUpcoming() {
   if (queue.index < 0) return [];
   const out = [];
-  for (let offset = 1; offset <= prefetchAhead; offset++) {
+  // One extra row of look-ahead on the wave so the next natural advance is
+  // already warm even when one prefetch is slow.
+  const ahead = queue.kind === 'wave' ? Math.min(5, prefetchAhead + 1) : prefetchAhead;
+  for (let offset = 1; offset <= ahead; offset++) {
     const t = queue.tracks[queue.index + offset];
     if (!t || !t.id) continue;
     if (currentTrack && t.id === currentTrack.id) continue;
@@ -3227,26 +3277,61 @@ function prefetchUpcoming() {
   return out;
 }
 
+/**
+ * Wave preview rows to warm while nothing is playing yet. Tapping "Включить
+ * волну" then takes the prefetched stream synchronously, so play() stays in
+ * the user gesture and the first sound starts without a resolve round-trip.
+ */
+function previewUpcoming() {
+  if (queue.kind === 'wave' && queue.tracks.length) return [];
+  if (!waveQueue || !waveQueue.length) return [];
+  const limit = deviceProfile && deviceProfile.saveData ? WAVE_PREWARM_SAVE_DATA_COUNT : WAVE_PREWARM_COUNT;
+  return waveQueue.slice(0, Math.max(1, limit)).filter((t) => t && t.id);
+}
+
+function prefetchTargets() {
+  const upcoming = prefetchUpcoming();
+  const preview = previewUpcoming();
+  const seen = new Set();
+  const all = [];
+  for (const t of [...upcoming, ...preview]) {
+    if (!t || !t.id || seen.has(t.id)) continue;
+    seen.add(t.id);
+    all.push(t);
+  }
+  return { upcoming, preview, all };
+}
+
+function prewarmWavePreviewSoon(delay = 250) {
+  if (wavePrewarmTimer) clearTimeout(wavePrewarmTimer);
+  wavePrewarmTimer = setTimeout(() => {
+    wavePrewarmTimer = null;
+    if (queue.kind === 'wave' && queue.tracks.length) return;
+    if (currentTrack) return;
+    prefetchNext();
+  }, delay);
+}
+
 function schedulePrefetchRetry(delayMs = 1800) {
   if (prefetchRetryTimer) return;
   prefetchRetryTimer = setTimeout(() => {
     prefetchRetryTimer = null;
-    if (queue.index >= 0) prefetchNext();
+    prefetchNext();
   }, delayMs);
 }
 
 function prefetchNext() {
-  if (queue.index < 0) return;
-  const upcoming = prefetchUpcoming();
-  const wanted = new Set(upcoming.map((t) => t.id));
-  // Drop cached streams for tracks that are no longer right ahead of the queue.
+  const targets = prefetchTargets();
+  if (!targets.all.length) return;
+  const wanted = new Set(targets.all.map((t) => t.id));
+  // Drop cached streams for tracks that are no longer queued ahead or previewed.
   for (const id of [...prefetch.keys()]) {
     if (!wanted.has(id)) prefetch.delete(id);
   }
   for (const id of [...prefetchFailures.keys()]) {
     if (!wanted.has(id)) prefetchFailures.delete(id);
   }
-  for (const track of upcoming) {
+  for (const track of targets.all) {
     if (prefetchHas(track.id) || prefetching.has(track.id)) continue;
     if ((prefetchFailures.get(track.id) || 0) >= PREFETCH_MAX_TRIES) continue;
     prefetching.set(track.id, true);
@@ -3255,7 +3340,7 @@ function prefetchNext() {
       .then((stream) => {
         prefetching.delete(track.id);
         prefetchFailures.delete(track.id);
-        const stillUpcoming = prefetchUpcoming().some((t) => t.id === track.id);
+        const stillUpcoming = prefetchTargets().all.some((t) => t.id === track.id);
         if (!stillUpcoming) return;
         prefetch.set(track.id, { stream, at: Date.now() });
         trace('prefetch', 'ready', { track: track.id, provider: stream.provider || '', embed: !!stream.embed });
@@ -3625,6 +3710,14 @@ function newWaveBatch(count, excludeIds = [], avoid = null) {
     .map((id) => map[id])
     .filter(Boolean)
     .map((t) => ({ ...t }));
+  if (batch.length > 1) {
+    // Flow pass: keep the ARGUS/VK weight selection, reorder the tail so the
+    // handoff from the last played track is smooth and artists alternate.
+    const anchor = avoid !== null && avoid !== undefined ? map[String(avoid)] || null : null;
+    const ordered = smoothWaveSequence(batch, { anchor, lookahead: 6 });
+    noteWaveShown(ordered);
+    return ordered;
+  }
   noteWaveShown(batch);
   return batch;
 }
@@ -4029,24 +4122,35 @@ async function discoverForWave(excludeTracks = [], { limit = null } = {}) {
 
   if (jobs.length) await Promise.allSettled(jobs);
 
-  // 4) YouTube fallback when SoundCloud returned almost nothing.
-  if (artistCandidates.length + relatedCandidates.length < Math.min(2, wanted) && artistSeeds[0]) {
-    try {
-      const yt = await withSoftTimeout(api.ytSearch(artistSeeds[0].artist, 10), 7000, []);
-      let taken = 0;
-      for (const r of yt || []) {
-        if (taken >= 2) break;
-        if (!discoveryDurationOk(r)) continue;
-        if (artistScore(artistSeeds[0].artist, r.artist || r.title) < 0.5) continue;
-        const t = waveCandidateFromSearch(r, 'youtube-search', 1.0);
-        if (!matchesWaveFilters(t, filters)) continue;
-        if (known.has(t.id) || wasWaveSeen(t.id)) continue;
-        t._waveWeight = 1.0;
-        artistCandidates.push(t);
-        taken++;
+  // 4) YouTube fallback when SoundCloud returned less than the mode wants:
+  // search the top seed artist and the top genre in parallel so a blocked or
+  // thin SoundCloud graph never starves external discovery.
+  if (artistCandidates.length + relatedCandidates.length < wanted) {
+    const ytJobs = [];
+    if (artistSeeds[0]) ytJobs.push({ query: artistSeeds[0].artist, artist: artistSeeds[0].artist, max: 3 });
+    if (genreQueries[0]) ytJobs.push({ query: genreQueries[0], artist: '', max: 2 });
+    if (ytJobs.length) {
+      try {
+        const lists = await Promise.all(
+          ytJobs.map((job) => withSoftTimeout(api.ytSearch(job.query, 12), 7000, []))
+        );
+        ytJobs.forEach((job, qi) => {
+          let taken = 0;
+          for (const r of lists[qi] || []) {
+            if (taken >= job.max) break;
+            if (!discoveryDurationOk(r)) continue;
+            if (job.artist && artistScore(job.artist, r.artist || r.title) < 0.5) continue;
+            const t = waveCandidateFromSearch(r, 'youtube-search', 1.0);
+            if (!matchesWaveFilters(t, filters)) continue;
+            if (known.has(t.id) || wasWaveSeen(t.id)) continue;
+            t._waveWeight = 1.0 - taken * 0.1;
+            artistCandidates.push(t);
+            taken++;
+          }
+        });
+      } catch {
+        // Both providers failed: keep the local wave going.
       }
-    } catch {
-      // Both providers failed: keep the local wave going.
     }
   }
 
@@ -4136,7 +4240,10 @@ function startWaveFromSeed(seed, { play = true, silent = false } = {}) {
   waveQueue = batch;
   renderWave();
   if (!silent) toast(waveSeedLabel(s, waveData()), 1900);
-  if (!play) return true;
+  if (!play) {
+    prewarmWavePreviewSoon(60);
+    return true;
+  }
   queue.tracks = waveQueue.slice();
   playQueue(0, { userGesture: true });
   ensureWaveQueue();
@@ -4156,6 +4263,7 @@ function clearWaveSeed({ silent = false } = {}) {
   } else {
     waveQueue = newWaveBatch(20, recentPlayedIds());
     renderWave();
+    prewarmWavePreviewSoon(150);
   }
 }
 
@@ -4281,7 +4389,9 @@ function rebalanceWaveAfterFilterChange() {
   // is already waiting further down the wave.
   const exclude = [...new Set(queue.tracks.map((t) => t && t.id).filter(Boolean))];
   const fresh = newWaveBatch(12, exclude).filter((t) => !headIds.has(t.id) && !futureIds.has(t.id));
-  queue.tracks = head.concat(fresh, filteredFuture);
+  const anchor = head.length ? head[head.length - 1] : currentTrack || null;
+  const orderedFresh = fresh.length > 1 ? smoothWaveSequence(fresh, { anchor, lookahead: 6 }) : fresh;
+  queue.tracks = head.concat(orderedFresh, filteredFuture);
   waveQueue = queue.tracks;
   renderWave();
   prefetchNext();
@@ -4295,6 +4405,7 @@ function applyWaveFilterChange(message) {
   } else {
     waveQueue = withSeedTrackFirst(newWaveBatch(20, recentPlayedIds()));
     renderWave();
+    prewarmWavePreviewSoon(150);
   }
   if (message) toast(message, 1600);
   maybeReplenishWavePool();
@@ -4389,6 +4500,7 @@ function setWaveMode(mode) {
   } else {
     waveQueue = withSeedTrackFirst(newWaveBatch(20, recentPlayedIds()));
     renderWave();
+    prewarmWavePreviewSoon(150);
   }
   toast(`Волна: ${WAVE_MODES[mode].label.toLowerCase()} — ${WAVE_MODES[mode].hint}`, 2200);
 }
@@ -4398,6 +4510,7 @@ function buildWavePreview(count = 20) {
     waveQueue = withSeedTrackFirst(newWaveBatch(count, recentPlayedIds()));
   }
   updateWaveControls();
+  if (queue.kind !== 'wave' || !queue.tracks.length) prewarmWavePreviewSoon(200);
   if (!$('waveHint')) return;
   $('waveHint').textContent = waveQueue.length ? waveHintText() : waveEmptyHint();
   renderWave();
@@ -4448,7 +4561,9 @@ function rebalanceWaveFuture() {
     ? newWaveBatch(12, exclude).filter((t) => !headIds.has(t.id) && !keepFutureIds.has(t.id))
     : [];
   if (!fresh.length && !keepFuture.length && queue.tracks.length > keep) return;
-  queue.tracks = head.concat(fresh, keepFuture);
+  const anchor = head.length ? head[head.length - 1] : currentTrack || null;
+  const orderedFresh = fresh.length > 1 ? smoothWaveSequence(fresh, { anchor, lookahead: 6 }) : fresh;
+  queue.tracks = head.concat(orderedFresh, keepFuture);
   waveQueue = queue.tracks;
   renderWave();
   prefetchNext();
@@ -4466,11 +4581,13 @@ async function topUpWaveDiscovery() {
       const picked = discovered.filter((t) => t && !seen.has(t.id));
       if (!picked.length) return [];
       const baseIndex = Math.max(0, queue.index);
+      const anchorTrack = queue.tracks[baseIndex] || currentTrack || null;
+      const orderedPicked = picked.length > 1 ? smoothWaveSequence(picked, { anchor: anchorTrack, lookahead: 4 }) : picked;
       const tailLen = Math.max(1, queue.tracks.length - (baseIndex + 1));
       const gap = Math.max(1, Math.floor(tailLen / (picked.length + 1)));
       let offset = Math.max(baseIndex + 1, baseIndex + 2);
       let added = 0;
-      for (const t of picked) {
+      for (const t of orderedPicked) {
         if (seen.has(t.id)) continue;
         const pos = Math.min(queue.tracks.length, Math.max(baseIndex + 1, offset));
         queue.tracks.splice(pos, 0, t);
@@ -4517,6 +4634,7 @@ function waveEmergencyTracks(count, exclude = [], avoid = null) {
 function appendWaveBatchLocally(count = WAVE_EXTEND_BATCH) {
   if (queue.kind !== 'wave' || !queue.tracks.length) return 0;
   const existing = queue.tracks.slice();
+  const startLen = existing.length;
   const seen = new Set(existing.map((t) => t && t.id).filter(Boolean));
   const queueIds = [...seen];
   const lastId = existing.length ? existing[existing.length - 1].id : null;
@@ -4558,6 +4676,14 @@ function appendWaveBatchLocally(count = WAVE_EXTEND_BATCH) {
       queue.tracks.push({ ...pool[i % pool.length] });
       added++;
     }
+  }
+  if (added && queue.tracks.length - startLen > 1) {
+    // Flow pass on the freshly appended tail: smooth handoff from the previous
+    // row and alternate artists without dropping or duplicating any pick.
+    const anchorTrack = queue.tracks[startLen - 1] || currentTrack || null;
+    const segment = queue.tracks.slice(startLen);
+    const ordered = smoothWaveSequence(segment, { anchor: anchorTrack, lookahead: 6 });
+    queue.tracks.splice(startLen, segment.length, ...ordered);
   }
   if (added) {
     waveQueue = queue.tracks;
@@ -7316,7 +7442,13 @@ function setTab(name, options = {}) {
   }
   if (name === 'home') renderHome();
   if (name === 'catalog') renderCatalog();
-  if (name === 'wave') renderWave();
+  if (name === 'wave') {
+    renderWave();
+    // Opening the wave tab warms the first preview rows immediately so the
+    // start tap has a ready stream.
+    if (queue.kind !== 'wave') prefetchNext();
+    maybeReplenishWavePool();
+  }
   if (name === 'favorites') renderFavorites();
   if (name === 'downloads') renderDownloads();
   if (name === 'settings') {
@@ -8272,6 +8404,10 @@ function init() {
   initAccountSync();
   initSpotifySettings();
   buildWavePreview();
+  prewarmWavePreviewSoon(500);
+  setTimeout(() => {
+    if (!currentTrack && queue.kind !== 'wave') maybeReplenishWavePool();
+  }, 1500);
   setWaveFiltersOpen(waveActiveFilterCount() > 0);
   if ((vkHasCookies() || (state.config.vkToken && vkTokenAlive())) && !state.playlists.some((p) => p && p.source === 'vk')) {
     setTimeout(() => runVkImport(), 800);
