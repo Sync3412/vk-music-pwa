@@ -300,8 +300,12 @@ assert.equal(WAVE_MODEL_VERSION, 1);
   const atNight = explainTrack(nightData.tracks.night, nightData, { now: NOW, context: { hour: 23 } });
   assert.ok(atNight.reasons.some((r) => r.key === 'daypart' && r.delta > 0), 'daypart mood reason present');
 
-  const rotated = explainTrack(tracks.other, { ...data, waveStats: { other: { lastWaveAt: NOW - 3600_000 } } }, { now: NOW });
+  const rotatedData = { ...data, waveStats: { other: { lastWaveAt: NOW - 3600_000 } } };
+  const rotated = explainTrack(tracks.other, rotatedData, { now: NOW });
   assert.ok(rotated.reasons.some((r) => r.key === 'rotation' && r.delta < 0), 'rotation damping is explained');
+  const inQueue = explainTrack(tracks.other, rotatedData, { now: NOW, ignoreRotation: true });
+  assert.ok(!inQueue.reasons.some((r) => r.key === 'rotation'), 'in-queue explanation hides the just-stamped rotation penalty');
+  assert.ok(inQueue.score > rotated.score);
 
   const quiet = explainTrack(tracks.other, { ...data, favorites: ['a1'] }, { now: NOW });
   assert.ok(Array.isArray(quiet.reasons));
@@ -334,6 +338,7 @@ assert.equal(WAVE_MODEL_VERSION, 1);
   const css = read('css/styles.css');
   assert.ok(app.includes('function showWaveWhy'));
   assert.ok(app.includes('explainTrack(track, waveData()'));
+  assert.ok(app.includes('ignoreRotation: true'));
   assert.ok(app.includes('function noteWaveModelFeedback'));
   assert.ok(app.includes('learnWaveFeedback'));
   assert.ok(app.includes("'earlySkip'"));

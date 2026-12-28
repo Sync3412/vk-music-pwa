@@ -4086,7 +4086,7 @@ function renderWaveSeedBar() {
 function showWaveWhy(track) {
   const panel = $('waveWhy');
   if (!panel || !track) return;
-  const info = explainTrack(track, waveData(), { now: Date.now(), context: waveContext(), seed: activeWaveSeed() });
+  const info = explainTrack(track, waveData(), { now: Date.now(), context: waveContext(), seed: activeWaveSeed(), ignoreRotation: true });
   const title = track.artist ? `${track.title || 'Трек'} — ${track.artist}` : track.title || 'Трек';
   const why = info.reasons.slice(0, 7);
   const rows = why.length

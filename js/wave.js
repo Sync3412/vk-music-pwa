@@ -1860,17 +1860,27 @@ const MOOD_LABELS_RU = {
  * (favourite, affinity, social layer, embedding match, seed intent, online
  * model, recent-skips/rotation damping) so the UI can explain a pick.
  */
-export function explainTrack(track, data, { now = Date.now(), context = null, seed = null } = {}) {
+export function explainTrack(track, data, { now = Date.now(), context = null, seed = null, ignoreRotation = false } = {}) {
   const empty = { id: '', score: 0, probability: 0.5, confidence: 0, reasons: [], summary: '' };
   if (!track || typeof track !== 'object') return empty;
   const t = { ...track, id: track.id };
   const nowMs = Number(now) || Date.now();
-  const affinity = buildAffinity(data || {}, nowMs);
-  const seedCtx = buildSeedContext(seed, data || {});
+  // A track sitting in the current queue carries the lastWaveAt stamp that was
+  // written when it was queued. For an in-queue explanation that stamp is not
+  // a reason — it is an artifact of the row existing right now — so the UI can
+  // ask to ignore it and see the score the selector actually used.
+  let source = data || {};
+  if (ignoreRotation && source.waveStats && source.waveStats[t.id]) {
+    const stats = { ...source.waveStats };
+    stats[t.id] = { ...(stats[t.id] || {}), lastWaveAt: 0 };
+    source = { ...source, waveStats: stats };
+  }
+  const affinity = buildAffinity(source, nowMs);
+  const seedCtx = buildSeedContext(seed, source);
   const m = t.metrics || {};
-  const st = ((data && data.waveStats) || {})[t.id] || {};
-  const favorites = new Set((data && data.favorites) || []);
-  const disliked = collectDislikes(data);
+  const st = ((source && source.waveStats) || {})[t.id] || {};
+  const favorites = new Set((source && source.favorites) || []);
+  const disliked = collectDislikes(source);
   const reasons = [];
   const add = (key, label, delta, detail = '') => {
     const n = Math.round(delta * 100) / 100;
@@ -1882,7 +1892,7 @@ export function explainTrack(track, data, { now = Date.now(), context = null, se
   if (favorites.has(t.id)) add('favorite', 'В избранном', WAVE_SIGNAL_WEIGHTS.favorite);
   if (m.sourceLiked || m.vkLike) add('sourceLike', 'Лайк на источнике', WAVE_SIGNAL_WEIGHTS.sourceLike);
   if (m.recommended) add('recommended', m.recommended === 'vk-mix' ? 'VK Микс' : 'Рекомендация VK / Яндекс', 2.5);
-  if (((data && data.wavePool) || {})[t.id]) add('pool', 'В рекомендательной ленте', 1);
+  if (((source && source.wavePool) || {})[t.id]) add('pool', 'В рекомендательной ленте', 1);
   if (m.chartPosition) {
     const pos = Number(m.chartPosition) || 0;
     if (pos > 0) add('chart', `Позиция в чарте: ${pos}`, Math.max(0, 3 * (1 - Math.min(pos, 100) / 100)));
@@ -1930,9 +1940,9 @@ export function explainTrack(track, data, { now = Date.now(), context = null, se
     }
   }
 
-  const learned = waveModelContribution(data && data.waveModel, t);
+  const learned = waveModelContribution(source && source.waveModel, t);
   if (learned) {
-    const prob = waveModelPredict(data && data.waveModel, t).probability;
+    const prob = waveModelPredict(source && source.waveModel, t).probability;
     add('learned', 'Ваша персональная модель предпочтений', learned * WAVE_SIGNAL_WEIGHTS.learned, `вероятность лайка ${Math.round(prob * 100)}%`);
   }
 
@@ -1980,8 +1990,8 @@ export function explainTrack(track, data, { now = Date.now(), context = null, se
   }
 
   reasons.sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta) || x.key.localeCompare(y.key));
-  const score = trackWeight(t, data || {}, affinity, nowMs, context, seedCtx);
-  const prediction = waveModelPredict(data && data.waveModel, t);
+  const score = trackWeight(t, source || {}, affinity, nowMs, context, seedCtx);
+  const prediction = waveModelPredict(source && source.waveModel, t);
   return {
     id: String(t.id),
     score: Math.round(score * 100) / 100,
