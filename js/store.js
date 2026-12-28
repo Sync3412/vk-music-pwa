@@ -14,6 +14,7 @@ const DEFAULTS = {
   waveStats: {}, // trackId -> { plays, completions, skips, dislikes, lastPlayedAt }
   wavePool: {}, // trackId -> { source, addedAt } — VK/Yandex recommendations fed into the wave
   waveDisliked: [], // track ids explicitly banned from the wave ("не нравится")
+  waveSeed: null, // active seed-wave intent: { kind, trackId, artist, album, title, ... } | null
   history: [], // { id, playedAt, track } newest first; drives Home "continue / recent"
   config: {
     proxy: '',
@@ -116,6 +117,7 @@ export function loadState() {
       waveStats: parsed.waveStats && typeof parsed.waveStats === 'object' ? parsed.waveStats : {},
       wavePool: parsed.wavePool && typeof parsed.wavePool === 'object' ? parsed.wavePool : {},
       waveDisliked: Array.isArray(parsed.waveDisliked) ? parsed.waveDisliked.filter(Boolean).map(String) : [],
+      waveSeed: parsed.waveSeed && typeof parsed.waveSeed === 'object' ? parsed.waveSeed : null,
       history: Array.isArray(parsed.history)
         ? parsed.history.filter((e) => e && e.id && e.track && typeof e.track === 'object').slice(0, HISTORY_MAX)
         : [],

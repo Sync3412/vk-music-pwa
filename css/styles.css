@@ -1055,6 +1055,62 @@ button.playlist-card {
   max-width: 30em;
 }
 
+.wave-seed-bar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 7px 8px 7px 11px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  background: rgba(8, 20, 56, 0.3);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 650;
+  line-height: 1.25;
+}
+
+.wave-seed-dot {
+  flex: none;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #7fe0ff;
+  box-shadow: 0 0 0 3px rgba(127, 224, 255, 0.22);
+}
+
+.wave-seed-label {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.wave-seed-clear {
+  flex: none;
+  width: 26px;
+  height: 26px;
+  display: inline-grid;
+  place-items: center;
+  padding: 0;
+  border: none;
+  border-radius: 50%;
+  background: rgba(255, 255, 255, 0.16);
+  color: #fff;
+  font-family: inherit;
+  font-size: 16px;
+  line-height: 1;
+  cursor: pointer;
+  transition: background 0.15s;
+}
+
+.wave-seed-clear:hover,
+.wave-seed-clear:active {
+  background: rgba(255, 255, 255, 0.3);
+}
+
 .wave-actions {
   position: relative;
   display: flex;
@@ -1266,6 +1322,23 @@ button.playlist-card {
 .icon-btn.dislike:active {
   color: #ffb347;
   background: rgba(255, 179, 71, 0.12);
+}
+
+.icon-btn.wave-seed-btn {
+  width: 34px;
+  height: 34px;
+  color: #6c768d;
+}
+
+.icon-btn.wave-seed-btn svg {
+  width: 19px;
+  height: 19px;
+}
+
+.icon-btn.wave-seed-btn:hover,
+.icon-btn.wave-seed-btn:active {
+  color: #5aa2ff;
+  background: rgba(90, 162, 255, 0.14);
 }
 
 /* ------------------------------------------------------------------ */

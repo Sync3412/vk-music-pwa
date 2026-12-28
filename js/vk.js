@@ -119,6 +119,20 @@ export function parseAudio(a) {
   if (Number(a.date)) metrics.date = Number(a.date);
   if (a.genre_id !== undefined && a.genre_id !== null) metrics.genreId = Number(a.genre_id) || 0;
   if (a.is_explicit) metrics.explicit = true;
+  // Social / popularity signals for the wave's VK social layer. Every field is
+  // optional: absent fields simply leave the metric unset.
+  const likesCount = Number(a.likes && typeof a.likes === 'object' ? a.likes.count : a.likes);
+  if (Number.isFinite(likesCount) && likesCount > 0) metrics.likesCount = likesCount;
+  const listens = Number(a.listens ?? a.plays);
+  if (Number.isFinite(listens) && listens > 0) metrics.listens = listens;
+  const firstArtist = Array.isArray(a.main_artists) && a.main_artists[0];
+  if (firstArtist && firstArtist.id !== undefined && firstArtist.id !== null) metrics.vkArtistId = String(firstArtist.id);
+  const albumId = a.album && typeof a.album === 'object' ? a.album.id : a.album_id;
+  if (albumId !== undefined && albumId !== null && albumId !== '') metrics.vkAlbumId = String(albumId);
+  for (const key of ['friendListeners', 'friendLikes', 'communityPlays', 'communityFollowers', 'artistListeners', 'artistCore']) {
+    const n = Number(a[key]);
+    if (Number.isFinite(n) && n > 0) metrics[key] = n;
+  }
   return {
     id: `vk:${ownerId}:${id}`,
     source: 'vk',
@@ -255,6 +269,64 @@ export async function fetchRecommendations(api, token, userId, { count = 50, off
     ...t,
     metrics: { ...(t.metrics || {}), recommended: 'vk' },
   }));
+}
+
+function extractMixItems(resp, depth = 0) {
+  if (!resp || depth > 2) return [];
+  if (Array.isArray(resp)) return resp;
+  if (Array.isArray(resp.items)) return resp.items;
+  if (Array.isArray(resp.audios)) return resp.audios;
+  if (Array.isArray(resp.tracks)) return resp.tracks;
+  if (resp.audio && typeof resp.audio === 'object') return [resp.audio];
+  if (resp.track && typeof resp.track === 'object') return [resp.track];
+  if (resp.mix) return extractMixItems(resp.mix, depth + 1);
+  if (resp.catalog) return extractMixItems(resp.catalog, depth + 1);
+  return [];
+}
+
+function unwrapMixItem(item) {
+  if (!item || typeof item !== 'object') return null;
+  if (item.id !== undefined && item.id !== null) return item;
+  if (item.audio && typeof item.audio === 'object') return item.audio;
+  if (item.track && typeof item.track === 'object') return item.track;
+  return item;
+}
+
+/**
+ * VK Mix ("Микс"): newer web clients expose audio.getMix, older or legacy
+ * credentials may not. Any failure (unknown method, empty payload, network)
+ * silently falls through to audio.getRecommendations, so callers get a usable
+ * list or the same error fetchRecommendations would raise.
+ */
+export async function fetchMix(api, token, userId, { count = 50, offset = 0, targetAudio = '', mixId = '' } = {}) {
+  const seed = targetAudio && typeof targetAudio === 'object' ? targetAudio.sourceKey : targetAudio;
+  const seedStr = String(seed || '').trim();
+  const params = {
+    count: Math.max(1, Math.min(300, Number(count) || 50)),
+    offset: Math.max(0, Number(offset) || 0),
+  };
+  if (userId !== undefined && userId !== null && userId !== '') params.user_id = userId;
+  if (/^-?\d+_\d+$/.test(seedStr)) params.target_audio = seedStr;
+  if (mixId) params.mix_id = String(mixId);
+  try {
+    let resp;
+    try {
+      resp = await api.vkCall(token, 'audio.getMix', params);
+    } catch (primaryError) {
+      resp = await api.vkLegacyCall('audio.getMix', token, params);
+    }
+    const items = extractMixItems(resp).map(unwrapMixItem).filter(Boolean);
+    const tracks = parseAudioItems(items);
+    if (tracks.length) {
+      return tracks.map((t) => ({
+        ...t,
+        metrics: { ...(t.metrics || {}), recommended: 'vk-mix' },
+      }));
+    }
+  } catch {
+    // Fall through to recommendations; the caller never sees the mix failure.
+  }
+  return fetchRecommendations(api, token, userId, { count, offset, targetAudio });
 }
 
 export async function importVk(api, token, log = () => {}) {

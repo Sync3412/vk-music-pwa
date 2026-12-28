@@ -22,6 +22,21 @@ export const WAVE_MODE_KEYS = Object.keys(WAVE_MODE_PROFILES);
 export function normalizeWaveMode(mode) {
   return typeof mode === 'string' && WAVE_MODE_PROFILES[mode] ? mode : '';
 }
+// Engine identity + reference weights so UI diagnostics and tests can explain
+// which signal moved a recommendation. ARGUS-style decomposition: taste graph,
+// short-term session state, context, seed intent, social layer, exploration.
+export const WAVE_ENGINE_VERSION = 'argus-hybrid-2';
+export const WAVE_SIGNAL_WEIGHTS = Object.freeze({
+  favorite: 12,
+  sourceLike: 5,
+  seedTrackBoost: 6,
+  seedQuotaShare: 0.6,
+  socialArtist: 0.45,
+  socialTrack: 0.4,
+  socialGenre: 0.25,
+  skipWeightStrong: 1.5,
+  skipWeightSoft: 0.5,
+});
 const WAVE_FILTER_LANGS = new Set(['any', 'ru', 'en', 'other', 'none']);
 const WAVE_FILTER_SOURCES = new Set(['vk', 'yandex', 'soundcloud', 'youtube']);
 const REMIX_TITLE_RE = /\b(remix|rmx|mashup|slowed|sped\s*up|speed\s*up|nightcore|bass\s*boosted|8d(?:\s+audio)?|reverb|karaoke)\b/i;
@@ -474,6 +489,7 @@ function buildAffinity(data, nowMs = Date.now()) {
   const stats = (data && data.waveStats) || {};
   const disliked = collectDislikes(data);
   const now = Number(nowMs) || Date.now();
+  const social = buildSocialProfile(data);
 
   const artistRaw = new Map();
   const genreRaw = new Map();
@@ -506,6 +522,7 @@ function buildAffinity(data, nowMs = Date.now()) {
     const plays = Number(st.plays) || 0;
     const completions = Number(st.completions) || 0;
     const skips = Number(st.skips) || 0;
+    const skipLoad = Math.max(skips, Number(st.skipWeight) || 0);
     if (completions) seed += Math.min(2, Math.log2(1 + completions) * 0.8);
     if (plays) seed += Math.min(1, Math.log2(1 + plays) * 0.35);
     // Finished-vs-started ratio is a stronger taste signal than raw plays:
@@ -514,11 +531,25 @@ function buildAffinity(data, nowMs = Date.now()) {
     if (plays >= 2) {
       const ratio = clamp(completions / plays, 0, 1);
       seed += (ratio - 0.5) * 1.8;
-      seed -= clamp(skips / plays, 0, 1) * 1.2;
+      seed -= clamp(skipLoad / plays, 0, 1) * 1.2;
     }
     if (wavePool[id]) seed += 0.4;
     // Skips say the artist is not a good fit; keep the contribution negative so it can reduce affinity.
-    if (skips) seed -= Math.min(2, skips * 0.9);
+    if (skipLoad) seed -= Math.min(2.5, skipLoad * 0.9);
+    // Explicit unlike is a stronger negative reaction than a passive skip,
+    // but it decays so a single mis-tap does not bury the artist forever.
+    const lastUnlikedAt = Number(st.lastUnlikedAt) || 0;
+    if (lastUnlikedAt) {
+      const days = (now - lastUnlikedAt) / 86_400_000;
+      if (days >= 0 && days < 2) seed -= 1.8;
+      else if (days < 14) seed -= 0.7;
+    }
+    const lastLikedAt = Number(st.lastLikedAt) || 0;
+    if (lastLikedAt) {
+      const days = (now - lastLikedAt) / 86_400_000;
+      if (days >= 0 && days < 3) seed += 0.7;
+      else if (days < 14) seed += 0.25;
+    }
     const lastSkippedAt = Number(st.lastSkippedAt) || 0;
     if (lastSkippedAt) {
       const days = (now - lastSkippedAt) / 86_400_000;
@@ -567,11 +598,12 @@ function buildAffinity(data, nowMs = Date.now()) {
   const cooccurrence = new Map();
   for (const [id, raw] of coocRaw) cooccurrence.set(id, clamp(raw * 0.55, 0, 2.6));
 
-  return { artist, genre, cooccurrence, moods };
+  return { artist, genre, cooccurrence, moods, social };
 }
 
 /** Mood that fits the hour of the day for gentle time-of-day blending. */
 export function moodForHour(hour) {
+  if (hour === null || hour === undefined || hour === '') return '';
   const h = Number(hour);
   if (!Number.isFinite(h)) return '';
   const hh = ((Math.floor(h) % 24) + 24) % 24;
@@ -582,7 +614,381 @@ export function moodForHour(hour) {
   return 'romantic';
 }
 
-function trackWeight(track, data, affinity, nowMs, context = null) {
+/** Coarse daypart for contextual context vectors (ARGUS-style context signal). */
+export function daypartForHour(hour) {
+  if (hour === null || hour === undefined || hour === '') return '';
+  const h = Number(hour);
+  if (!Number.isFinite(h)) return '';
+  const hh = ((Math.floor(h) % 24) + 24) % 24;
+  if (hh >= 22 || hh < 6) return 'night';
+  if (hh < 11) return 'morning';
+  if (hh < 17) return 'day';
+  return 'evening';
+}
+
+export function normalizeWaveContext(context) {
+  const c = context && typeof context === 'object' ? context : {};
+  let hour = null;
+  if (c.hour !== null && c.hour !== undefined && c.hour !== '') {
+    const h = Number(c.hour);
+    if (Number.isFinite(h)) hour = ((Math.floor(h) % 24) + 24) % 24;
+  }
+  const skipStreak = Math.max(0, Math.floor(Number(c.skipStreak) || 0));
+  const recentSkips = Math.max(0, Math.floor(Number(c.recentSkips) || 0));
+  const recentCompletions = Math.max(0, Math.floor(Number(c.recentCompletions) || 0));
+  const trend = skipStreak >= 3 ? 'stabilize' : recentCompletions >= 2 ? 'explore' : 'neutral';
+  return {
+    hour,
+    daypart: hour === null ? '' : daypartForHour(hour),
+    skipStreak,
+    recentSkips,
+    recentCompletions,
+    trend,
+    device: String(c.device || ''),
+    lastTrackId: c.lastTrackId === undefined || c.lastTrackId === null ? '' : String(c.lastTrackId),
+    lastArtist: String(c.lastArtist || '').trim().toLowerCase(),
+    recentArtists: Array.isArray(c.recentArtists) ? c.recentArtists : [],
+    weekday: c.weekday === undefined || c.weekday === null ? null : Number(c.weekday),
+    isWeekend: c.isWeekend === true,
+  };
+}
+
+function albumKey(track) {
+  return String((track && track.album) || '').trim().toLowerCase();
+}
+
+function cleanText(value) {
+  return String(value ?? '').trim();
+}
+
+/**
+ * Normalize a wave seed to one of track | artist | album | playlist.
+ * Accepts a raw track id, a stored seed object, or a partial object; resolves
+ * artist/album/title metadata from the catalog when available.
+ */
+export function normalizeWaveSeed(seed, data = null) {
+  if (!seed) return null;
+  const tracks = (data && data.tracks) || {};
+  let raw = seed;
+  if (typeof raw === 'string' || typeof raw === 'number') raw = { kind: 'track', trackId: String(raw) };
+  if (!raw || typeof raw !== 'object') return null;
+  let kind = cleanText(raw.kind).toLowerCase();
+  if (!['track', 'artist', 'album', 'playlist'].includes(kind)) {
+    if (raw.trackId !== undefined && raw.trackId !== null && raw.trackId !== '') kind = 'track';
+    else if (raw.playlistId !== undefined && raw.playlistId !== null && raw.playlistId !== '') kind = 'playlist';
+    else if (cleanText(raw.album)) kind = 'album';
+    else if (cleanText(raw.artist)) kind = 'artist';
+    else return null;
+  }
+  const out = { kind };
+  if (kind === 'track') {
+    const trackId = cleanText(raw.trackId ?? raw.id);
+    if (!trackId) return null;
+    out.trackId = trackId;
+    let t = tracks[trackId];
+    if (!t) {
+      for (const [key, value] of Object.entries(tracks)) {
+        if (value && String(value.id || key) === trackId) {
+          t = value;
+          break;
+        }
+      }
+    }
+    const tr = t || {};
+    out.artist = cleanText(raw.artist || tr.artist);
+    out.album = cleanText(raw.album || tr.album);
+    out.title = cleanText(raw.title || tr.title);
+    out.albumId = cleanText(raw.albumId || (tr.metrics && tr.metrics.yandexAlbumId) || '');
+    out.artistId = cleanText(
+      raw.artistId || (tr.metrics && (tr.metrics.yandexArtistId || tr.metrics.vkArtistId || tr.metrics.artistId)) || ''
+    );
+    out.source = cleanText(raw.source || tr.source || '');
+  } else if (kind === 'artist') {
+    out.artist = cleanText(raw.artist || raw.title);
+    if (!out.artist) return null;
+    out.title = out.artist;
+    out.artistId = cleanText(raw.artistId || '');
+  } else if (kind === 'album') {
+    out.album = cleanText(raw.album || raw.title);
+    if (!out.album) return null;
+    out.artist = cleanText(raw.artist);
+    out.title = out.album;
+    out.albumId = cleanText(raw.albumId || '');
+  } else {
+    const playlistId = cleanText(raw.playlistId ?? raw.id);
+    if (!playlistId) return null;
+    out.playlistId = playlistId;
+    out.title = cleanText(raw.title || raw.playlistTitle || '');
+  }
+  return out;
+}
+
+export function waveSeedLabel(seed, data = null) {
+  const s = normalizeWaveSeed(seed, data);
+  if (!s) return '';
+  if (s.kind === 'track') {
+    const name = s.title && s.artist ? `${s.title} — ${s.artist}` : s.title || s.artist || 'трек';
+    return `Волна от трека: ${name}`;
+  }
+  if (s.kind === 'artist') return `Волна от артиста: ${s.artist}`;
+  if (s.kind === 'album') return `Волна от альбома: ${s.album}${s.artist ? ` — ${s.artist}` : ''}`;
+  return `Волна от плейлиста${s.title ? `: ${s.title}` : ''}`;
+}
+
+function hasShared(listA, listB) {
+  if (!listA || !listB || !listA.length || !listB.length) return false;
+  for (const item of listA) if (listB.includes(item)) return true;
+  return false;
+}
+
+function buildSeedContext(seed, data) {
+  const s = normalizeWaveSeed(seed, data);
+  if (!s) return null;
+  const tracks = (data && data.tracks) || {};
+  const all = Object.entries(tracks)
+    .filter(([, t]) => t && typeof t === 'object')
+    .map(([id, t]) => ({ ...t, id: t.id || id }));
+  const byId = new Map(all.map((t) => [String(t.id), t]));
+  const ctx = {
+    ...s,
+    artists: new Set(),
+    albums: new Set(),
+    playlistIds: new Set(),
+    relatedIds: new Set(),
+    genreKeys: [],
+    moods: [],
+  };
+  const addGenresAndMoods = (t) => {
+    for (const g of genreKeysOf(t)) if (g && !ctx.genreKeys.includes(g)) ctx.genreKeys.push(g);
+    for (const m of trackMoods(t)) if (m && !ctx.moods.includes(m)) ctx.moods.push(m);
+  };
+  if (s.kind === 'track') {
+    const t = byId.get(String(s.trackId));
+    if (t) {
+      addGenresAndMoods(t);
+      const a = artistKey(t);
+      if (a) ctx.artists.add(a);
+      const al = albumKey(t);
+      if (al) ctx.albums.add(al);
+    }
+    if (s.artist) ctx.artists.add(s.artist.toLowerCase());
+    if (s.album) ctx.albums.add(s.album.toLowerCase());
+    for (const p of (data && data.playlists) || []) {
+      const ids = playlistTrackIds(p).map(String);
+      if (ids.includes(String(s.trackId))) {
+        for (const id of ids) if (id !== String(s.trackId)) ctx.playlistIds.add(id);
+      }
+    }
+  } else if (s.kind === 'artist') {
+    const key = s.artist.toLowerCase();
+    ctx.artists.add(key);
+    for (const t of all) {
+      if (artistKey(t) === key) addGenresAndMoods(t);
+    }
+    for (const p of (data && data.playlists) || []) {
+      const ids = playlistTrackIds(p).map(String);
+      if (ids.some((id) => (artistKey(byId.get(id) || {}) || '') === key)) {
+        for (const id of ids) {
+          const t = byId.get(id);
+          if (t && artistKey(t) !== key) ctx.relatedIds.add(id);
+        }
+      }
+    }
+  } else if (s.kind === 'album') {
+    const al = s.album.toLowerCase();
+    const artist = (s.artist || '').toLowerCase();
+    ctx.albums.add(al);
+    if (artist) ctx.artists.add(artist);
+    for (const t of all) {
+      if (albumKey(t) === al && (!artist || artistKey(t) === artist)) addGenresAndMoods(t);
+    }
+  } else if (s.kind === 'playlist') {
+    const pl = ((data && data.playlists) || []).find((p) => p && String(p.id) === String(s.playlistId));
+    if (pl) {
+      for (const rawId of playlistTrackIds(pl)) {
+        const id = String(rawId);
+        ctx.playlistIds.add(id);
+        const t = byId.get(id);
+        if (!t) continue;
+        const a = artistKey(t);
+        if (a) ctx.artists.add(a);
+        const al = albumKey(t);
+        if (al) ctx.albums.add(al);
+        addGenresAndMoods(t);
+      }
+    }
+  }
+  return ctx;
+}
+
+function seedContextScore(track, ctx) {
+  if (!track || !ctx) return 0;
+  const id = String(track.id ?? '');
+  const a = artistKey(track);
+  const al = albumKey(track);
+  if (ctx.kind === 'track') {
+    if (id === String(ctx.trackId)) return 1;
+    let raw = 0;
+    if (a && ctx.artists.has(a)) raw += 1;
+    if (al && ctx.albums.has(al)) raw += 1;
+    if (ctx.playlistIds.has(id)) raw += 0.9;
+    if (hasShared(genreKeysOf(track), ctx.genreKeys)) raw += 0.55;
+    if (hasShared(trackMoods(track), ctx.moods)) raw += 0.3;
+    return clamp(raw / 2.2, 0, 1);
+  }
+  if (ctx.kind === 'artist') {
+    if (a && ctx.artists.has(a)) return 1;
+    let raw = 0;
+    if (ctx.relatedIds.has(id)) raw += 0.55;
+    if (hasShared(genreKeysOf(track), ctx.genreKeys)) raw += 0.55;
+    if (hasShared(trackMoods(track), ctx.moods)) raw += 0.25;
+    return clamp(raw, 0, 0.85);
+  }
+  if (ctx.kind === 'album') {
+    if (al && ctx.albums.has(al) && (!ctx.artists.size || ctx.artists.has(a))) return 1;
+    let raw = 0;
+    if (a && ctx.artists.has(a)) raw += 0.75;
+    if (hasShared(genreKeysOf(track), ctx.genreKeys)) raw += 0.35;
+    if (hasShared(trackMoods(track), ctx.moods)) raw += 0.15;
+    return clamp(raw, 0, 0.9);
+  }
+  if (ctx.kind === 'playlist') {
+    if (ctx.playlistIds.has(id)) return 1;
+    let raw = 0;
+    if (a && ctx.artists.has(a)) raw += 0.7;
+    if (hasShared(genreKeysOf(track), ctx.genreKeys)) raw += 0.4;
+    if (hasShared(trackMoods(track), ctx.moods)) raw += 0.2;
+    return clamp(raw, 0, 0.9);
+  }
+  return 0;
+}
+
+function seedContextRelated(track, ctx) {
+  if (!track || !ctx) return false;
+  const id = String(track.id ?? '');
+  const a = artistKey(track);
+  const al = albumKey(track);
+  const sharesGenre = hasShared(genreKeysOf(track), ctx.genreKeys);
+  const sharesMood = hasShared(trackMoods(track), ctx.moods);
+  if (ctx.kind === 'track') {
+    if (id === String(ctx.trackId)) return true;
+    if (a && ctx.artists.has(a)) return true;
+    if (al && ctx.albums.has(al)) return true;
+    if (ctx.playlistIds.has(id)) return true;
+    return sharesGenre || sharesMood;
+  }
+  if (ctx.kind === 'artist') {
+    if (a && ctx.artists.has(a)) return true;
+    if (ctx.relatedIds.has(id)) return true;
+    return sharesGenre || sharesMood;
+  }
+  if (ctx.kind === 'album') {
+    if (al && ctx.albums.has(al) && (!ctx.artists.size || ctx.artists.has(a))) return true;
+    if (a && ctx.artists.has(a)) return true;
+    return sharesGenre || sharesMood;
+  }
+  if (ctx.kind === 'playlist') {
+    if (ctx.playlistIds.has(id)) return true;
+    if (a && ctx.artists.has(a)) return true;
+    return sharesGenre || sharesMood;
+  }
+  return false;
+}
+
+/** True when the track belongs to the seed's neighbourhood (artist/album/playlist/genre/mood). */
+export function isWaveSeedRelated(track, seed, data = null) {
+  return seedContextRelated(track, buildSeedContext(seed, data));
+}
+
+/** Seed relevance 0..1 for one track (track / artist / album / playlist seed). */
+export function waveSeedScore(track, seed, data = null) {
+  const ctx = buildSeedContext(seed, data);
+  return seedContextScore(track, ctx);
+}
+
+/**
+ * VK-style social layer: friend activity, community reach and the artist's
+ * listener core. All inputs are optional metrics; without them the score is 0
+ * and the wave behaves exactly as the local taste profile dictates.
+ */
+export function trackSocialSignals(track) {
+  const m = (track && track.metrics) || {};
+  const read = (...keys) => {
+    for (const key of keys) {
+      const n = Number(m[key]);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return 0;
+  };
+  const friendListeners = read('friendListeners', 'friendsListeners', 'friends_listeners', 'friends_listen');
+  const friendLikes = read('friendLikes', 'friends_likes');
+  const trackLikes = read('likesCount', 'likes');
+  const listens = read('listens', 'plays');
+  const communityPlays = read('communityPlays', 'community_plays');
+  const communityFollowers = read('communityFollowers', 'community_followers');
+  const artistListeners = read('artistListeners', 'artist_listeners', 'listeners');
+  const artistCore = clamp(read('artistCore', 'artist_core', 'coreListeners', 'core_listeners'), 0, 1);
+  const score = clamp(
+    logNorm(friendListeners, 25) * 1.4 +
+      logNorm(friendLikes, 25) * 1.0 +
+      logNorm(trackLikes, 50_000) * 0.6 +
+      logNorm(listens, 1_000_000) * 0.5 +
+      logNorm(communityPlays, 50_000) * 0.9 +
+      logNorm(communityFollowers, 100_000) * 0.7 +
+      logNorm(artistListeners, 500_000) * 1.1 +
+      artistCore * 1.4,
+    0,
+    4.5
+  );
+  return { friendListeners, friendLikes, trackLikes, listens, communityPlays, communityFollowers, artistListeners, artistCore, score };
+}
+
+function buildSocialProfile(data) {
+  const tracks = (data && data.tracks) || {};
+  const stats = (data && data.waveStats) || {};
+  const favorites = new Set((data && data.favorites) || []);
+  const trackScores = new Map();
+  const artistRaw = new Map();
+  const genreRaw = new Map();
+  const artistAgg = new Map();
+  for (const [id, raw] of Object.entries(tracks)) {
+    if (!raw || typeof raw !== 'object') continue;
+    const tid = String(raw.id || id);
+    const sig = trackSocialSignals(raw);
+    trackScores.set(tid, sig.score);
+    const a = artistKey(raw);
+    if (!a) continue;
+    let agg = artistAgg.get(a);
+    if (!agg) {
+      agg = { plays: 0, completions: 0, favorites: 0, tracks: 0, social: 0 };
+      artistAgg.set(a, agg);
+    }
+    const st = stats[tid] || stats[id] || {};
+    agg.plays += Number(st.plays) || 0;
+    agg.completions += Number(st.completions) || 0;
+    agg.tracks += 1;
+    agg.social += sig.score;
+    if (favorites.has(tid) || favorites.has(id)) agg.favorites += 1;
+    if (sig.score > 0) {
+      artistRaw.set(a, (artistRaw.get(a) || 0) + sig.score);
+      for (const g of genreKeysOf(raw)) genreRaw.set(g, (genreRaw.get(g) || 0) + sig.score * 0.4);
+    }
+  }
+  for (const [a, agg] of artistAgg) {
+    const ratio = agg.plays >= 2 ? clamp(agg.completions / agg.plays, 0, 1) : 0;
+    const favShare = agg.tracks > 0 ? clamp(agg.favorites / agg.tracks, 0, 1) : 0;
+    const core = clamp(ratio * 0.65 + favShare * 0.35, 0, 1);
+    const raw = (artistRaw.get(a) || 0) + core * 1.2;
+    artistRaw.set(a, raw);
+  }
+  const artist = new Map();
+  for (const [key, value] of artistRaw) artist.set(key, clamp(value, 0, 5));
+  const genre = new Map();
+  for (const [key, value] of genreRaw) genre.set(key, clamp(value, 0, 3));
+  return { track: trackScores, artist, genre };
+}
+
+function trackWeight(track, data, affinity, nowMs, context = null, seedCtx = null) {
   if (!track) return 0;
   const id = track.id;
   const m = track.metrics || {};
@@ -620,27 +1026,37 @@ function trackWeight(track, data, affinity, nowMs, context = null) {
   if (affinity.moods) {
     for (const mood of trackMoods(track)) w += affinity.moods.get(mood) || 0;
   }
+  if (affinity.social) {
+    w += (affinity.social.artist.get(artistKey(track)) || 0) * WAVE_SIGNAL_WEIGHTS.socialArtist;
+    w += (affinity.social.track.get(String(id)) || 0) * WAVE_SIGNAL_WEIGHTS.socialTrack;
+    for (const gk of genreKeysOf(track)) w += (affinity.social.genre.get(gk) || 0) * WAVE_SIGNAL_WEIGHTS.socialGenre;
+  }
+  if (seedCtx) w += seedContextScore(track, seedCtx) * WAVE_SIGNAL_WEIGHTS.seedTrackBoost;
 
   const plays = Number(st.plays) || 0;
   const completions = Number(st.completions) || 0;
   const skips = Number(st.skips) || 0;
+  const skipLoad = Math.max(skips, Number(st.skipWeight) || 0);
   if (plays) w += Math.min(1.5, Math.log2(1 + plays) * 0.35);
   if (completions) w += Math.min(2, Math.log2(1 + completions) * 0.7);
-  if (skips) w -= Math.min(3, skips * 1.2);
+  if (skipLoad) w -= Math.min(4.5, skipLoad * 1.2);
   if (st.dislikes) w -= Math.min(4, Number(st.dislikes) * 2.5);
   // Completion ratio and skip rate: a track finished 3/3 times climbs, one
   // skipped after 5 seconds drops even if it was started often.
   if (plays >= 2) {
     const ratio = clamp(completions / plays, 0, 1);
     w += (ratio - 0.5) * 2.2;
-    w -= clamp(skips / plays, 0, 1) * 1.6;
+    w -= clamp(skipLoad / plays, 0, 1) * 1.6;
   }
   // Recent explicit feedback decay: a fresh skip fades the track for a few
-  // days, a fresh completion gives a short boost.
+  // days, a fresh completion gives a short boost. A skip in the first quarter
+  // of the track is a stronger rejection than bailing near the end.
   const lastSkippedAt = Number(st.lastSkippedAt) || 0;
   if (lastSkippedAt) {
     const hours = (nowMs - lastSkippedAt) / 3600_000;
-    if (hours >= 0 && hours < 6) w *= 0.42;
+    const ratio = Number(st.lastSkipRatio);
+    const early = Number.isFinite(ratio) && ratio >= 0 && ratio < 0.25;
+    if (hours >= 0 && hours < 6) w *= early ? 0.34 : 0.42;
     else if (hours < 24) w *= 0.66;
     else if (hours < 72) w *= 0.82;
   }
@@ -650,28 +1066,39 @@ function trackWeight(track, data, affinity, nowMs, context = null) {
     if (hours >= 0 && hours < 12) w *= 1.18;
     else if (hours < 48) w *= 1.08;
   }
+  const lastUnlikedAt = Number(st.lastUnlikedAt) || 0;
+  if (lastUnlikedAt) {
+    const hours = (nowMs - lastUnlikedAt) / 3600_000;
+    if (hours >= 0 && hours < 24) w *= 0.72;
+    else if (hours < 168) w *= 0.88;
+  }
+  const lastLikedAt = Number(st.lastLikedAt) || 0;
+  if (lastLikedAt) {
+    const hours = (nowMs - lastLikedAt) / 3600_000;
+    if (hours >= 0 && hours < 24) w *= 1.06;
+  }
   // Context-aware adaptation: hour-of-day mood alignment plus session skip
   // streak damping of unfamiliar tracks (after a few skips lean familiar).
   if (context && typeof context === 'object') {
-    const mood = moodForHour(context.hour);
+    const ctx = normalizeWaveContext(context);
+    const mood = moodForHour(ctx.hour);
     if (mood && trackMoods(track).includes(mood)) w *= 1.1;
-    const skipStreak = Math.max(0, Number(context.skipStreak) || 0);
-    if (skipStreak >= 2 && !plays && !favorites.has(id) && !m.sourceLiked && !m.vkLike) {
-      w *= Math.max(0.65, 1 - skipStreak * 0.08);
+    if (ctx.skipStreak >= 2 && !plays && !favorites.has(id) && !m.sourceLiked && !m.vkLike) {
+      w *= Math.max(0.65, 1 - ctx.skipStreak * 0.08);
     }
-    const recentCompletions = Math.max(0, Number(context.recentCompletions) || 0);
-    if (recentCompletions >= 2 && !plays && !favorites.has(id)) w *= 1.08;
+    if (ctx.recentCompletions >= 2 && !plays && !favorites.has(id)) w *= 1.08;
     // Session history: the artist/track that just played steps back so the
     // wave does not repeat the same name twice in a row.
-    const lastArtist = String(context.lastArtist || '').trim().toLowerCase();
-    if (lastArtist && artistKey(track) === lastArtist && !favorites.has(id)) w *= 0.72;
-    const lastTrackId = String(context.lastTrackId || '');
-    if (lastTrackId && String(id) === lastTrackId) w *= 0.6;
-    const recentArtists = Array.isArray(context.recentArtists) ? context.recentArtists : [];
-    if (recentArtists.length && !favorites.has(id)) {
+    if (ctx.lastArtist && artistKey(track) === ctx.lastArtist && !favorites.has(id)) w *= 0.72;
+    if (ctx.lastTrackId && String(id) === ctx.lastTrackId) w *= 0.6;
+    if (ctx.recentArtists.length && !favorites.has(id)) {
       const a = artistKey(track);
-      if (a && recentArtists.some((x) => String(x || '').trim().toLowerCase() === a)) w *= 0.86;
+      if (a && ctx.recentArtists.some((x) => String(x || '').trim().toLowerCase() === a)) w *= 0.86;
     }
+    // Daypart trend: stabilizing sessions pull pool/discovery tracks down a
+    // little; exploratory sessions lift unfamiliar corners.
+    if (ctx.trend === 'stabilize' && wavePool[id]) w *= 0.88;
+    else if (ctx.trend === 'explore' && !plays && !favorites.has(id)) w *= 1.05;
   }
 
   if (st.lastPlayedAt) {
@@ -685,12 +1112,13 @@ function trackWeight(track, data, affinity, nowMs, context = null) {
 }
 
 /** Score every catalog track; exported for tests and debugging. */
-export function scoreTracks(data, { now = Date.now(), context = null } = {}) {
+export function scoreTracks(data, { now = Date.now(), context = null, seed = null } = {}) {
   const tracks = (data && data.tracks) || {};
   const affinity = buildAffinity(data || {}, now);
+  const seedCtx = buildSeedContext(seed, data || {});
   const scores = {};
   for (const [id, t] of Object.entries(tracks)) {
-    if (t) scores[id] = trackWeight({ ...t, id: t.id || id }, data, affinity, now, context);
+    if (t) scores[id] = trackWeight({ ...t, id: t.id || id }, data, affinity, now, context, seedCtx);
   }
   return scores;
 }
@@ -716,6 +1144,8 @@ export function buildWave(data, {
   filters = null,
   fallback = false,
   context = null,
+  seed = null,
+  includeSeed = false,
 } = {}) {
   const tracks = (data && data.tracks) || {};
   const stats = (data && data.waveStats) || {};
@@ -728,6 +1158,7 @@ export function buildWave(data, {
   const filter = normalizeWaveFilters(filters);
   const modeKey = normalizeWaveMode(mode);
   const modeProfile = modeKey ? WAVE_MODE_PROFILES[modeKey] : null;
+  const seedCtx = buildSeedContext(seed, data || {});
   // null/undefined mean "use the mode profile (or engine default)" — plain
   // Number(null) would silently collapse everything to zero.
   const finiteOrNull = (value) => {
@@ -781,6 +1212,8 @@ export function buildWave(data, {
   }
   if (!filteredAll.length) return [];
   const excluded = new Set((exclude || []).map(String));
+  const seedTrackId = seedCtx && seedCtx.kind === 'track' && !includeSeed ? String(seedCtx.trackId) : '';
+  if (seedTrackId) excluded.add(seedTrackId);
   const usable = filteredAll.filter((t) => !disliked.has(t.id));
   let candidates = usable.filter((t) => !excluded.has(t.id));
   if (!candidates.length) {
@@ -793,15 +1226,20 @@ export function buildWave(data, {
     if (!candidates.length) candidates = filteredAll.filter((t) => t.id !== avoid);
     if (!candidates.length) candidates = filteredAll;
   }
+  if (seedTrackId) {
+    const withoutSeed = candidates.filter((t) => String(t.id) !== seedTrackId);
+    if (withoutSeed.length) candidates = withoutSeed;
+  }
 
-  const ctx = context && typeof context === 'object' ? context : null;
+  const ctx = context && typeof context === 'object' ? normalizeWaveContext(context) : null;
   const affinity = buildAffinity(data || {}, now);
   const weighted = candidates
     .map((t) => {
-      let weight = trackWeight(t, data || {}, affinity, now, ctx);
+      let weight = trackWeight(t, data || {}, affinity, now, ctx, seedCtx);
       const st = stats[t.id] || {};
       const m = t.metrics || {};
       const isNew = !st.plays && !st.lastPlayedAt && !favorites.has(t.id) && !m.sourceLiked && !m.vkLike;
+      const seedMatch = seedCtx ? seedContextScore(t, seedCtx) : 0;
       // Never-played tracks get an exploration boost; Знакомое keeps it low,
       // Новое pushes the wave toward unfamiliar corners of the library.
       if (isNew && !m.recommended) {
@@ -828,6 +1266,8 @@ export function buildWave(data, {
         moods: trackMoods(t),
         pool: poolIds.has(String(t.id)),
         isNew,
+        seedMatch,
+        seedRelated: seedCtx ? seedContextRelated(t, seedCtx) : false,
         rank: tierRank.get(String(t.id)) || 0,
         weight: clamp(weight, 0.15, MAX_WEIGHT),
       };
@@ -962,9 +1402,13 @@ export function buildWave(data, {
   // order itself is the adaptive sequence.
   const poolList = poolWeighted.slice();
   const restList = restWeighted.slice();
+  const seedQuota = seedCtx
+    ? Math.min(count, Math.max(1, Math.round(count * Math.min(0.75, WAVE_SIGNAL_WEIGHTS.seedQuotaShare + 0.08))))
+    : 0;
   let poolTaken = 0;
   let restTaken = 0;
   let newTaken = 0;
+  let seedTaken = 0;
   while (picked.length < count && (poolList.length || restList.length)) {
     const canPool = poolList.length > 0 && (poolTaken < poolQuota || restList.length === 0);
     const canRest = restList.length > 0 && (restTaken < restQuota || poolList.length === 0);
@@ -994,11 +1438,28 @@ export function buildWave(data, {
       else if (newLeft <= 0) allowed = (c) => !c.isNew;
     }
     if (allowed) {
-      const hasEligibleAtRank = (list) => list.some((c) => (c.rank || 0) === minRank && allowed(c));
-      if (!hasEligibleAtRank(poolList) && !hasEligibleAtRank(restList)) {
+      const hasEligibleAtRank = (list, pred) => list.some((c) => (c.rank || 0) === minRank && pred(c));
+      if (!hasEligibleAtRank(poolList, allowed) && !hasEligibleAtRank(restList, allowed)) {
         // The preferred quota bucket is empty in the current strict tier:
         // relax the mode quota, never the filter tier.
         allowed = null;
+      }
+    }
+    // Seed intent outranks the familiar/new quota: a wave started from a
+    // track/artist/album fills most of its slots with seed-related material
+    // (still inside the strictest filter tier) before the mode quota resumes.
+    if (seedCtx && seedTaken < seedQuota) {
+      const seedPred = (c) => !!c.seedRelated;
+      const hasSeedAtRank = (pred) =>
+        poolList.some((c) => (c.rank || 0) === minRank && pred(c)) ||
+        restList.some((c) => (c.rank || 0) === minRank && pred(c));
+      if (hasSeedAtRank(seedPred)) {
+        if (allowed) {
+          const combined = (c) => seedPred(c) && allowed(c);
+          allowed = hasSeedAtRank(combined) ? combined : seedPred;
+        } else {
+          allowed = seedPred;
+        }
       }
     }
     let chosen = chooseFrom(list, allowed, minRank);
@@ -1010,6 +1471,7 @@ export function buildWave(data, {
     }
     if (!chosen) break;
     if (chosen.isNew) newTaken++;
+    if (chosen.seedRelated) seedTaken++;
     if (chosen.pool) poolTaken++;
     else restTaken++;
     registerPick(chosen);

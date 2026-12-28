@@ -1,7 +1,7 @@
-import { Api } from './api.js?v=76';
+import { Api } from './api.js?v=77';
 import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
-import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS } from './wave.js';
+import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel } from './wave.js';
 import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js';
 import * as Account from './account.js';
 import { buildArtistPlaylists, artistKey } from './artists.js';
@@ -762,18 +762,24 @@ function resetSessionWave() {
 function noteSkipSignal(id, reason = 'skip') {
   if (!id) return;
   const st = state.waveStats[id] || { plays: 0, completions: 0, skips: 0, dislikes: 0, lastPlayedAt: 0 };
+  const skippedTrack = waveTracksMap()[id] || (currentTrack && currentTrack.id === id ? currentTrack : null);
+  const played = currentTrack && currentTrack.id === id ? Number(player.currentTime) || 0 : 0;
+  const lengthSec = (skippedTrack ? Number(skippedTrack.durationMs) || 0 : 0) / 1000;
+  // Skip depth is a signal: bailing in the first quarter is a hard rejection,
+  // bailing near the end is a soft one. Persist both the ratio and the weight.
+  const ratio = lengthSec > 0 ? Math.max(0, Math.min(1, played / lengthSec)) : 0;
   st.skips = (Number(st.skips) || 0) + 1;
   st.skipStreak = (Number(st.skipStreak) || 0) + 1;
   st.lastSkippedAt = Date.now();
+  st.lastSkipRatio = ratio;
+  st.skipWeight = (Number(st.skipWeight) || 0) + (ratio > 0 && ratio < 0.25 ? 1.5 : 0.5);
   state.waveStats[id] = st;
   sessionWave.skipStreak += 1;
   sessionWave.recentSkips += 1;
   sessionWave.lastEventAt = Date.now();
   if (sessionWave.skipStreak >= 3) sessionWave.recentCompletions = 0;
-  const skippedTrack = waveTracksMap()[id] || (currentTrack && currentTrack.id === id ? currentTrack : null);
-  const played = currentTrack && currentTrack.id === id ? Number(player.currentTime) || 0 : 0;
   pushRotorFeedback('skip', skippedTrack, played);
-  if (reason) trace('wave', 'feedback-skip', { id, reason, skipStreak: sessionWave.skipStreak });
+  if (reason) trace('wave', 'feedback-skip', { id, reason, skipStreak: sessionWave.skipStreak, ratio: Math.round(ratio * 100) / 100 });
 }
 function noteCompletionSignal(id) {
   if (!id) return;
@@ -806,8 +812,12 @@ function waveRecentArtists(limit = 4) {
   return out;
 }
 function waveContext() {
+  const now = new Date();
+  const weekday = now.getDay();
   return {
-    hour: new Date().getHours(),
+    hour: now.getHours(),
+    weekday,
+    isWeekend: weekday === 0 || weekday === 6,
     skipStreak: sessionWave.skipStreak,
     recentSkips: sessionWave.recentSkips,
     recentCompletions: sessionWave.recentCompletions,
@@ -1062,6 +1072,8 @@ function updateNowPlayingUI() {
       else dislikeBtn.textContent = banned ? '\u21ba Вернуть в волну' : '\u2298 Не нравится';
     }
   }
+  const npWaveAlbum = $('npWaveAlbum');
+  if (npWaveAlbum) npWaveAlbum.hidden = !String(currentTrack.album || '').trim();
   const sourceWrap = $('npSourceWrap');
   if (sourceWrap) {
     const showSource = !isOnlineTrack(currentTrack);
@@ -3282,6 +3294,7 @@ async function playQueue(index, { userGesture = false } = {}) {
   const st = state.waveStats[track.id] || { plays: 0, completions: 0, skips: 0, lastPlayedAt: 0 };
   st.plays = (st.plays || 0) + 1;
   st.lastPlayedAt = Date.now();
+  st.lastStartedAt = st.lastPlayedAt;
   state.waveStats[track.id] = st;
   Store.pushHistory(state, track, st.lastPlayedAt);
   persist();
@@ -3548,11 +3561,26 @@ function waveActiveFilterLabels() {
   return out;
 }
 
+function activeWaveSeed() {
+  if (!state.waveSeed) return null;
+  return normalizeWaveSeed(state.waveSeed, waveData());
+}
+
+/** Put the seed track at the head of a batch when the wave starts from a track. */
+function withSeedTrackFirst(batch, seed = activeWaveSeed()) {
+  const s = seed ? normalizeWaveSeed(seed, waveData()) : null;
+  if (!s || s.kind !== 'track') return batch;
+  const seedTrack = waveTracksMap()[String(s.trackId)];
+  if (!seedTrack) return batch;
+  return [{ ...seedTrack }, ...batch.filter((t) => t && t.id !== seedTrack.id)];
+}
+
 function waveBuildOptions(count, excludeIds = [], avoid = null) {
   const mode = waveModeConfig();
   const disliked = new Set(state.waveDisliked || []);
   const modeExclude = mode.novelty >= 0.7 ? recentPlayedIds(24) : [];
   const exclude = [...new Set([...(excludeIds || []).map(String), ...modeExclude, ...disliked])];
+  const seed = activeWaveSeed();
   return {
     count,
     exclude,
@@ -3564,6 +3592,7 @@ function waveBuildOptions(count, excludeIds = [], avoid = null) {
     dislikes: [...disliked],
     filters: waveFilters(),
     context: waveContext(),
+    seed,
     // Never dead-end on an impossible filter combo: strict matches first, then
     // progressively softened tiers fill the queue while chips stay selected.
     fallback: true,
@@ -3635,6 +3664,10 @@ function wavePoolUnseenCount() {
 function waveVkTargetAudio() {
   const map = waveTracksMap();
   const seeds = [];
+  const activeSeed = activeWaveSeed();
+  if (activeSeed && activeSeed.kind === 'track' && map[String(activeSeed.trackId)]) {
+    seeds.push(map[String(activeSeed.trackId)]);
+  }
   if (currentTrack) seeds.push(currentTrack);
   const recent = Object.entries(state.waveStats || {})
     .filter(([, st]) => st && st.lastPlayedAt)
@@ -3654,8 +3687,11 @@ async function runWaveExternalFetch() {
   const offset = Math.max(0, Number(waveExternal.offset) || 0);
   const jobs = [];
   if (providers.vk) {
+    // VK Mix endpoint first; fetchMix falls back to audio.getRecommendations
+    // silently when the mix method is unavailable for the session.
+    const fetchVk = typeof Vk.fetchMix === 'function' ? Vk.fetchMix : Vk.fetchRecommendations;
     jobs.push(
-      Vk.fetchRecommendations(api, state.config.vkToken || 'web-cookies', state.config.vkUid || null, {
+      fetchVk(api, state.config.vkToken || 'web-cookies', state.config.vkUid || null, {
         count: 50,
         offset,
         targetAudio: waveVkTargetAudio(),
@@ -3972,7 +4008,9 @@ function waveHintText() {
   const providers = waveExternalProviders();
   const mode = waveModeConfig();
   const ext = [providers.vk ? 'VK' : '', providers.yandex ? 'Яндекс' : ''].filter(Boolean);
-  const base = `Бесконечная (${mode.label.toLowerCase()}: ${mode.hint}): избранное, история, похожие треки из SoundCloud`;
+  const seed = activeWaveSeed();
+  const seedLine = seed ? `${waveSeedLabel(seed, waveData())}. ` : '';
+  const base = `${seedLine}Бесконечная (${mode.label.toLowerCase()}: ${mode.hint}): избранное, история, похожие треки из SoundCloud`;
   const active = waveActiveFilterLabels();
   const filterLine = active.length ? ` Фильтр: ${active.join(', ')}.` : '';
   const { dropped } = waveEffectiveFilter();
@@ -3981,6 +4019,100 @@ function waveHintText() {
     return `${base} и рекомендации ${ext.join(' + ')}.${filterLine}${relaxLine} ♥ — нравится, ⊘ — не показывать.`;
   }
   return `${base}.${filterLine}${relaxLine} Подключи VK или Яндекс в настройках — подтянутся их рекомендации. ♥ — нравится, ⊘ — не показывать.`;
+}
+
+function renderWaveSeedBar() {
+  const bar = $('waveSeedBar');
+  if (!bar) return;
+  const seed = activeWaveSeed();
+  const label = seed ? waveSeedLabel(seed, waveData()) : '';
+  if (!label) {
+    bar.hidden = true;
+    return;
+  }
+  const el = $('waveSeedLabel');
+  if (el) el.textContent = label;
+  bar.hidden = false;
+}
+
+/**
+ * Start an ARGUS-style seed wave from a track, artist, album or playlist.
+ * The seed steers candidate weights and fills most of the queue; for a track
+ * seed the track itself becomes the first item in the queue.
+ */
+function startWaveFromSeed(seed, { play = true, silent = false } = {}) {
+  const s = normalizeWaveSeed(seed, waveData());
+  if (!s) {
+    toast('Не понял, от чего строить волну', 1600);
+    return false;
+  }
+  state.waveSeed = s;
+  persist();
+  queue = { tracks: [], index: -1, kind: 'wave' };
+  const avoid = recentPlayedIds(3)[0] || null;
+  const batch = withSeedTrackFirst(newWaveBatch(24, recentPlayedIds(), avoid), s);
+  if (!batch.length) {
+    waveQueue = [];
+    renderWave();
+    toast('Нет треков для волны от этого семени', 2000);
+    return false;
+  }
+  waveQueue = batch;
+  renderWave();
+  if (!silent) toast(waveSeedLabel(s, waveData()), 1900);
+  if (!play) return true;
+  queue.tracks = waveQueue.slice();
+  playQueue(0, { userGesture: true });
+  ensureWaveQueue();
+  topUpWaveDiscovery();
+  maybeReplenishWavePool();
+  return true;
+}
+
+function clearWaveSeed({ silent = false } = {}) {
+  if (!state.waveSeed) return;
+  state.waveSeed = null;
+  persist();
+  if (!silent) toast('Волна снова общая', 1500);
+  if (queue.kind === 'wave' && currentTrack) {
+    rebalanceWaveFuture();
+    renderWave();
+  } else {
+    waveQueue = newWaveBatch(20, recentPlayedIds());
+    renderWave();
+  }
+}
+
+function startWaveFromCurrent(kind = 'track') {
+  if (!currentTrack) {
+    toast('Сейчас ничего не играет', 1500);
+    return;
+  }
+  const m = currentTrack.metrics || {};
+  let seed = null;
+  if (kind === 'artist') {
+    seed = {
+      kind: 'artist',
+      artist: currentTrack.artist,
+      artistId: m.vkArtistId || m.yandexArtistId || m.artistId || '',
+    };
+  } else if (kind === 'album') {
+    if (!String(currentTrack.album || '').trim()) {
+      toast('У трека не указан альбом', 1700);
+      return;
+    }
+    seed = {
+      kind: 'album',
+      album: currentTrack.album,
+      artist: currentTrack.artist,
+      albumId: m.yandexAlbumId || m.vkAlbumId || '',
+    };
+  } else {
+    seed = { kind: 'track', trackId: currentTrack.id };
+  }
+  if (startWaveFromSeed(seed, { play: true, silent: kind !== 'track' })) {
+    if (!$('npSheet').hidden) closeNowPlaying();
+  }
 }
 
 function waveEmptyHint() {
@@ -4083,7 +4215,7 @@ function applyWaveFilterChange(message) {
   if (queue.kind === 'wave' && currentTrack) {
     rebalanceWaveAfterFilterChange();
   } else {
-    waveQueue = newWaveBatch(20, recentPlayedIds());
+    waveQueue = withSeedTrackFirst(newWaveBatch(20, recentPlayedIds()));
     renderWave();
   }
   if (message) toast(message, 1600);
@@ -4177,7 +4309,7 @@ function setWaveMode(mode) {
     rebalanceWaveFuture();
     renderWave();
   } else {
-    waveQueue = newWaveBatch(20, recentPlayedIds());
+    waveQueue = withSeedTrackFirst(newWaveBatch(20, recentPlayedIds()));
     renderWave();
   }
   toast(`Волна: ${WAVE_MODES[mode].label.toLowerCase()} — ${WAVE_MODES[mode].hint}`, 2200);
@@ -4185,7 +4317,7 @@ function setWaveMode(mode) {
 
 function buildWavePreview(count = 20) {
   if (queue.kind !== 'wave' || !queue.tracks.length) {
-    waveQueue = newWaveBatch(count, recentPlayedIds());
+    waveQueue = withSeedTrackFirst(newWaveBatch(count, recentPlayedIds()));
   }
   updateWaveControls();
   if (!$('waveHint')) return;
@@ -4196,6 +4328,7 @@ function buildWavePreview(count = 20) {
 function renderWave() {
   if (!$('waveList')) return;
   updateWaveControls();
+  renderWaveSeedBar();
   const list = queue.kind === 'wave' && queue.tracks.length ? queue.tracks : waveQueue;
   const hint = $('waveHint');
   if (hint) {
@@ -4204,7 +4337,7 @@ function renderWave() {
   $('waveList').innerHTML = list
     .map((t, i) => {
       const cur = queue.kind === 'wave' && !!currentTrack && t.id === currentTrack.id;
-      return rowHtml(t, i, { current: cur, durationSec: (t.durationMs || 0) / 1000, dislike: true });
+      return rowHtml(t, i, { current: cur, durationSec: (t.durationMs || 0) / 1000, dislike: true, seed: true });
     })
     .join('');
   highlightCurrent();
@@ -4340,7 +4473,7 @@ async function playWaveFrom(index = 0, { userGesture = false } = {}) {
 function refreshWaveStart() {
   queue = { tracks: [], index: -1, kind: 'wave' };
   const avoid = recentPlayedIds(3)[0] || null;
-  waveQueue = newWaveBatch(20, recentPlayedIds(3), avoid);
+  waveQueue = withSeedTrackFirst(newWaveBatch(20, recentPlayedIds(3), avoid));
   if (!waveQueue.length) {
     buildWavePreview();
     if (!waveQueue.length) return;
@@ -4366,6 +4499,11 @@ async function dislikeTrack(track, { silent = false } = {}) {
   const already = state.waveDisliked.includes(id);
   if (already) {
     state.waveDisliked = state.waveDisliked.filter((x) => x !== id);
+    const st = state.waveStats[id];
+    if (st) {
+      st.lastUnlikedAt = 0;
+      state.waveStats[id] = st;
+    }
     persist();
     if (!silent) toast('Вернули в волну', 1500);
     renderWave();
@@ -4376,6 +4514,14 @@ async function dislikeTrack(track, { silent = false } = {}) {
   pushRotorFeedback('unlike', track, 0);
   if (state.waveDisliked.length > 500) state.waveDisliked.length = 500;
   Store.bumpStats(state, id, 'dislikes');
+  const st = state.waveStats[id] || { plays: 0, completions: 0, skips: 0, dislikes: 0, lastPlayedAt: 0 };
+  st.lastUnlikedAt = Date.now();
+  state.waveStats[id] = st;
+  // A track the listener explicitly banned cannot stay the seed of the wave.
+  if (state.waveSeed && state.waveSeed.kind === 'track' && String(state.waveSeed.trackId) === id) {
+    state.waveSeed = null;
+    renderWaveSeedBar();
+  }
   persist();
   if (!silent) toast('Больше не появится в волне', 1700);
   updateNowPlayingUI();
@@ -4423,7 +4569,7 @@ function coverHtml(cover, cls = '') {
   return `<div class="cover ${cls}">\u266A</div>`;
 }
 
-function rowHtml(track, idx, { current = false, durationSec = null, cover = null, deletable = false, removable = false, dislike = false, exportable = false, addpl = true } = {}) {
+function rowHtml(track, idx, { current = false, durationSec = null, cover = null, deletable = false, removable = false, dislike = false, seed = false, exportable = false, addpl = true } = {}) {
   const dur = durationSec !== null ? durationSec : (track.durationMs || 0) / 1000;
   const fav = Store.isFavorite(state, track.id);
   const exportBtn = exportable
@@ -4434,6 +4580,9 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
     : '';
   const removeBtn = removable
     ? `<button class="icon-btn del" data-act="removeFromPlaylist" data-idx="${idx}" aria-label="Убрать из плейлиста" title="Убрать из плейлиста"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 11h14v2H5z"/></svg></button>`
+    : '';
+  const seedBtn = seed
+    ? `<button class="icon-btn wave-seed-btn" data-act="waveSeed" data-idx="${idx}" aria-label="Волна от этого трека" title="Волна от этого трека"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12c2.3-4.6 5.7-6.9 9.5-6.9s7.2 2.3 9.5 6.9c-2.3 4.6-5.7 6.9-9.5 6.9S4.8 16.6 2.5 12zm9.5-3.4a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8zm0 2a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8z"/></svg></button>`
     : '';
   const dislikeBtn = dislike
     ? `<button class="icon-btn dislike" data-act="dislike" data-idx="${idx}" aria-label="Не нравится" title="Не нравится — больше не показывать в волне"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm3.5 13.1-1.4 1.4L12 14.4l-2.1 2.1-1.4-1.4 2.1-2.1-2.1-2.1 1.4-1.4L12 11.6l2.1-2.1 1.4 1.4-2.1 2.1 2.1 2.1z"/></svg></button>`
@@ -4451,6 +4600,7 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
     ${exportBtn}
     ${delBtn}
     ${removeBtn}
+    ${seedBtn}
     ${dislikeBtn}
     ${addplBtn}
     <button class="icon-btn${fav ? ' fav' : ''}" data-act="fav" data-idx="${idx}" aria-label="В избранное">${fav ? '\u2665' : '\u2661'}</button>
@@ -5075,6 +5225,12 @@ function playCatalogAt(idx) {
 function toggleFavTrack(track, { silent = false } = {}) {
   if (!track) return;
   const on = Store.toggleFavorite(state, track);
+  // Explicit like/unlike is the strongest short-term taste signal in the wave
+  // model; wave.js reads lastLikedAt / lastUnlikedAt with a decay window.
+  const st = state.waveStats[track.id] || { plays: 0, completions: 0, skips: 0, dislikes: 0, lastPlayedAt: 0 };
+  if (on) st.lastLikedAt = Date.now();
+  else st.lastUnlikedAt = Date.now();
+  state.waveStats[track.id] = st;
   persist();
   pushRotorFeedback(on ? 'like' : 'unlike', track, 0);
   if (!silent) toast(on ? 'Добавлено в избранное' : 'Убрано из избранного', 1500);
@@ -7457,6 +7613,14 @@ function wireEvents() {
     playWaveFrom(0, { userGesture: true });
   });
   $('waveRefresh').addEventListener('click', refreshWaveStart);
+  const waveSeedClear = $('waveSeedClear');
+  if (waveSeedClear) waveSeedClear.addEventListener('click', () => clearWaveSeed());
+  const npWave = $('npWave');
+  if (npWave) npWave.addEventListener('click', () => startWaveFromCurrent('track'));
+  const npWaveArtist = $('npWaveArtist');
+  if (npWaveArtist) npWaveArtist.addEventListener('click', () => startWaveFromCurrent('artist'));
+  const npWaveAlbum = $('npWaveAlbum');
+  if (npWaveAlbum) npWaveAlbum.addEventListener('click', () => startWaveFromCurrent('album'));
   document.querySelectorAll('[data-wave-mode]').forEach((btn) => {
     btn.addEventListener('click', () => setWaveMode(btn.dataset.waveMode));
   });
@@ -7489,6 +7653,7 @@ function wireEvents() {
   if (waveFiltersReset) waveFiltersReset.addEventListener('click', resetWaveFilters);
   $('waveList').addEventListener('click', (e) => {
     const dislikeBtn = e.target.closest('[data-act="dislike"]');
+    const seedBtn = e.target.closest('[data-act="waveSeed"]');
     const favBtn = e.target.closest('[data-act="fav"]');
     const addBtn = e.target.closest('[data-act="addpl"]');
     const row = e.target.closest('.row-item');
@@ -7497,6 +7662,11 @@ function wireEvents() {
     const list = queue.kind === 'wave' && queue.tracks.length ? queue.tracks : waveQueue;
     if (addBtn) {
       openPlaylistSheet(list[idx]);
+      return;
+    }
+    if (seedBtn) {
+      const t = list[idx];
+      if (t) startWaveFromSeed({ kind: 'track', trackId: t.id }, { play: true });
       return;
     }
     if (dislikeBtn) {
