@@ -1,19 +1,19 @@
 import { Api } from './api.js?v=78';
-import * as Store from './store.js';
-import { pickBest, artistScore } from './score.js';
-import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, explainTrack, learnWaveFeedback } from './wave.js';
-import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js';
-import * as Account from './account.js';
-import { buildArtistPlaylists, artistKey } from './artists.js';
-import { Player } from './player.js';
-import { APP_VERSION } from './config.js';
-import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js';
-import { createWatchdog } from './watchdog.js';
-import { importSpotifyLinks } from './spotify.js';
-import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js';
-import { trackBadges, badgeText, providerLabel } from './source.js';
-import * as Yandex from './yandex.js';
-import * as Vk from './vk.js';
+import * as Store from './store.js?v=78';
+import { pickBest, artistScore } from './score.js?v=78';
+import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, explainTrack, learnWaveFeedback } from './wave.js?v=78';
+import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js?v=78';
+import * as Account from './account.js?v=78';
+import { buildArtistPlaylists, artistKey } from './artists.js?v=78';
+import { Player } from './player.js?v=78';
+import { APP_VERSION } from './config.js?v=78';
+import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js?v=78';
+import { createWatchdog } from './watchdog.js?v=78';
+import { importSpotifyLinks } from './spotify.js?v=78';
+import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js?v=78';
+import { trackBadges, badgeText, providerLabel } from './source.js?v=78';
+import * as Yandex from './yandex.js?v=78';
+import * as Vk from './vk.js?v=78';
 import {
   batchSummary,
   buildFilename,
@@ -23,8 +23,8 @@ import {
   parseHlsMediaPlaylist,
   partitionDownloads,
   progressLabel,
-} from './download.js';
-import * as Offline from './offline.js';
+} from './download.js?v=78';
+import * as Offline from './offline.js?v=78';
 import {
   normalizeRepeat,
   nextRepeatMode,
@@ -35,7 +35,7 @@ import {
   queueRemoveAt,
   queuePlayNext,
   stepQueueIndex,
-} from './queue.js';
+} from './queue.js?v=78';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) =>

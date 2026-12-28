@@ -176,7 +176,7 @@ try {
     const { readFileSync } = await import('node:fs');
     const app = readFileSync(new URL('../js/app.js', import.meta.url), 'utf8');
     const playerSrc = readFileSync(new URL('../js/player.js', import.meta.url), 'utf8');
-    assert.match(app, /import \{ createWatchdog \} from '\.\/watchdog\.js'/);
+    assert.match(app, /import \{ createWatchdog \} from '\.\/watchdog\.js(?:\?v=\d+)?'/);
     const start = app.indexOf('async function startStream');
     const end = app.indexOf('async function retryPlayback', start);
     assert.ok(start >= 0 && end > start, 'startStream block not found');
