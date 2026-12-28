@@ -49,7 +49,7 @@ const ambientTrack = {
 /* ------------------------------------------------------------------ */
 /*  Vector features: tempo, energy, genre, mood, era, embedding        */
 /* ------------------------------------------------------------------ */
-assert.equal(WAVE_ENGINE_VERSION, 'argus-hybrid-3');
+assert.equal(WAVE_ENGINE_VERSION, 'argus-hybrid-4');
 assert.equal(WAVE_MODEL_VERSION, 1);
 
 {

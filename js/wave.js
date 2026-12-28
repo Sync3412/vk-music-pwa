@@ -25,7 +25,7 @@ export function normalizeWaveMode(mode) {
 // Engine identity + reference weights so UI diagnostics and tests can explain
 // which signal moved a recommendation. ARGUS-style decomposition: taste graph,
 // short-term session state, context, seed intent, social layer, exploration.
-export const WAVE_ENGINE_VERSION = 'argus-hybrid-3';
+export const WAVE_ENGINE_VERSION = 'argus-hybrid-4';
 export const WAVE_SIGNAL_WEIGHTS = Object.freeze({
   favorite: 12,
   sourceLike: 5,
@@ -39,6 +39,12 @@ export const WAVE_SIGNAL_WEIGHTS = Object.freeze({
   embedding: 2.2,
   learned: 1.2,
   recentShowDamping: 0.3,
+  // VK-style popularity / social / freshness / length channels added in v0.9.19.
+  popularity: 1.5,
+  metricsHeat: 1.2,
+  socialDirect: 1.4,
+  durationFit: 0.8,
+  freshness: 0.5,
 });
 const WAVE_FILTER_LANGS = new Set(['any', 'ru', 'en', 'other', 'none']);
 const WAVE_FILTER_SOURCES = new Set(['vk', 'yandex', 'soundcloud', 'youtube']);
@@ -540,6 +546,24 @@ export function trackFeatureVector(track) {
   const dur = Number(track && track.durationMs) || 0;
   if (dur > 0) put('length', clamp(dur / 600_000, 0, 1));
   if (m.recommended) put('source:recommended', 0.4);
+  const tm = trackMetrics(track);
+  if (tm.popularity) {
+    put('popularity', tm.popularity);
+    put('popularity:high', tm.popularity >= 0.66 ? 1 : 0);
+    put('popularity:low', tm.popularity <= 0.2 ? 1 : 0);
+  }
+  if (tm.social) {
+    put('social', tm.social);
+    put('social:high', tm.social >= 0.5 ? 1 : 0);
+  }
+  if (tm.fresh) {
+    put('fresh', tm.fresh);
+    put('fresh:new', tm.fresh >= 0.6 ? 1 : 0);
+  }
+  if (tm.durationFit !== 0.5) put('duration', tm.durationFit);
+  if (tm.sourceLiked) put('source:liked', 0.6);
+  if (tm.hq) put('quality:hq', 0.3);
+  if (tm.hasLyrics) put('lyrics', 0.3);
   return vec;
 }
 
@@ -1177,6 +1201,111 @@ export function trackSocialSignals(track) {
   return { friendListeners, friendLikes, trackLikes, listens, communityPlays, communityFollowers, artistListeners, artistCore, score };
 }
 
+/**
+ * Normalized VK-style track metrics used by the endless wave mixer.
+ * Every field is derived from optional catalog metrics (likes, listens,
+ * reposts, comments, friends/community/artist reach, chart, playlists, release
+ * date, duration) and clamped to stable ranges so a single rich track cannot
+ * swamp the whole ranking.
+ */
+export function trackMetrics(track, now = Date.now()) {
+  const m = (track && track.metrics) || {};
+  const nowMs = Number(now) || Date.now();
+  const count = (...keys) => {
+    for (const key of keys) {
+      const raw = m[key];
+      const n = Number(raw && typeof raw === 'object' ? raw.count ?? raw.value : raw);
+      if (Number.isFinite(n) && n > 0) return n;
+    }
+    return 0;
+  };
+  const likes = count('likesCount', 'likes');
+  const listens = count('listens', 'plays', 'playCount');
+  const reposts = count('reposts', 'shares', 'repostsCount');
+  const comments = count('comments', 'commentsCount');
+  const friendListeners = count('friendListeners', 'friendsListeners', 'friends_listeners', 'friends_listen');
+  const friendLikes = count('friendLikes', 'friends_likes');
+  const communityPlays = count('communityPlays', 'community_plays');
+  const communityFollowers = count('communityFollowers', 'community_followers');
+  const artistListeners = count('artistListeners', 'artist_listeners', 'listeners');
+  const artistCore = clamp(Number(m.artistCore ?? m.artist_core ?? m.coreListeners ?? m.core_listeners) || 0, 0, 1);
+  const chartPosition = Math.max(0, Number(m.chartPosition) || 0);
+  const chartListeners = count('chartListeners');
+  const playlistPlays = count('playlistPlays');
+  const playlistFollowers = count('playlistFollowers');
+  const playlistLikes = count('playlistLikes');
+
+  const socialDelta = trackSocialSignals(track).score;
+  const social = clamp(socialDelta / 4.5, 0, 1);
+  const popularity = clamp(
+    logNorm(likes, 50_000) * 0.3 +
+      logNorm(listens, 1_000_000) * 0.3 +
+      logNorm(reposts, 10_000) * 0.12 +
+      logNorm(comments, 5_000) * 0.08 +
+      logNorm(chartListeners, 5_000_000) * 0.1 +
+      (chartPosition > 0 ? Math.max(0, 1 - Math.min(chartPosition, 100) / 100) * 0.1 : 0),
+    0,
+    1
+  );
+
+  const year = trackYear(track) || 0;
+  let ageDays = null;
+  const date = Number(m.date);
+  if (date > 0) {
+    const ms = date > 1e12 ? date : date * 1000;
+    ageDays = (nowMs - ms) / 86_400_000;
+  } else if (year > 0) {
+    ageDays = Math.max(0, (new Date(nowMs).getUTCFullYear() - year) * 365);
+  }
+  const fresh = ageDays === null ? 0.25 : clamp(1 - Math.max(0, ageDays) / 730, 0, 1);
+
+  const durationMs = Number(track && track.durationMs) || 0;
+  const durationSec = durationMs > 0 ? durationMs / 1000 : 0;
+  const durationFit =
+    durationSec <= 0
+      ? 0.5
+      : durationSec < 90
+        ? clamp(durationSec / 90, 0.1, 1)
+        : durationSec <= 360
+          ? 1
+          : clamp(1 - (durationSec - 360) / 600, 0.25, 1);
+
+  const heat = clamp(popularity * 0.5 + social * 0.35 + fresh * 0.15, 0, 1);
+  return {
+    likes,
+    listens,
+    reposts,
+    comments,
+    friendListeners,
+    friendLikes,
+    communityPlays,
+    communityFollowers,
+    artistListeners,
+    artistCore,
+    chartPosition,
+    chartListeners,
+    playlistPlays,
+    playlistFollowers,
+    playlistLikes,
+    year,
+    ageDays,
+    fresh,
+    durationSec,
+    durationFit,
+    popularity,
+    social,
+    socialRaw: socialDelta,
+    heat,
+    sourceLiked: !!(m.sourceLiked || m.vkLike),
+    recommended: !!m.recommended,
+    hasLyrics: !!(m.hasLyrics || m.lyrics),
+    hq: !!(m.hq || m.isHq || m.is_hq),
+    explicit: !!(m.explicit || m.isExplicit),
+    instrumental: isInstrumentalTrack(track),
+    available: m.availableInSource !== false,
+  };
+}
+
 function buildSocialProfile(data) {
   const tracks = (data && data.tracks) || {};
   const stats = (data && data.waveStats) || {};
@@ -1265,6 +1394,16 @@ function trackWeight(track, data, affinity, nowMs, context = null, seedCtx = nul
     w += (affinity.social.track.get(String(id)) || 0) * WAVE_SIGNAL_WEIGHTS.socialTrack;
     for (const gk of genreKeysOf(track)) w += (affinity.social.genre.get(gk) || 0) * WAVE_SIGNAL_WEIGHTS.socialGenre;
   }
+  // VK-style release metrics: popularity, heat, direct social reach, freshness
+  // and duration fit. Zero/unknown metrics contribute nothing, so imported
+  // libraries without metrics keep their old ranking.
+  const tm = trackMetrics(track, nowMs);
+  if (tm.popularity) w += tm.popularity * WAVE_SIGNAL_WEIGHTS.popularity;
+  if (tm.heat) w += tm.heat * WAVE_SIGNAL_WEIGHTS.metricsHeat;
+  if (tm.social) w += tm.social * WAVE_SIGNAL_WEIGHTS.socialDirect;
+  if (tm.fresh > 0.25) w += (tm.fresh - 0.25) * WAVE_SIGNAL_WEIGHTS.freshness;
+  if (tm.durationFit !== 0.5) w += (tm.durationFit - 0.5) * WAVE_SIGNAL_WEIGHTS.durationFit;
+  if (tm.hq) w += 0.05;
   if (seedCtx) w += seedContextScore(track, seedCtx) * WAVE_SIGNAL_WEIGHTS.seedTrackBoost;
   // ARGUS vector channel: cosine similarity between the track embedding and
   // the listener's taste centroid (favorites/likes/completions).
@@ -1754,6 +1893,53 @@ export function buildWave(data, {
 }
 
 /**
+ * Last-resort endless pool: ignores the active filters, dislikes and the seed
+ * lock so a seed-only or one-track library can still extend a playing wave.
+ * Tracks not already excluded/avoided come first, least recently played next,
+ * then the weighted score. Never returns an empty array when the catalog has
+ * at least one usable track.
+ */
+export function buildEmergencyWave(data, { count = 24, now = Date.now(), exclude = [], avoid = null, mode = null } = {}) {
+  const tracks = (data && data.tracks) || {};
+  const stats = (data && data.waveStats) || {};
+  const entries = Object.entries(tracks)
+    .filter(([, t]) => t && typeof t === 'object')
+    .map(([id, t]) => ({ ...t, id: t.id || id }));
+  if (!entries.length || count <= 0) return [];
+  const playable = entries.filter((t) => !isPreviewTrack(t));
+  const pool = playable.length ? playable : entries;
+  const excluded = new Set((exclude || []).map(String));
+  const avoidId = avoid === null || avoid === undefined || avoid === '' ? '' : String(avoid);
+  const disliked = collectDislikes(data);
+  const affinity = buildAffinity(data || {}, now);
+  const modeKey = normalizeWaveMode(mode);
+  const items = pool.map((t) => {
+    const id = String(t.id);
+    const st = stats[t.id] || stats[id] || {};
+    return {
+      t,
+      id,
+      excluded: excluded.has(id),
+      avoid: id === avoidId,
+      disliked: disliked.has(id),
+      weight: trackWeight(t, data || {}, affinity, now, null, null) + (modeKey === 'fresh' && !st.plays ? 0.4 : 0),
+      lastPlayed: Number(st.lastPlayedAt) || 0,
+      lastWave: Number(st.lastWaveAt) || 0,
+    };
+  });
+  items.sort((a, b) => {
+    if (a.avoid !== b.avoid) return a.avoid ? 1 : -1;
+    if (a.excluded !== b.excluded) return a.excluded ? 1 : -1;
+    if (a.disliked !== b.disliked) return a.disliked ? 1 : -1;
+    if (a.lastPlayed !== b.lastPlayed) return a.lastPlayed - b.lastPlayed;
+    if (a.lastWave !== b.lastWave) return a.lastWave - b.lastWave;
+    if (b.weight !== a.weight) return b.weight - a.weight;
+    return a.id.localeCompare(b.id);
+  });
+  return items.slice(0, Math.min(count, items.length)).map((x) => x.t.id);
+}
+
+/**
  * Pick distinct seed tracks/artists for online discovery (SoundCloud related
  * chains + artist/genre searches). Favorites, source likes, completions and
  * online favorites dominate; skipped and disliked tracks drop out.
@@ -1897,6 +2083,14 @@ export function explainTrack(track, data, { now = Date.now(), context = null, se
     const pos = Number(m.chartPosition) || 0;
     if (pos > 0) add('chart', `Позиция в чарте: ${pos}`, Math.max(0, 3 * (1 - Math.min(pos, 100) / 100)));
   }
+  const tm = trackMetrics(t, nowMs);
+  if (tm.popularity >= 0.05) {
+    add('popularity', 'Популярность: лайки, прослушивания, репосты', tm.popularity * WAVE_SIGNAL_WEIGHTS.popularity, `индекс ${Math.round(tm.popularity * 100)}%`);
+  }
+  if (tm.heat >= 0.05) add('heat', 'Высокая вовлечённость слушателей', tm.heat * WAVE_SIGNAL_WEIGHTS.metricsHeat, `индекс ${Math.round(tm.heat * 100)}%`);
+  if (tm.social >= 0.05) add('socialDirect', 'Соцсигналы VK: друзья, сообщества, ядро артиста', tm.social * WAVE_SIGNAL_WEIGHTS.socialDirect);
+  if (tm.fresh > 0.25) add('freshness', 'Свежий релиз', (tm.fresh - 0.25) * WAVE_SIGNAL_WEIGHTS.freshness, `свежесть ${Math.round(tm.fresh * 100)}%`);
+  if (tm.durationFit !== 0.5) add('durationFit', tm.durationFit > 0.5 ? 'Комфортная длительность трека' : 'Необычная длительность трека', (tm.durationFit - 0.5) * WAVE_SIGNAL_WEIGHTS.durationFit);
 
   const a = artistKey(t);
   const artistAff = affinity.artist.get(a) || 0;

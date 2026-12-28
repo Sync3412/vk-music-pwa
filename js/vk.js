@@ -121,18 +121,40 @@ export function parseAudio(a) {
   if (a.is_explicit) metrics.explicit = true;
   // Social / popularity signals for the wave's VK social layer. Every field is
   // optional: absent fields simply leave the metric unset.
-  const likesCount = Number(a.likes && typeof a.likes === 'object' ? a.likes.count : a.likes);
-  if (Number.isFinite(likesCount) && likesCount > 0) metrics.likesCount = likesCount;
-  const listens = Number(a.listens ?? a.plays);
-  if (Number.isFinite(listens) && listens > 0) metrics.listens = listens;
+  const metricNumber = (raw) => {
+    const n = Number(raw && typeof raw === 'object' ? raw.count ?? raw.value : raw);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
+  const likesCount = metricNumber(a.likes);
+  if (likesCount > 0) metrics.likesCount = likesCount;
+  const listens = metricNumber(a.listens ?? a.plays);
+  if (listens > 0) metrics.listens = listens;
+  const reposts = metricNumber(a.reposts ?? a.shares ?? a.reposts_count);
+  if (reposts > 0) metrics.reposts = reposts;
+  const comments = metricNumber(a.comments ?? a.comments_count);
+  if (comments > 0) metrics.comments = comments;
   const firstArtist = Array.isArray(a.main_artists) && a.main_artists[0];
   if (firstArtist && firstArtist.id !== undefined && firstArtist.id !== null) metrics.vkArtistId = String(firstArtist.id);
+  if (firstArtist) {
+    const artistListeners = metricNumber(firstArtist.listeners ?? firstArtist.followers ?? firstArtist.listens);
+    if (artistListeners > 0) metrics.artistListeners = artistListeners;
+    const artistCore = Number(firstArtist.core_listeners ?? firstArtist.coreListeners ?? firstArtist.core);
+    if (Number.isFinite(artistCore) && artistCore > 0) metrics.artistCore = Math.min(1, artistCore);
+  }
   const albumId = a.album && typeof a.album === 'object' ? a.album.id : a.album_id;
   if (albumId !== undefined && albumId !== null && albumId !== '') metrics.vkAlbumId = String(albumId);
+  const albumYear = Number(a.album && typeof a.album === 'object' ? a.album.year : a.year);
+  if (Number.isFinite(albumYear) && albumYear > 1900) metrics.year = albumYear;
   for (const key of ['friendListeners', 'friendLikes', 'communityPlays', 'communityFollowers', 'artistListeners', 'artistCore']) {
     const n = Number(a[key]);
-    if (Number.isFinite(n) && n > 0) metrics[key] = n;
+    if (Number.isFinite(n) && n > 0) metrics[key] = key === 'artistCore' ? Math.min(1, n) : n;
   }
+  for (const key of ['chartPosition', 'chartListeners', 'playlistPlays', 'playlistFollowers', 'playlistLikes']) {
+    const n = metricNumber(a[key]);
+    if (n > 0) metrics[key] = n;
+  }
+  if (a.has_lyrics === true || a.hasLyrics === true || a.lyrics === true) metrics.hasLyrics = true;
+  if (a.is_hq === true || a.hq === true || a.isHq === true) metrics.hq = true;
   return {
     id: `vk:${ownerId}:${id}`,
     source: 'vk',

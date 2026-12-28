@@ -172,13 +172,13 @@ const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
 {
   const html = read('index.html');
   assert.ok(/interactive-widget=resizes-content/.test(html));
-  assert.ok(html.includes('css/styles.css?v=79'));
-  assert.ok(html.includes('js/app.js?v=79'));
+  assert.ok(html.includes('css/styles.css?v=80'));
+  assert.ok(html.includes('js/app.js?v=80'));
   const sw = read('sw.js');
-  assert.ok(sw.includes("const CACHE = 'vkmu-pwa-v79'"));
-  assert.ok(sw.includes('./js/app.js?v=79'));
-  assert.ok(sw.includes('./css/styles.css?v=79'));
-  assert.ok(read('js/config.js').includes("APP_VERSION = '0.9.18'"));
+  assert.ok(sw.includes("const CACHE = 'vkmu-pwa-v80'"));
+  assert.ok(sw.includes('./js/app.js?v=80'));
+  assert.ok(sw.includes('./css/styles.css?v=80'));
+  assert.ok(read('js/config.js').includes("APP_VERSION = '0.9.19'"));
 }
 
 // App wiring: Android back integration, keyboard chrome hiding, SW update check.

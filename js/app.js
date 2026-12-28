@@ -1,19 +1,19 @@
-import { Api } from './api.js?v=79';
-import * as Store from './store.js?v=79';
-import { pickBest, artistScore } from './score.js?v=79';
-import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, learnWaveFeedback } from './wave.js?v=79';
-import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js?v=79';
-import * as Account from './account.js?v=79';
-import { buildArtistPlaylists, artistKey } from './artists.js?v=79';
-import { Player } from './player.js?v=79';
-import { APP_VERSION } from './config.js?v=79';
-import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js?v=79';
-import { createWatchdog } from './watchdog.js?v=79';
-import { importSpotifyLinks } from './spotify.js?v=79';
-import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js?v=79';
-import { trackBadges, badgeText, providerLabel } from './source.js?v=79';
-import * as Yandex from './yandex.js?v=79';
-import * as Vk from './vk.js?v=79';
+import { Api } from './api.js?v=80';
+import * as Store from './store.js?v=80';
+import { pickBest, artistScore } from './score.js?v=80';
+import { buildAffinity, buildWave, buildEmergencyWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, learnWaveFeedback } from './wave.js?v=80';
+import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js?v=80';
+import * as Account from './account.js?v=80';
+import { buildArtistPlaylists, artistKey } from './artists.js?v=80';
+import { Player } from './player.js?v=80';
+import { APP_VERSION } from './config.js?v=80';
+import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js?v=80';
+import { createWatchdog } from './watchdog.js?v=80';
+import { importSpotifyLinks } from './spotify.js?v=80';
+import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js?v=80';
+import { trackBadges, badgeText, providerLabel } from './source.js?v=80';
+import * as Yandex from './yandex.js?v=80';
+import * as Vk from './vk.js?v=80';
 import {
   batchSummary,
   buildFilename,
@@ -23,8 +23,8 @@ import {
   parseHlsMediaPlaylist,
   partitionDownloads,
   progressLabel,
-} from './download.js?v=79';
-import * as Offline from './offline.js?v=79';
+} from './download.js?v=80';
+import * as Offline from './offline.js?v=80';
 import {
   normalizeRepeat,
   nextRepeatMode,
@@ -35,7 +35,7 @@ import {
   queueRemoveAt,
   queuePlayNext,
   stepQueueIndex,
-} from './queue.js?v=79';
+} from './queue.js?v=80';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) =>
@@ -499,15 +499,19 @@ const prefetchFailures = new Map(); // trackId -> failed attempts
 let prefetchRetryTimer = null;
 let queue = { tracks: [], index: -1, kind: 'search' };
 let waveQueue = [];
-let waveExtending = false;
-let waveExtendPromise = null;
+// Endless VK-style mixer: keep a deep look-ahead buffer, extend locally before
+// the network in the background, and top up VK/Yandex/SoundCloud continuously.
+const WAVE_BUFFER_TARGET = 24;
+const WAVE_EXTEND_BATCH = 24;
+const WAVE_DISCOVERY_MIN_AHEAD = 16;
+const WAVE_POOL_MIN_UNSEEN = 20;
 const waveSeen = new Map(); // discovered online ids -> timestamp, TTL 24h
 const WAVE_SEEN_TTL_MS = 24 * 3600 * 1000;
 const WAVE_RECENT_SHOWN_MS = 12 * 3600 * 1000;
-const WAVE_RECENT_SHOWN_MAX = 600;
-const WAVE_EXTERNAL_TTL_MS = 10 * 60 * 1000;
-const WAVE_EXTERNAL_RETRY_MS = 60 * 1000;
-const waveExternal = { fetchedAt: 0, attemptedAt: 0, busy: null, offset: 0 };
+const WAVE_RECENT_SHOWN_MAX = 900;
+const WAVE_EXTERNAL_TTL_MS = 2 * 60 * 1000;
+const WAVE_EXTERNAL_RETRY_MS = 20 * 1000;
+const waveExternal = { fetchedAt: 0, attemptedAt: 0, busy: null, offsets: { vkMix: 0, vkRec: 0 } };
 const WAVE_MODES = {
   familiar: {
     novelty: 0.15,
@@ -3414,15 +3418,9 @@ async function onTrackEnded() {
 async function advance(delta) {
   if (!queue.tracks.length) return;
   if (delta > 0 && queue.kind === 'wave' && queue.index + delta >= queue.tracks.length) {
-    // ensureWaveQueue appends the local batch synchronously before its
-    // network top-up; when that batch already covers `next`, start playback
-    // without awaiting the network so a hidden tab does not stall here.
-    const extend = ensureWaveQueue(true);
-    if (queue.index + delta < queue.tracks.length) {
-      extend.catch(() => {});
-    } else {
-      await extend;
-    }
+    // Local append is synchronous; background discovery never blocks the step.
+    ensureWaveQueue(true);
+    if (queue.index + delta >= queue.tracks.length) appendWaveBatchLocally(WAVE_EXTEND_BATCH);
   }
   const next = stepQueueIndex({
     index: queue.index,
@@ -3670,7 +3668,7 @@ function markWaveSeen(ids) {
   for (const [id, at] of waveSeen) {
     if (now - at > WAVE_SEEN_TTL_MS) waveSeen.delete(id);
   }
-  while (waveSeen.size > 400) waveSeen.delete(waveSeen.keys().next().value);
+  while (waveSeen.size > 1200) waveSeen.delete(waveSeen.keys().next().value);
 }
 
 function wasWaveSeen(id) {
@@ -3711,11 +3709,13 @@ function wavePoolUnseenCount() {
 function waveVkTargetAudio() {
   const map = waveTracksMap();
   const seeds = [];
+  // VK Wave seeds recommendations from the track the listener is on right now;
+  // fall back to the explicit seed then the recent history chain.
+  if (currentTrack) seeds.push(currentTrack);
   const activeSeed = activeWaveSeed();
   if (activeSeed && activeSeed.kind === 'track' && map[String(activeSeed.trackId)]) {
     seeds.push(map[String(activeSeed.trackId)]);
   }
-  if (currentTrack) seeds.push(currentTrack);
   const recent = Object.entries(state.waveStats || {})
     .filter(([, st]) => st && st.lastPlayedAt)
     .sort((a, b) => Number(b[1].lastPlayedAt) - Number(a[1].lastPlayedAt))
@@ -3731,24 +3731,36 @@ function waveVkTargetAudio() {
 
 async function runWaveExternalFetch() {
   const providers = waveExternalProviders();
-  const offset = Math.max(0, Number(waveExternal.offset) || 0);
+  const offsets = waveExternal.offsets || (waveExternal.offsets = { vkMix: 0, vkRec: 0 });
+  const targetAudio = waveVkTargetAudio();
   const jobs = [];
   if (providers.vk) {
-    // VK Mix endpoint first; fetchMix falls back to audio.getRecommendations
-    // silently when the mix method is unavailable for the session.
-    const fetchVk = typeof Vk.fetchMix === 'function' ? Vk.fetchMix : Vk.fetchRecommendations;
+    const token = state.config.vkToken || 'web-cookies';
+    const uid = state.config.vkUid || null;
+    const mixOffset = Math.max(0, Number(offsets.vkMix) || 0);
+    const recOffset = Math.max(0, Number(offsets.vkRec) || 0);
+    // Two independent VK radio streams: audio.getMix (VK Микс) and
+    // audio.getRecommendations. Each paginates with its own cursor and both are
+    // seeded with the track currently playing so the wave follows the session.
+    const mixFn = typeof Vk.fetchMix === 'function' ? Vk.fetchMix : Vk.fetchRecommendations;
     jobs.push(
-      fetchVk(api, state.config.vkToken || 'web-cookies', state.config.vkUid || null, {
-        count: 50,
-        offset,
-        targetAudio: waveVkTargetAudio(),
-      }).then((tracks) => ({ provider: 'vk', tracks, offset }))
+      Promise.resolve()
+        .then(() => mixFn(api, token, uid, { count: 50, offset: mixOffset, targetAudio }))
+        .then((tracks) => ({ provider: 'vk', kind: 'vkMix', tracks: Array.isArray(tracks) ? tracks : [], offset: mixOffset }))
     );
+    if (typeof Vk.fetchRecommendations === 'function' && typeof Vk.fetchMix === 'function') {
+      jobs.push(
+        Promise.resolve()
+          .then(() => Vk.fetchRecommendations(api, token, uid, { count: 50, offset: recOffset, targetAudio }))
+          .then((tracks) => ({ provider: 'vk', kind: 'vkRec', tracks: Array.isArray(tracks) ? tracks : [], offset: recOffset }))
+      );
+    }
   }
   if (providers.yandex) {
     jobs.push(
       Yandex.fetchWaveSession(api, state.config.yandexToken, { limit: 50 }).then((res) => ({
         provider: 'yandex',
+        kind: 'yandex',
         tracks: Array.isArray(res && res.tracks) ? res.tracks : [],
         session: (res && res.session) || null,
       }))
@@ -3761,7 +3773,8 @@ async function runWaveExternalFetch() {
   for (const r of settled) {
     if (r.status === 'fulfilled') {
       const list = Array.isArray(r.value.tracks) ? r.value.tracks : [];
-      notes.push(`${r.value.provider}:${list.length}${r.value.offset ? '@' + r.value.offset : ''}`);
+      const kind = r.value.kind || r.value.provider;
+      notes.push(`${kind}:${list.length}${r.value.offset ? '@' + r.value.offset : ''}`);
       for (const t of list) {
         if (!t || !t.id || isPreviewTrack(t)) continue;
         found.push({
@@ -3769,9 +3782,10 @@ async function runWaveExternalFetch() {
           metrics: { ...(t.metrics || {}), recommended: (t.metrics && t.metrics.recommended) || r.value.provider },
         });
       }
-      if (r.value.provider === 'vk') {
-        if (list.length) waveExternal.offset = offset + list.length;
-        else if (offset > 0) waveExternal.offset = 0;
+      if (kind === 'vkMix' || kind === 'vkRec') {
+        // Advance the cursor even when a page only overlaps earlier results;
+        // reset only when the provider returns an empty page (end of radio).
+        offsets[kind] = list.length ? (Number(r.value.offset) || 0) + list.length : 0;
       }
       if (r.value.provider === 'yandex' && r.value.session) {
         rotorWave.session = r.value.session;
@@ -3787,9 +3801,12 @@ async function runWaveExternalFetch() {
     return { added: 0, existing: 0, providers: notes };
   }
   const byId = new Map();
-  for (const t of found) if (!byId.has(t.id)) byId.set(t.id, t);
+  for (const t of found) {
+    const prev = byId.get(t.id);
+    if (!prev) byId.set(t.id, t);
+    else byId.set(t.id, { ...prev, ...t, metrics: { ...(prev.metrics || {}), ...(t.metrics || {}) } });
+  }
   const stats = Store.addWavePoolTracks(state, [...byId.values()], 'wave');
-  if (offset > 0 && stats.added === 0) waveExternal.offset = 0;
   if (stats.added || stats.existing) persist();
   trace('wave', 'external', { providers: notes, added: stats.added, existing: stats.existing });
   if ((stats.added || stats.existing) && queue.kind !== 'wave') buildWavePreview();
@@ -3825,7 +3842,7 @@ function maybeReplenishWavePool() {
   const providers = waveExternalProviders();
   if (!providers.vk && !providers.yandex) return;
   if (waveExternal.busy) return;
-  if (wavePoolUnseenCount() >= 10) return;
+  if (wavePoolUnseenCount() >= WAVE_POOL_MIN_UNSEEN) return;
   refreshWaveExternal({ force: true }).catch(() => {});
 }
 
@@ -3900,7 +3917,7 @@ async function discoverForWave(excludeTracks = [], { limit = null } = {}) {
   const mode = waveModeConfig();
   const filters = waveEffectiveFilter().effective;
   const ctx = waveContext();
-  const baseWanted = limit !== null ? limit : Math.max(2, Math.min(6, 2 + Math.round(mode.novelty * 4)));
+  const baseWanted = limit !== null ? limit : Math.max(4, Math.min(10, 4 + Math.round(mode.novelty * 6)));
   // After a run of skips, surface fewer unfamiliar candidates so the wave can
   // settle on familiar ground; after completions, discovery opens back up.
   const wanted = Math.max(1, baseWanted - (ctx.skipStreak >= 3 ? 1 : 0));
@@ -3913,7 +3930,19 @@ async function discoverForWave(excludeTracks = [], { limit = null } = {}) {
     t._waveWeight = w * skipDamp * compBoost;
     return t;
   };
-  const seeds = pickDiscoverySeeds(data, { count: 4, filters });
+  let seeds = pickDiscoverySeeds(data, { count: 6, filters });
+  if (!seeds.length) {
+    // Tiny or fresh libraries have no favourite seeds yet: fall back to the
+    // best available tracks with an artist name so discovery can still run.
+    seeds = Object.values(data.tracks || {})
+      .filter((t) => t && t.artist && !isPreviewTrack(t))
+      .sort((a, b) => {
+        const sa = state.waveStats[a.id] || {};
+        const sb = state.waveStats[b.id] || {};
+        return (Number(sb.lastPlayedAt) || 0) - (Number(sa.lastPlayedAt) || 0) || String(a.id).localeCompare(String(b.id));
+      })
+      .slice(0, 6);
+  }
   if (!seeds.length) return [];
   const known = waveKnownIds((excludeTracks || []).map((t) => t && t.id));
   const affinity = buildAffinity(data);
@@ -3930,12 +3959,12 @@ async function discoverForWave(excludeTracks = [], { limit = null } = {}) {
     relatedSeeds.push({ id, artist: artist || '' });
   };
   for (const t of seeds) {
-    if (relatedSeeds.length >= 2) break;
+    if (relatedSeeds.length >= 3) break;
     const pid = waveSeedProviderId(t);
     if (pid) addRelatedSeed(pid, t.artist);
   }
   for (const t of excludeTracks || []) {
-    if (relatedSeeds.length >= 2) break;
+    if (relatedSeeds.length >= 3) break;
     if (t && t.source === 'soundcloud') addRelatedSeed(t.sourceKey || t.providerId, t.artist);
   }
   for (const s of relatedSeeds) {
@@ -3956,14 +3985,14 @@ async function discoverForWave(excludeTracks = [], { limit = null } = {}) {
   }
 
   // 2) Artist searches: new tracks by the strongest seed artists.
-  const artistSeeds = seeds.filter((t) => t && t.artist).slice(0, 2);
+  const artistSeeds = seeds.filter((t) => t && t.artist).slice(0, 3);
   for (const seed of artistSeeds) {
     jobs.push(
-      withSoftTimeout(api.scSearch(seed.artist, 15), 7000, []).then((list) => {
+      withSoftTimeout(api.scSearch(seed.artist, 20), 7000, []).then((list) => {
         let taken = 0;
         const seedAff = affinity.artist.get(String(seed.artist).trim().toLowerCase()) || 0;
         for (const r of list || []) {
-          if (taken >= 3) break;
+          if (taken >= 4) break;
           if (!discoveryDurationOk(r)) continue;
           if (artistScore(seed.artist, r.artist) < 0.55) continue;
           const t = waveCandidateFromSearch(r, 'soundcloud-artist', 2.2);
@@ -3977,14 +4006,14 @@ async function discoverForWave(excludeTracks = [], { limit = null } = {}) {
     );
   }
 
-  // 3) Genre exploration from the library's strongest genreId.
-  const genreQuery = waveGenreQueries(data, 1)[0];
-  if (genreQuery) {
+  // 3) Genre exploration from the library's strongest genres.
+  const genreQueries = waveGenreQueries(data, 2);
+  for (const genreQuery of genreQueries) {
     jobs.push(
-      withSoftTimeout(api.scSearch(genreQuery, 20), 7000, []).then((list) => {
+      withSoftTimeout(api.scSearch(genreQuery, 25), 7000, []).then((list) => {
         let taken = 0;
         for (const r of list || []) {
-          if (taken >= 4) break;
+          if (taken >= 5) break;
           if (!discoveryDurationOk(r, { minSec: 60, maxSec: 900 })) continue;
           const t = waveCandidateFromSearch(r, 'soundcloud-genre', 1.1);
           if (!matchesWaveFilters(t, filters)) continue;
@@ -4462,52 +4491,101 @@ async function topUpWaveDiscovery() {
   return waveDiscoveryPromise;
 }
 
-async function ensureWaveQueue(force = false) {
-  if (queue.kind !== 'wave') return;
-  if (waveExtendPromise) {
-    await waveExtendPromise;
-    if (!force) return;
-  }
-  const ahead = queue.tracks.length - queue.index;
-  if (!force && ahead >= 4) return;
-  if (queue.tracks.length - queue.index >= 10) return;
-  waveExtending = true;
-  waveExtendPromise = (async () => {
-    try {
-      // No repeats inside a wave: exclude every track already queued (played,
-      // current or waiting) plus recent plays before asking buildWave for more.
-      const avoid = queue.tracks.length ? queue.tracks[queue.tracks.length - 1].id : null;
-      const exclude = [
-        ...new Set([
-          ...queue.tracks.map((t) => t && t.id).filter(Boolean),
-          ...recentPlayedIds(6),
-        ]),
-      ];
-      const local = newWaveBatch(12, exclude, avoid);
-      const seen = new Set(queue.tracks.map((t) => t.id));
-      let added = 0;
-      for (const t of local) {
-        if (!seen.has(t.id)) {
-          queue.tracks.push(t);
-          seen.add(t.id);
-          added++;
-        }
-      }
-      if (added) {
-        waveQueue = queue.tracks;
-        renderWave();
-        prefetchNext();
-      }
-      if (queue.tracks.length - queue.index < 8) {
-        await topUpWaveDiscovery();
-      }
-      maybeReplenishWavePool();
-    } finally {
-      waveExtending = false;
-      waveExtendPromise = null;
+/** Emergency endless source: last-resort tracks from the engine. */
+function waveEmergencyTracks(count, exclude = [], avoid = null) {
+  const ids = buildEmergencyWave(waveData(), {
+    count,
+    now: Date.now(),
+    exclude,
+    avoid,
+    mode: waveModeKey(),
+  });
+  const map = waveTracksMap();
+  const batch = ids.map((id) => map[id]).filter(Boolean).map((t) => ({ ...t }));
+  if (batch.length) noteWaveShown(batch);
+  return batch;
+}
+
+/**
+ * Append a local wave batch synchronously. Guarantees at least one new queue
+ * entry as long as the wave has any playable material:
+ *  1) weighted ARGUS/VK engine with fresh candidates + rotation fallback;
+ *  2) emergency pass ignoring seed lock, dislikes and filters;
+ *  3) replay the least recently used tracks (duplicates allowed) so a one-track
+ *     or seed-only catalog can never end the wave.
+ */
+function appendWaveBatchLocally(count = WAVE_EXTEND_BATCH) {
+  if (queue.kind !== 'wave' || !queue.tracks.length) return 0;
+  const existing = queue.tracks.slice();
+  const seen = new Set(existing.map((t) => t && t.id).filter(Boolean));
+  const queueIds = [...seen];
+  const lastId = existing.length ? existing[existing.length - 1].id : null;
+  const avoid = lastId || recentPlayedIds(3)[0] || null;
+  const exclude = [...new Set([...queueIds, ...recentPlayedIds(6)])];
+  let added = 0;
+  const pushUnique = (batch) => {
+    let n = 0;
+    for (const t of batch || []) {
+      if (!t || !t.id || seen.has(t.id)) continue;
+      queue.tracks.push({ ...t });
+      seen.add(t.id);
+      added++;
+      n++;
+      if (added >= count) break;
     }
-  })();
-  return waveExtendPromise;
+    return n;
+  };
+  pushUnique(newWaveBatch(count, exclude, avoid));
+  if (!added) pushUnique(waveEmergencyTracks(count, exclude, avoid));
+  if (!added) {
+    const batch = waveEmergencyTracks(count, [], avoid);
+    pushUnique(batch);
+    if (!added) {
+      // Everything in the library is already queued: replay the emergency
+      // picks as duplicates rather than ending playback.
+      for (const t of batch) {
+        queue.tracks.push({ ...t });
+        added++;
+        if (added >= count) break;
+      }
+    }
+  }
+  if (!added) {
+    // Catalog map is empty (e.g. online-only queue): cycle the existing queue.
+    const base = existing.slice(Math.max(0, queue.index >= 0 ? queue.index : 0));
+    const pool = base.length ? base : existing;
+    for (let i = 0; i < count && pool.length; i++) {
+      queue.tracks.push({ ...pool[i % pool.length] });
+      added++;
+    }
+  }
+  if (added) {
+    waveQueue = queue.tracks;
+    renderWave();
+    prefetchNext();
+  }
+  return added;
+}
+
+/**
+ * Keep the wave endless: maintain a deep local look-ahead buffer synchronously
+ * and kick VK/Yandex/SoundCloud discovery in the background. Never blocks
+ * playback on the network.
+ */
+function ensureWaveQueue(force = false) {
+  if (queue.kind !== 'wave' || !queue.tracks.length) return Promise.resolve(0);
+  const ahead = queue.tracks.length - queue.index;
+  if (!force && ahead > WAVE_BUFFER_TARGET) return Promise.resolve(0);
+  let added = 0;
+  if (force || ahead <= WAVE_BUFFER_TARGET) {
+    const want = Math.max(WAVE_EXTEND_BATCH, WAVE_BUFFER_TARGET - ahead + 6);
+    added = appendWaveBatchLocally(want);
+  }
+  if (queue.kind === 'wave' && queue.tracks.length - queue.index < WAVE_DISCOVERY_MIN_AHEAD) {
+    topUpWaveDiscovery().catch(() => {});
+  }
+  maybeReplenishWavePool();
+  return Promise.resolve(added);
 }
 
 async function playWaveFrom(index = 0, { userGesture = false } = {}) {
