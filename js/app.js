@@ -1,19 +1,19 @@
-import { Api } from './api.js?v=78';
-import * as Store from './store.js?v=78';
-import { pickBest, artistScore } from './score.js?v=78';
-import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, explainTrack, learnWaveFeedback } from './wave.js?v=78';
-import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js?v=78';
-import * as Account from './account.js?v=78';
-import { buildArtistPlaylists, artistKey } from './artists.js?v=78';
-import { Player } from './player.js?v=78';
-import { APP_VERSION } from './config.js?v=78';
-import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js?v=78';
-import { createWatchdog } from './watchdog.js?v=78';
-import { importSpotifyLinks } from './spotify.js?v=78';
-import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js?v=78';
-import { trackBadges, badgeText, providerLabel } from './source.js?v=78';
-import * as Yandex from './yandex.js?v=78';
-import * as Vk from './vk.js?v=78';
+import { Api } from './api.js?v=79';
+import * as Store from './store.js?v=79';
+import { pickBest, artistScore } from './score.js?v=79';
+import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, learnWaveFeedback } from './wave.js?v=79';
+import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js?v=79';
+import * as Account from './account.js?v=79';
+import { buildArtistPlaylists, artistKey } from './artists.js?v=79';
+import { Player } from './player.js?v=79';
+import { APP_VERSION } from './config.js?v=79';
+import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js?v=79';
+import { createWatchdog } from './watchdog.js?v=79';
+import { importSpotifyLinks } from './spotify.js?v=79';
+import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js?v=79';
+import { trackBadges, badgeText, providerLabel } from './source.js?v=79';
+import * as Yandex from './yandex.js?v=79';
+import * as Vk from './vk.js?v=79';
 import {
   batchSummary,
   buildFilename,
@@ -23,8 +23,8 @@ import {
   parseHlsMediaPlaylist,
   partitionDownloads,
   progressLabel,
-} from './download.js?v=78';
-import * as Offline from './offline.js?v=78';
+} from './download.js?v=79';
+import * as Offline from './offline.js?v=79';
 import {
   normalizeRepeat,
   nextRepeatMode,
@@ -35,7 +35,7 @@ import {
   queueRemoveAt,
   queuePlayNext,
   stepQueueIndex,
-} from './queue.js?v=78';
+} from './queue.js?v=79';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) =>
@@ -4082,25 +4082,6 @@ function renderWaveSeedBar() {
   bar.hidden = false;
 }
 
-/** Explain a wave pick: score decomposition in plain Russian. */
-function showWaveWhy(track) {
-  const panel = $('waveWhy');
-  if (!panel || !track) return;
-  const info = explainTrack(track, waveData(), { now: Date.now(), context: waveContext(), seed: activeWaveSeed(), ignoreRotation: true });
-  const title = track.artist ? `${track.title || 'Трек'} — ${track.artist}` : track.title || 'Трек';
-  const why = info.reasons.slice(0, 7);
-  const rows = why.length
-    ? why
-        .map((r) => {
-          const sign = r.delta > 0 ? '+' : '−';
-          return `<li class="${r.delta > 0 ? 'up' : 'down'}"><span class="wave-why-label">${esc(r.label)}${r.detail ? ` <em>(${esc(r.detail)})</em>` : ''}</span><span class="wave-why-delta">${sign}${Math.abs(r.delta).toFixed(1)}</span></li>`;
-        })
-        .join('')
-    : '<li>Пока только базовые сигналы каталога</li>';
-  panel.innerHTML = `<div class="wave-why-head"><span class="wave-why-title">Почему этот трек: ${esc(title)}</span><button type="button" class="wave-why-close" id="waveWhyClose" aria-label="Закрыть">&times;</button></div><div class="wave-why-sub">Оценка ${info.score} · ${esc(info.summary)}</div><ul class="wave-why-list">${rows}</ul>`;
-  panel.hidden = false;
-}
-
 /**
  * Start an ARGUS-style seed wave from a track, artist, album or playlist.
  * The seed steers candidate weights and fills most of the queue; for a track
@@ -4405,7 +4386,7 @@ function renderWave() {
   $('waveList').innerHTML = list
     .map((t, i) => {
       const cur = queue.kind === 'wave' && !!currentTrack && t.id === currentTrack.id;
-      return rowHtml(t, i, { current: cur, durationSec: (t.durationMs || 0) / 1000, dislike: true, seed: true, why: true });
+      return rowHtml(t, i, { current: cur, durationSec: (t.durationMs || 0) / 1000, dislike: true, seed: true });
     })
     .join('');
   highlightCurrent();
@@ -4644,7 +4625,7 @@ function coverHtml(cover, cls = '') {
   return `<div class="cover ${cls}">\u266A</div>`;
 }
 
-function rowHtml(track, idx, { current = false, durationSec = null, cover = null, deletable = false, removable = false, dislike = false, seed = false, why = false, exportable = false, addpl = true } = {}) {
+function rowHtml(track, idx, { current = false, durationSec = null, cover = null, deletable = false, removable = false, dislike = false, seed = false, exportable = false, addpl = true } = {}) {
   const dur = durationSec !== null ? durationSec : (track.durationMs || 0) / 1000;
   const fav = Store.isFavorite(state, track.id);
   const exportBtn = exportable
@@ -4658,9 +4639,6 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
     : '';
   const seedBtn = seed
     ? `<button class="icon-btn wave-seed-btn" data-act="waveSeed" data-idx="${idx}" aria-label="Волна от этого трека" title="Волна от этого трека"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12c2.3-4.6 5.7-6.9 9.5-6.9s7.2 2.3 9.5 6.9c-2.3 4.6-5.7 6.9-9.5 6.9S4.8 16.6 2.5 12zm9.5-3.4a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8zm0 2a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8z"/></svg></button>`
-    : '';
-  const whyBtn = why
-    ? `<button class="icon-btn wave-why-btn" data-act="waveWhy" data-idx="${idx}" aria-label="Почему этот трек" title="Почему этот трек в волне">?</button>`
     : '';
   const dislikeBtn = dislike
     ? `<button class="icon-btn dislike" data-act="dislike" data-idx="${idx}" aria-label="Не нравится" title="Не нравится — больше не показывать в волне"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm3.5 13.1-1.4 1.4L12 14.4l-2.1 2.1-1.4-1.4 2.1-2.1-2.1-2.1 1.4-1.4L12 11.6l2.1-2.1 1.4 1.4-2.1 2.1 2.1 2.1z"/></svg></button>`
@@ -4678,7 +4656,6 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
     ${exportBtn}
     ${delBtn}
     ${removeBtn}
-    ${whyBtn}
     ${seedBtn}
     ${dislikeBtn}
     ${addplBtn}
@@ -7731,16 +7708,9 @@ function wireEvents() {
   }
   const waveFiltersReset = $('waveFiltersReset');
   if (waveFiltersReset) waveFiltersReset.addEventListener('click', resetWaveFilters);
-  const waveWhy = $('waveWhy');
-  if (waveWhy) {
-    waveWhy.addEventListener('click', (e) => {
-      if (e.target.closest('#waveWhyClose')) waveWhy.hidden = true;
-    });
-  }
   $('waveList').addEventListener('click', (e) => {
     const dislikeBtn = e.target.closest('[data-act="dislike"]');
     const seedBtn = e.target.closest('[data-act="waveSeed"]');
-    const whyBtn = e.target.closest('[data-act="waveWhy"]');
     const favBtn = e.target.closest('[data-act="fav"]');
     const addBtn = e.target.closest('[data-act="addpl"]');
     const row = e.target.closest('.row-item');
@@ -7749,10 +7719,6 @@ function wireEvents() {
     const list = queue.kind === 'wave' && queue.tracks.length ? queue.tracks : waveQueue;
     if (addBtn) {
       openPlaylistSheet(list[idx]);
-      return;
-    }
-    if (whyBtn) {
-      showWaveWhy(list[idx]);
       return;
     }
     if (seedBtn) {

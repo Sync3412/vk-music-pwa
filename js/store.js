@@ -1,5 +1,5 @@
-import { normalizeRepeat } from './queue.js?v=78';
-import { normalizeWaveModel } from './wave.js?v=78';
+import { normalizeRepeat } from './queue.js?v=79';
+import { normalizeWaveModel } from './wave.js?v=79';
 
 const KEY = 'vkmu_pwa_v1';
 const HISTORY_MAX = 80;

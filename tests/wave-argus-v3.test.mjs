@@ -329,16 +329,13 @@ assert.equal(WAVE_MODEL_VERSION, 1);
 }
 
 /* ------------------------------------------------------------------ */
-/*  UI wiring: why button/panel, rotation and online feedback hooks    */
+/*  UI wiring: rotation and online feedback hooks, no why button      */
 /* ------------------------------------------------------------------ */
 {
   const read = (file) => fs.readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
   const app = read('js/app.js');
   const html = read('index.html');
   const css = read('css/styles.css');
-  assert.ok(app.includes('function showWaveWhy'));
-  assert.ok(app.includes('explainTrack(track, waveData()'));
-  assert.ok(app.includes('ignoreRotation: true'));
   assert.ok(app.includes('function noteWaveModelFeedback'));
   assert.ok(app.includes('learnWaveFeedback'));
   assert.ok(app.includes("'earlySkip'"));
@@ -346,14 +343,14 @@ assert.equal(WAVE_MODEL_VERSION, 1);
   assert.ok(app.includes('function noteWaveShown'));
   assert.ok(app.includes('noteWaveShown(batch)'));
   assert.ok(app.includes('lastWaveAt'));
-  assert.ok(app.includes("data-act=\"waveWhy\""));
   assert.ok(app.includes('waveModel: state.waveModel'));
   assert.ok(app.includes('queue.tracks.map((t) => t && t.id).filter(Boolean)'), 'queue-wide exclusion in top-up/rebalance');
   assert.ok(!app.includes('queue.tracks.slice(Math.max(0, queue.index - 12)).map((t) => t.id)'), 'old recent-window-only exclusion removed');
-  assert.ok(html.includes('id=\"waveWhy\"'));
-  assert.ok(css.includes('.wave-why'));
-  assert.ok(css.includes('.wave-why-delta'));
-  assert.ok(css.includes('.icon-btn.wave-why-btn'));
+  assert.ok(!app.includes('waveWhy'), 'why button removed from UI');
+  assert.ok(!app.includes('showWaveWhy'), 'why panel renderer removed');
+  assert.ok(!app.includes('explainTrack'), 'why engine no longer wired into app');
+  assert.ok(!html.includes('id=\"waveWhy\"'), 'why panel removed from markup');
+  assert.ok(!css.includes('.wave-why'), 'why panel styles removed');
 }
 
 console.log('wave-argus-v3.test.mjs: PASS');
