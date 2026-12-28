@@ -1,7 +1,7 @@
-import { Api } from './api.js?v=77';
+import { Api } from './api.js?v=78';
 import * as Store from './store.js';
 import { pickBest, artistScore } from './score.js';
-import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel } from './wave.js';
+import { buildAffinity, buildWave, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, explainTrack, learnWaveFeedback } from './wave.js';
 import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js';
 import * as Account from './account.js';
 import { buildArtistPlaylists, artistKey } from './artists.js';
@@ -501,8 +501,10 @@ let queue = { tracks: [], index: -1, kind: 'search' };
 let waveQueue = [];
 let waveExtending = false;
 let waveExtendPromise = null;
-const waveSeen = new Map(); // discovered online ids -> timestamp, TTL 6h
-const WAVE_SEEN_TTL_MS = 6 * 3600 * 1000;
+const waveSeen = new Map(); // discovered online ids -> timestamp, TTL 24h
+const WAVE_SEEN_TTL_MS = 24 * 3600 * 1000;
+const WAVE_RECENT_SHOWN_MS = 12 * 3600 * 1000;
+const WAVE_RECENT_SHOWN_MAX = 600;
 const WAVE_EXTERNAL_TTL_MS = 10 * 60 * 1000;
 const WAVE_EXTERNAL_RETRY_MS = 60 * 1000;
 const waveExternal = { fetchedAt: 0, attemptedAt: 0, busy: null, offset: 0 };
@@ -759,6 +761,20 @@ function resetSessionWave() {
   sessionWave.recentSkips = 0;
   sessionWave.recentCompletions = 0;
 }
+function waveModelState() {
+  if (!state.waveModel || typeof state.waveModel !== 'object') {
+    state.waveModel = { v: 1, weights: {}, bias: 0, updates: 0, updatedAt: 0 };
+  }
+  return state.waveModel;
+}
+
+/** One online gradient step of the per-user ARGUS preference model. */
+function noteWaveModelFeedback(track, event, extra = {}) {
+  if (!track || !track.id) return;
+  state.waveModel = learnWaveFeedback(waveModelState(), track, event, { now: Date.now(), ...extra });
+  trace('wave', 'model-update', { id: track.id, event, updates: state.waveModel.updates });
+}
+
 function noteSkipSignal(id, reason = 'skip') {
   if (!id) return;
   const st = state.waveStats[id] || { plays: 0, completions: 0, skips: 0, dislikes: 0, lastPlayedAt: 0 };
@@ -774,6 +790,7 @@ function noteSkipSignal(id, reason = 'skip') {
   st.lastSkipRatio = ratio;
   st.skipWeight = (Number(st.skipWeight) || 0) + (ratio > 0 && ratio < 0.25 ? 1.5 : 0.5);
   state.waveStats[id] = st;
+  noteWaveModelFeedback(skippedTrack, ratio > 0 && ratio < 0.25 ? 'earlySkip' : 'skip', { ratio });
   sessionWave.skipStreak += 1;
   sessionWave.recentSkips += 1;
   sessionWave.lastEventAt = Date.now();
@@ -794,6 +811,7 @@ function noteCompletionSignal(id) {
   sessionWave.lastEventAt = Date.now();
   const doneTrack = waveTracksMap()[id] || (currentTrack && currentTrack.id === id ? currentTrack : null);
   const lengthSec = doneTrack ? (Number(doneTrack.durationMs) || 0) / 1000 : 0;
+  noteWaveModelFeedback(doneTrack, 'completion');
   pushRotorFeedback('trackFinished', doneTrack, lengthSec);
 }
 function waveRecentArtists(limit = 4) {
@@ -3296,6 +3314,7 @@ async function playQueue(index, { userGesture = false } = {}) {
   st.lastPlayedAt = Date.now();
   st.lastStartedAt = st.lastPlayedAt;
   state.waveStats[track.id] = st;
+  noteWaveModelFeedback(track, 'play');
   Store.pushHistory(state, track, st.lastPlayedAt);
   persist();
   pushRotorFeedback('trackStarted', track, 0);
@@ -3486,6 +3505,7 @@ function waveData() {
     playlists: state.playlists || [],
     wavePool: state.wavePool || {},
     waveStats: state.waveStats || {},
+    waveModel: state.waveModel || null,
     dislikes: state.waveDisliked || [],
   };
 }
@@ -3579,7 +3599,8 @@ function waveBuildOptions(count, excludeIds = [], avoid = null) {
   const mode = waveModeConfig();
   const disliked = new Set(state.waveDisliked || []);
   const modeExclude = mode.novelty >= 0.7 ? recentPlayedIds(24) : [];
-  const exclude = [...new Set([...(excludeIds || []).map(String), ...modeExclude, ...disliked])];
+  const shownExclude = waveRecentShownIds();
+  const exclude = [...new Set([...(excludeIds || []).map(String), ...modeExclude, ...shownExclude, ...disliked])];
   const seed = activeWaveSeed();
   return {
     count,
@@ -3602,10 +3623,12 @@ function waveBuildOptions(count, excludeIds = [], avoid = null) {
 function newWaveBatch(count, excludeIds = [], avoid = null) {
   const map = waveTracksMap();
   const ids = buildWave(waveData(), waveBuildOptions(count, excludeIds, avoid));
-  return ids
+  const batch = ids
     .map((id) => map[id])
     .filter(Boolean)
     .map((t) => ({ ...t }));
+  noteWaveShown(batch);
+  return batch;
 }
 
 function recentPlayedIds(hours = 3) {
@@ -3615,6 +3638,30 @@ function recentPlayedIds(hours = 3) {
     if (st && st.lastPlayedAt && now - Number(st.lastPlayedAt) < hours * 3600_000) out.push(id);
   }
   return out;
+}
+
+/** IDs already queued/shown in the wave recently — rotated out of top-ups. */
+function waveRecentShownIds(hours = 12, limit = WAVE_RECENT_SHOWN_MAX) {
+  const cutoff = Date.now() - hours * 3600_000;
+  const out = [];
+  for (const [id, st] of Object.entries(state.waveStats || {})) {
+    if (out.length >= limit) break;
+    if (st && st.lastWaveAt && Number(st.lastWaveAt) >= cutoff) out.push(id);
+  }
+  return out;
+}
+
+/** Remember that these tracks entered a wave batch (does not mark them heard). */
+function noteWaveShown(tracks) {
+  const now = Date.now();
+  for (const entry of tracks || []) {
+    const id = entry && typeof entry === 'object' ? entry.id : entry;
+    if (!id) continue;
+    const key = String(id);
+    const st = state.waveStats[key] || { plays: 0, completions: 0, skips: 0, dislikes: 0, lastPlayedAt: 0 };
+    st.lastWaveAt = now;
+    state.waveStats[key] = st;
+  }
 }
 
 function markWaveSeen(ids) {
@@ -4035,6 +4082,25 @@ function renderWaveSeedBar() {
   bar.hidden = false;
 }
 
+/** Explain a wave pick: score decomposition in plain Russian. */
+function showWaveWhy(track) {
+  const panel = $('waveWhy');
+  if (!panel || !track) return;
+  const info = explainTrack(track, waveData(), { now: Date.now(), context: waveContext(), seed: activeWaveSeed() });
+  const title = track.artist ? `${track.title || 'Трек'} — ${track.artist}` : track.title || 'Трек';
+  const why = info.reasons.slice(0, 7);
+  const rows = why.length
+    ? why
+        .map((r) => {
+          const sign = r.delta > 0 ? '+' : '−';
+          return `<li class="${r.delta > 0 ? 'up' : 'down'}"><span class="wave-why-label">${esc(r.label)}${r.detail ? ` <em>(${esc(r.detail)})</em>` : ''}</span><span class="wave-why-delta">${sign}${Math.abs(r.delta).toFixed(1)}</span></li>`;
+        })
+        .join('')
+    : '<li>Пока только базовые сигналы каталога</li>';
+  panel.innerHTML = `<div class="wave-why-head"><span class="wave-why-title">Почему этот трек: ${esc(title)}</span><button type="button" class="wave-why-close" id="waveWhyClose" aria-label="Закрыть">&times;</button></div><div class="wave-why-sub">Оценка ${info.score} · ${esc(info.summary)}</div><ul class="wave-why-list">${rows}</ul>`;
+  panel.hidden = false;
+}
+
 /**
  * Start an ARGUS-style seed wave from a track, artist, album or playlist.
  * The seed steers candidate weights and fills most of the queue; for a track
@@ -4201,7 +4267,9 @@ function rebalanceWaveAfterFilterChange() {
     .slice(queue.index + 1)
     .filter((t) => t && !headIds.has(t.id) && matchesWaveFilters(t, filters));
   const futureIds = new Set(filteredFuture.map((t) => t.id));
-  const exclude = [...new Set(head.slice(-12).map((t) => t && t.id).filter(Boolean))];
+  // Exclude the whole live queue: a filter change must not inject a track that
+  // is already waiting further down the wave.
+  const exclude = [...new Set(queue.tracks.map((t) => t && t.id).filter(Boolean))];
   const fresh = newWaveBatch(12, exclude).filter((t) => !headIds.has(t.id) && !futureIds.has(t.id));
   queue.tracks = head.concat(fresh, filteredFuture);
   waveQueue = queue.tracks;
@@ -4337,7 +4405,7 @@ function renderWave() {
   $('waveList').innerHTML = list
     .map((t, i) => {
       const cur = queue.kind === 'wave' && !!currentTrack && t.id === currentTrack.id;
-      return rowHtml(t, i, { current: cur, durationSec: (t.durationMs || 0) / 1000, dislike: true, seed: true });
+      return rowHtml(t, i, { current: cur, durationSec: (t.durationMs || 0) / 1000, dislike: true, seed: true, why: true });
     })
     .join('');
   highlightCurrent();
@@ -4363,11 +4431,10 @@ function rebalanceWaveFuture() {
     .slice(keep)
     .filter((t) => t && (keepDiscovered ? t.discovered : false) && !headIds.has(t.id));
   const keepFutureIds = new Set(keepFuture.map((t) => t.id));
-  const exclude = queue.tracks
-    .slice(Math.max(0, queue.index - 12), keep)
-    .map((t) => t.id)
-    .filter((id) => !keepFutureIds.has(id));
-  const fresh = [...new Set(exclude)].length
+  // Exclude every track already present in the queue so recalibration never
+  // duplicates a row that is already queued ahead of or behind the listener.
+  const exclude = [...new Set(queue.tracks.map((t) => t && t.id).filter(Boolean))];
+  const fresh = exclude.length
     ? newWaveBatch(12, exclude).filter((t) => !headIds.has(t.id) && !keepFutureIds.has(t.id))
     : [];
   if (!fresh.length && !keepFuture.length && queue.tracks.length > keep) return;
@@ -4426,8 +4493,15 @@ async function ensureWaveQueue(force = false) {
   waveExtending = true;
   waveExtendPromise = (async () => {
     try {
-      const exclude = queue.tracks.slice(Math.max(0, queue.index - 12)).map((t) => t.id);
+      // No repeats inside a wave: exclude every track already queued (played,
+      // current or waiting) plus recent plays before asking buildWave for more.
       const avoid = queue.tracks.length ? queue.tracks[queue.tracks.length - 1].id : null;
+      const exclude = [
+        ...new Set([
+          ...queue.tracks.map((t) => t && t.id).filter(Boolean),
+          ...recentPlayedIds(6),
+        ]),
+      ];
       const local = newWaveBatch(12, exclude, avoid);
       const seen = new Set(queue.tracks.map((t) => t.id));
       let added = 0;
@@ -4517,6 +4591,7 @@ async function dislikeTrack(track, { silent = false } = {}) {
   const st = state.waveStats[id] || { plays: 0, completions: 0, skips: 0, dislikes: 0, lastPlayedAt: 0 };
   st.lastUnlikedAt = Date.now();
   state.waveStats[id] = st;
+  noteWaveModelFeedback(track, 'dislike');
   // A track the listener explicitly banned cannot stay the seed of the wave.
   if (state.waveSeed && state.waveSeed.kind === 'track' && String(state.waveSeed.trackId) === id) {
     state.waveSeed = null;
@@ -4569,7 +4644,7 @@ function coverHtml(cover, cls = '') {
   return `<div class="cover ${cls}">\u266A</div>`;
 }
 
-function rowHtml(track, idx, { current = false, durationSec = null, cover = null, deletable = false, removable = false, dislike = false, seed = false, exportable = false, addpl = true } = {}) {
+function rowHtml(track, idx, { current = false, durationSec = null, cover = null, deletable = false, removable = false, dislike = false, seed = false, why = false, exportable = false, addpl = true } = {}) {
   const dur = durationSec !== null ? durationSec : (track.durationMs || 0) / 1000;
   const fav = Store.isFavorite(state, track.id);
   const exportBtn = exportable
@@ -4583,6 +4658,9 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
     : '';
   const seedBtn = seed
     ? `<button class="icon-btn wave-seed-btn" data-act="waveSeed" data-idx="${idx}" aria-label="Волна от этого трека" title="Волна от этого трека"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2.5 12c2.3-4.6 5.7-6.9 9.5-6.9s7.2 2.3 9.5 6.9c-2.3 4.6-5.7 6.9-9.5 6.9S4.8 16.6 2.5 12zm9.5-3.4a3.4 3.4 0 1 0 0 6.8 3.4 3.4 0 0 0 0-6.8zm0 2a1.4 1.4 0 1 1 0 2.8 1.4 1.4 0 0 1 0-2.8z"/></svg></button>`
+    : '';
+  const whyBtn = why
+    ? `<button class="icon-btn wave-why-btn" data-act="waveWhy" data-idx="${idx}" aria-label="Почему этот трек" title="Почему этот трек в волне">?</button>`
     : '';
   const dislikeBtn = dislike
     ? `<button class="icon-btn dislike" data-act="dislike" data-idx="${idx}" aria-label="Не нравится" title="Не нравится — больше не показывать в волне"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 2a10 10 0 1 0 0 20 10 10 0 0 0 0-20zm3.5 13.1-1.4 1.4L12 14.4l-2.1 2.1-1.4-1.4 2.1-2.1-2.1-2.1 1.4-1.4L12 11.6l2.1-2.1 1.4 1.4-2.1 2.1 2.1 2.1z"/></svg></button>`
@@ -4600,6 +4678,7 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
     ${exportBtn}
     ${delBtn}
     ${removeBtn}
+    ${whyBtn}
     ${seedBtn}
     ${dislikeBtn}
     ${addplBtn}
@@ -5231,6 +5310,7 @@ function toggleFavTrack(track, { silent = false } = {}) {
   if (on) st.lastLikedAt = Date.now();
   else st.lastUnlikedAt = Date.now();
   state.waveStats[track.id] = st;
+  noteWaveModelFeedback(track, on ? 'like' : 'unlike');
   persist();
   pushRotorFeedback(on ? 'like' : 'unlike', track, 0);
   if (!silent) toast(on ? 'Добавлено в избранное' : 'Убрано из избранного', 1500);
@@ -7651,9 +7731,16 @@ function wireEvents() {
   }
   const waveFiltersReset = $('waveFiltersReset');
   if (waveFiltersReset) waveFiltersReset.addEventListener('click', resetWaveFilters);
+  const waveWhy = $('waveWhy');
+  if (waveWhy) {
+    waveWhy.addEventListener('click', (e) => {
+      if (e.target.closest('#waveWhyClose')) waveWhy.hidden = true;
+    });
+  }
   $('waveList').addEventListener('click', (e) => {
     const dislikeBtn = e.target.closest('[data-act="dislike"]');
     const seedBtn = e.target.closest('[data-act="waveSeed"]');
+    const whyBtn = e.target.closest('[data-act="waveWhy"]');
     const favBtn = e.target.closest('[data-act="fav"]');
     const addBtn = e.target.closest('[data-act="addpl"]');
     const row = e.target.closest('.row-item');
@@ -7662,6 +7749,10 @@ function wireEvents() {
     const list = queue.kind === 'wave' && queue.tracks.length ? queue.tracks : waveQueue;
     if (addBtn) {
       openPlaylistSheet(list[idx]);
+      return;
+    }
+    if (whyBtn) {
+      showWaveWhy(list[idx]);
       return;
     }
     if (seedBtn) {

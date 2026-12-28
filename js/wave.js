@@ -25,7 +25,7 @@ export function normalizeWaveMode(mode) {
 // Engine identity + reference weights so UI diagnostics and tests can explain
 // which signal moved a recommendation. ARGUS-style decomposition: taste graph,
 // short-term session state, context, seed intent, social layer, exploration.
-export const WAVE_ENGINE_VERSION = 'argus-hybrid-2';
+export const WAVE_ENGINE_VERSION = 'argus-hybrid-3';
 export const WAVE_SIGNAL_WEIGHTS = Object.freeze({
   favorite: 12,
   sourceLike: 5,
@@ -36,6 +36,9 @@ export const WAVE_SIGNAL_WEIGHTS = Object.freeze({
   socialGenre: 0.25,
   skipWeightStrong: 1.5,
   skipWeightSoft: 0.5,
+  embedding: 2.2,
+  learned: 1.2,
+  recentShowDamping: 0.3,
 });
 const WAVE_FILTER_LANGS = new Set(['any', 'ru', 'en', 'other', 'none']);
 const WAVE_FILTER_SOURCES = new Set(['vk', 'yandex', 'soundcloud', 'youtube']);
@@ -476,10 +479,232 @@ function collectDislikes(data) {
   return out;
 }
 
+/* ------------------------------------------------------------------ */
+/*  ARGUS feature space: sparse track vectors + hashed embeddings       */
+/* ------------------------------------------------------------------ */
+const EMBEDDING_DIMS = 32;
+const ENERGETIC_GENRES = new Set(['rock', 'metal', 'electronic', 'rap', 'punk', 'phonk', 'funk']);
+
+/**
+ * Sparse, named feature vector for one track: genre, mood, language, era,
+ * artist, tempo and energy buckets, instrumental flag, length and provenance.
+ * Values are fixed small numbers so a linear model can learn over them and
+ * explanations can name exactly which feature moved the score.
+ */
+export function trackFeatureVector(track) {
+  if (!track || typeof track !== 'object') return {};
+  const m = track.metrics || {};
+  const vec = {};
+  const put = (key, value) => {
+    if (!key || !Number.isFinite(value) || value === 0) return;
+    vec[key] = (vec[key] || 0) + value;
+  };
+  for (const g of genreKeysOf(track)) put(`genre:${g}`, 1);
+  const moods = trackMoods(track);
+  for (const mood of moods) put(`mood:${mood}`, 0.8);
+  const lang = trackLanguage(track);
+  if (lang) put(`lang:${lang}`, 0.4);
+  const year = trackYear(track);
+  if (year) {
+    const era = year >= 2023 ? 'fresh' : year >= 2020 ? '2020s' : year >= 2010 ? '2010s' : year >= 2000 ? '2000s' : '90s';
+    put(`era:${era}`, 0.5);
+  }
+  const a = artistKey(track);
+  if (a) put(`artist:${a}`, 0.6);
+
+  let tempo = Number(m.bpm ?? m.tempo);
+  if (Number.isFinite(tempo) && tempo > 0) tempo = clamp((tempo - 60) / 120, 0, 1);
+  else if (moods.includes('energetic')) tempo = 0.78;
+  else if (moods.includes('calm') || moods.includes('night')) tempo = 0.28;
+  else if (moods.includes('happy')) tempo = 0.62;
+  else tempo = 0.5;
+  put('tempo', tempo);
+  put('tempo:fast', tempo >= 0.66 ? 1 : 0);
+  put('tempo:slow', tempo <= 0.34 ? 1 : 0);
+
+  let energy = Number(m.energy);
+  if (!Number.isFinite(energy)) {
+    const gs = genreKeysOf(track);
+    energy =
+      0.5 +
+      (moods.includes('energetic') ? 0.3 : 0) +
+      (gs.some((g) => ENERGETIC_GENRES.has(g)) ? 0.15 : 0) -
+      (moods.includes('calm') ? 0.3 : 0) -
+      (gs.includes('ambient') ? 0.15 : 0);
+  }
+  energy = clamp(energy, 0, 1);
+  put('energy', energy);
+  put('energy:high', energy >= 0.66 ? 1 : 0);
+  put('energy:low', energy <= 0.34 ? 1 : 0);
+  if (isInstrumentalTrack(track)) put('instrumental', 0.5);
+  const dur = Number(track && track.durationMs) || 0;
+  if (dur > 0) put('length', clamp(dur / 600_000, 0, 1));
+  if (m.recommended) put('source:recommended', 0.4);
+  return vec;
+}
+
+function fnv1a(text) {
+  let hash = 2166136261;
+  for (const ch of String(text)) {
+    hash ^= ch.codePointAt(0);
+    hash = Math.imul(hash, 16777619) >>> 0;
+  }
+  return hash >>> 0;
+}
+
+function normalizeVector(vec) {
+  let norm = 0;
+  for (const v of vec) norm += v * v;
+  norm = Math.sqrt(norm) || 1;
+  return vec.map((v) => Math.round((v / norm) * 10000) / 10000);
+}
+
+/**
+ * Deterministic 32-dimension hashed embedding from text metadata (title,
+ * artist, album, genre words) projected with the sparse feature vector. No
+ * external model: same track always gets the same vector, similar titles and
+ * tags land near each other in cosine space.
+ */
+export function trackEmbedding(track, dims = EMBEDDING_DIMS) {
+  const size = Math.max(4, Math.floor(Number(dims) || EMBEDDING_DIMS));
+  const vec = new Array(size).fill(0);
+  const m = (track && track.metrics) || {};
+  const text = [track && track.title, track && track.artist, track && track.album, m.genre]
+    .filter(Boolean)
+    .join(' ')
+    .toLowerCase();
+  for (const token of text.split(/[^a-zа-яё0-9]+/i)) {
+    if (token.length < 2) continue;
+    const h = fnv1a(token);
+    vec[h % size] += h & 0x100 ? 1 : -1;
+  }
+  for (const [key, value] of Object.entries(trackFeatureVector(track))) {
+    const h = fnv1a(key);
+    vec[h % size] += (h & 0x100 ? 1 : -1) * value * 0.6;
+  }
+  return normalizeVector(vec);
+}
+
+export function cosineSimilarity(a, b) {
+  if (!Array.isArray(a) || !Array.isArray(b) || !a.length || !b.length) return 0;
+  const n = Math.min(a.length, b.length);
+  let dot = 0;
+  let na = 0;
+  let nb = 0;
+  for (let i = 0; i < n; i++) {
+    const x = Number(a[i]) || 0;
+    const y = Number(b[i]) || 0;
+    dot += x * y;
+    na += x * x;
+    nb += y * y;
+  }
+  if (!(na > 0) || !(nb > 0)) return 0;
+  return dot / Math.sqrt(na * nb);
+}
+
+/* ------------------------------------------------------------------ */
+/*  Online learning: per-user linear preference model over features     */
+/* ------------------------------------------------------------------ */
+export const WAVE_MODEL_VERSION = 1;
+const WAVE_FEEDBACK_TARGETS = {
+  like: 1,
+  favorite: 1,
+  completion: 1,
+  complete: 1,
+  trackFinished: 1,
+  play: 0.65,
+  skip: 0,
+  earlySkip: 0,
+  unlike: 0,
+  dislike: 0,
+};
+
+export function defaultWaveModel() {
+  return { v: WAVE_MODEL_VERSION, weights: {}, bias: 0, updates: 0, updatedAt: 0 };
+}
+
+export function normalizeWaveModel(raw) {
+  const base = defaultWaveModel();
+  if (!raw || typeof raw !== 'object') return base;
+  const weights = {};
+  const src = raw.weights && typeof raw.weights === 'object' ? raw.weights : {};
+  for (const [key, value] of Object.entries(src)) {
+    const n = Number(value);
+    if (Number.isFinite(n) && n !== 0) weights[String(key)] = clamp(n, -4, 4);
+  }
+  const bias = Number(raw.bias);
+  return {
+    v: WAVE_MODEL_VERSION,
+    weights,
+    bias: Number.isFinite(bias) ? clamp(bias, -4, 4) : 0,
+    updates: Math.max(0, Math.floor(Number(raw.updates) || 0)),
+    updatedAt: Number(raw.updatedAt) || 0,
+  };
+}
+
+function sigmoid(z) {
+  return 1 / (1 + Math.exp(-clamp(z, -30, 30)));
+}
+
+function featureDot(weights, feature) {
+  let z = 0;
+  for (const [key, value] of Object.entries(feature)) z += (weights[key] || 0) * value;
+  return z;
+}
+
+/** P(like) predicted by the learned per-user model for one track. */
+export function waveModelPredict(model, track) {
+  const m = normalizeWaveModel(model);
+  const feature = trackFeatureVector(track);
+  const logit = m.bias + featureDot(m.weights, feature);
+  return { probability: sigmoid(logit), logit, trained: m.updates > 0, feature };
+}
+
+/** Signed learned contribution in -1..1 (0 when the model has no updates yet). */
+export function waveModelContribution(model, track) {
+  const p = waveModelPredict(model, track);
+  if (!p.trained) return 0;
+  return (p.probability - 0.5) * 2;
+}
+
+/**
+ * One online gradient step (logistic loss): positive events pull weights
+ * toward the track's features, skips/unlikes pull away. Early skips weigh more.
+ * Pure: returns a new model object, never mutates the previous one.
+ */
+export function learnWaveFeedback(model, track, event, { strength = 1, lr = 0.06, ratio = null, now = Date.now() } = {}) {
+  const base = normalizeWaveModel(model);
+  const key = String(event || '').trim();
+  if (!track || !Object.prototype.hasOwnProperty.call(WAVE_FEEDBACK_TARGETS, key)) return base;
+  let target = WAVE_FEEDBACK_TARGETS[key];
+  let scale = Math.max(0, Number(strength) || 0);
+  if (key === 'play') scale *= 0.35;
+  else if (key === 'dislike') scale *= 1.4;
+  else if (key === 'unlike') scale *= 0.9;
+  else if (key === 'like') scale *= 1.2;
+  if (key === 'skip' || key === 'earlySkip') {
+    const r = ratio === null || ratio === undefined || ratio === '' ? null : Number(ratio);
+    const early = key === 'earlySkip' || (Number.isFinite(r) && r >= 0 && r < 0.25);
+    target = 0;
+    scale = Math.max(0.2, scale) * (early ? WAVE_SIGNAL_WEIGHTS.skipWeightStrong : WAVE_SIGNAL_WEIGHTS.skipWeightSoft + 0.3);
+  }
+  if (!(scale > 0)) return base;
+  const feature = trackFeatureVector(track);
+  const weights = { ...base.weights };
+  let bias = base.bias;
+  const pred = sigmoid(bias + featureDot(weights, feature));
+  const delta = clamp((target - pred) * clamp(lr, 0.001, 0.5) * scale, -0.5, 0.5);
+  bias = clamp(bias + delta, -4, 4);
+  for (const [k, x] of Object.entries(feature)) {
+    weights[k] = clamp((weights[k] || 0) + delta * x, -4, 4);
+  }
+  return { v: WAVE_MODEL_VERSION, weights, bias, updates: base.updates + 1, updatedAt: Number(now) || Date.now() };
+}
+
 /**
  * Build taste profile maps from catalog signals.
- * Returns { artist, genre, cooccurrence } where values are already scaled
- * bonuses for a single track.
+ * Returns { artist, genre, cooccurrence, moods, social, embedding } where
+ * values are already scaled bonuses for a single track.
  */
 function buildAffinity(data, nowMs = Date.now()) {
   const tracks = (data && data.tracks) || {};
@@ -490,6 +715,8 @@ function buildAffinity(data, nowMs = Date.now()) {
   const disliked = collectDislikes(data);
   const now = Number(nowMs) || Date.now();
   const social = buildSocialProfile(data);
+  const embedRaw = new Array(EMBEDDING_DIMS).fill(0);
+  let embedMass = 0;
 
   const artistRaw = new Map();
   const genreRaw = new Map();
@@ -572,6 +799,12 @@ function buildAffinity(data, nowMs = Date.now()) {
     // Mood affinity: completed/energetic tracks nudge the wave toward their moods.
     if (seed > 0) {
       for (const mood of trackMoods(t)) add(moodRaw, mood, seed * 0.25);
+      // Taste centroid in embedding space: the weighted sum of tracks the
+      // listener liked, completed or favourited. Cosine similarity to this
+      // vector is the "sounds like your taste" signal.
+      const emb = trackEmbedding(t);
+      for (let i = 0; i < EMBEDDING_DIMS; i++) embedRaw[i] += emb[i] * seed;
+      embedMass += seed;
     }
   }
 
@@ -598,7 +831,8 @@ function buildAffinity(data, nowMs = Date.now()) {
   const cooccurrence = new Map();
   for (const [id, raw] of coocRaw) cooccurrence.set(id, clamp(raw * 0.55, 0, 2.6));
 
-  return { artist, genre, cooccurrence, moods, social };
+  const embedding = embedMass > 0 ? normalizeVector(embedRaw) : null;
+  return { artist, genre, cooccurrence, moods, social, embedding };
 }
 
 /** Mood that fits the hour of the day for gentle time-of-day blending. */
@@ -1032,6 +1266,15 @@ function trackWeight(track, data, affinity, nowMs, context = null, seedCtx = nul
     for (const gk of genreKeysOf(track)) w += (affinity.social.genre.get(gk) || 0) * WAVE_SIGNAL_WEIGHTS.socialGenre;
   }
   if (seedCtx) w += seedContextScore(track, seedCtx) * WAVE_SIGNAL_WEIGHTS.seedTrackBoost;
+  // ARGUS vector channel: cosine similarity between the track embedding and
+  // the listener's taste centroid (favorites/likes/completions).
+  if (affinity.embedding) {
+    const sim = cosineSimilarity(affinity.embedding, trackEmbedding(track));
+    if (sim > 0) w += sim * WAVE_SIGNAL_WEIGHTS.embedding;
+  }
+  // Online-learned user model: trained on like/unlike/completion/skip events.
+  const learned = waveModelContribution(data && data.waveModel, track);
+  if (learned) w *= clamp(1 + learned * 0.5 * WAVE_SIGNAL_WEIGHTS.learned, 0.5, 1.9);
 
   const plays = Number(st.plays) || 0;
   const completions = Number(st.completions) || 0;
@@ -1099,6 +1342,16 @@ function trackWeight(track, data, affinity, nowMs, context = null, seedCtx = nul
     // little; exploratory sessions lift unfamiliar corners.
     if (ctx.trend === 'stabilize' && wavePool[id]) w *= 0.88;
     else if (ctx.trend === 'explore' && !plays && !favorites.has(id)) w *= 1.05;
+  }
+
+  // Rotation memory: a track already shown in a wave recently must not win
+  // the next top-up just because it is a favourite.
+  const lastWaveAt = Number(st.lastWaveAt) || 0;
+  if (lastWaveAt) {
+    const hours = (nowMs - lastWaveAt) / 3600_000;
+    if (hours >= 0 && hours < 6) w *= WAVE_SIGNAL_WEIGHTS.recentShowDamping;
+    else if (hours < 24) w *= 0.55;
+    else if (hours < 72) w *= 0.8;
   }
 
   if (st.lastPlayedAt) {
@@ -1215,25 +1468,31 @@ export function buildWave(data, {
   const seedTrackId = seedCtx && seedCtx.kind === 'track' && !includeSeed ? String(seedCtx.trackId) : '';
   if (seedTrackId) excluded.add(seedTrackId);
   const usable = filteredAll.filter((t) => !disliked.has(t.id));
-  let candidates = usable.filter((t) => !excluded.has(t.id));
+  const isAllowed = (t) => !excluded.has(t.id) && String(t.id) !== seedTrackId;
+  let candidates = usable.filter(isAllowed);
+  // Tracks excluded by the caller (current queue, recent plays/shows) form a
+  // second pass: they are only considered after every fresh candidate is used,
+  // so a top-up rotates through the library before repeating anything. The
+  // rotation damping in trackWeight prefers the least recently shown ones.
+  let fallbackPool = usable.filter((t) => !isAllowed(t) && t.id !== avoid && String(t.id) !== seedTrackId);
   if (!candidates.length) {
-    // The whole usable catalog is excluded (small library or recent history):
-    // start a new pass, avoiding the last track and never resurfacing a dislike.
-    candidates = usable.filter((t) => t.id !== avoid);
+    candidates = fallbackPool.filter((t) => String(t.id) !== seedTrackId);
+    fallbackPool = [];
+    if (!candidates.length) candidates = usable.filter((t) => t.id !== avoid);
     if (!candidates.length) candidates = usable;
     // Filters stay hard even when every matching track is disliked; only the
     // dislike floor is relaxed so an all-disliked library still plays.
     if (!candidates.length) candidates = filteredAll.filter((t) => t.id !== avoid);
     if (!candidates.length) candidates = filteredAll;
-  }
-  if (seedTrackId) {
-    const withoutSeed = candidates.filter((t) => String(t.id) !== seedTrackId);
-    if (withoutSeed.length) candidates = withoutSeed;
+    if (seedTrackId) {
+      const withoutSeed = candidates.filter((t) => String(t.id) !== seedTrackId);
+      if (withoutSeed.length) candidates = withoutSeed;
+    }
   }
 
   const ctx = context && typeof context === 'object' ? normalizeWaveContext(context) : null;
   const affinity = buildAffinity(data || {}, now);
-  const weighted = candidates
+  const buildWeighted = (list) => list
     .map((t) => {
       let weight = trackWeight(t, data || {}, affinity, now, ctx, seedCtx);
       const st = stats[t.id] || {};
@@ -1378,103 +1637,118 @@ export function buildWave(data, {
     lastMoods = chosen.moods || [];
   };
 
-  const poolWeighted = weighted.filter((c) => c.pool);
-  const restWeighted = weighted.filter((c) => !c.pool);
-  const hasPool = shareBase > 0 && poolWeighted.length > 0 && restWeighted.length > 0;
-  let poolQuota = 0;
-  let restQuota = 0;
-  if (hasPool) {
-    const streak = ctx ? Math.max(0, Number(ctx.skipStreak) || 0) : 0;
-    const share = Math.max(0.15, Math.min(1, clamp(shareBase, 0, 1) - Math.min(0.25, streak * 0.06)));
-    poolQuota = Math.min(poolWeighted.length, Math.min(count, Math.max(1, Math.round(count * share))));
-    restQuota = count - poolQuota;
-  } else if (poolWeighted.length && !restWeighted.length && shareBase > 0) {
-    poolQuota = count;
-    restQuota = 0;
-  } else {
-    poolQuota = 0;
-    restQuota = count;
-  }
+  let newTaken = 0;
 
   // Stepwise sequence builder: pool (VK/Yandex recommendations) and library
   // alternate toward the quota, and each pick updates the diversity state so
   // the next choice avoids the same artist/genre/mood. No final shuffle: the
-  // order itself is the adaptive sequence.
-  const poolList = poolWeighted.slice();
-  const restList = restWeighted.slice();
-  const seedQuota = seedCtx
-    ? Math.min(count, Math.max(1, Math.round(count * Math.min(0.75, WAVE_SIGNAL_WEIGHTS.seedQuotaShare + 0.08))))
-    : 0;
-  let poolTaken = 0;
-  let restTaken = 0;
-  let newTaken = 0;
-  let seedTaken = 0;
-  while (picked.length < count && (poolList.length || restList.length)) {
-    const canPool = poolList.length > 0 && (poolTaken < poolQuota || restList.length === 0);
-    const canRest = restList.length > 0 && (restTaken < restQuota || poolList.length === 0);
-    let list = null;
-    if (canPool && canRest) {
-      if (poolTaken >= poolQuota) list = restList;
-      else if (restTaken >= restQuota) list = poolList;
-      else {
-        const poolLeft = poolQuota - poolTaken;
-        const restLeft = restQuota - restTaken;
-        list = Number(random()) < poolLeft / (poolLeft + restLeft) ? poolList : restList;
-      }
-    } else if (canPool) list = poolList;
-    else if (canRest) list = restList;
-    else break;
-    // Filters outrank the mode quota: always drain the strictest filter tier
-    // first, then enforce the familiar/new balance inside that tier.
-    let minRank = Infinity;
-    for (const c of poolList) minRank = Math.min(minRank, c.rank || 0);
-    for (const c of restList) minRank = Math.min(minRank, c.rank || 0);
-    if (!Number.isFinite(minRank)) break;
-    let allowed = null;
-    if (freshQuota !== null) {
-      const slotsLeft = count - picked.length;
-      const newLeft = freshQuota - newTaken;
-      if (newLeft >= slotsLeft) allowed = (c) => !!c.isNew;
-      else if (newLeft <= 0) allowed = (c) => !c.isNew;
+  // order itself is the adaptive sequence. runPhase is called twice: fresh
+  // candidates first, then the excluded/rotation pool only if slots remain.
+  const runPhase = (list, limit) => {
+    if (!list.length || limit <= 0) return;
+    const weighted = buildWeighted(list);
+    const poolWeighted = weighted.filter((c) => c.pool);
+    const restWeighted = weighted.filter((c) => !c.pool);
+    const hasPool = shareBase > 0 && poolWeighted.length > 0 && restWeighted.length > 0;
+    let poolQuota = 0;
+    let restQuota = 0;
+    if (hasPool) {
+      const streak = ctx ? Math.max(0, Number(ctx.skipStreak) || 0) : 0;
+      const share = Math.max(0.15, Math.min(1, clamp(shareBase, 0, 1) - Math.min(0.25, streak * 0.06)));
+      poolQuota = Math.min(poolWeighted.length, Math.min(limit, Math.max(1, Math.round(limit * share))));
+      restQuota = limit - poolQuota;
+    } else if (poolWeighted.length && !restWeighted.length && shareBase > 0) {
+      poolQuota = limit;
+      restQuota = 0;
+    } else {
+      poolQuota = 0;
+      restQuota = limit;
     }
-    if (allowed) {
-      const hasEligibleAtRank = (list, pred) => list.some((c) => (c.rank || 0) === minRank && pred(c));
-      if (!hasEligibleAtRank(poolList, allowed) && !hasEligibleAtRank(restList, allowed)) {
-        // The preferred quota bucket is empty in the current strict tier:
-        // relax the mode quota, never the filter tier.
-        allowed = null;
+    const poolList = poolWeighted.slice();
+    const restList = restWeighted.slice();
+    const seedQuota = seedCtx
+      ? Math.min(limit, Math.max(1, Math.round(limit * Math.min(0.75, WAVE_SIGNAL_WEIGHTS.seedQuotaShare + 0.08))))
+      : 0;
+    let poolTaken = 0;
+    let restTaken = 0;
+    let seedTaken = 0;
+    const phaseStart = picked.length;
+    while (picked.length - phaseStart < limit && (poolList.length || restList.length)) {
+      const canPool = poolList.length > 0 && (poolTaken < poolQuota || restList.length === 0);
+      const canRest = restList.length > 0 && (restTaken < restQuota || poolList.length === 0);
+      let current = null;
+      if (canPool && canRest) {
+        if (poolTaken >= poolQuota) current = restList;
+        else if (restTaken >= restQuota) current = poolList;
+        else {
+          const poolLeft = poolQuota - poolTaken;
+          const restLeft = restQuota - restTaken;
+          current = Number(random()) < poolLeft / (poolLeft + restLeft) ? poolList : restList;
+        }
+      } else if (canPool) current = poolList;
+      else if (canRest) current = restList;
+      else break;
+      // Filters outrank the mode quota: always drain the strictest filter tier
+      // first, then enforce the familiar/new balance inside that tier.
+      let minRank = Infinity;
+      for (const c of poolList) minRank = Math.min(minRank, c.rank || 0);
+      for (const c of restList) minRank = Math.min(minRank, c.rank || 0);
+      if (!Number.isFinite(minRank)) break;
+      let allowed = null;
+      if (freshQuota !== null) {
+        const slotsLeft = count - picked.length;
+        const newLeft = freshQuota - newTaken;
+        if (newLeft >= slotsLeft) allowed = (c) => !!c.isNew;
+        else if (newLeft <= 0) allowed = (c) => !c.isNew;
       }
-    }
-    // Seed intent outranks the familiar/new quota: a wave started from a
-    // track/artist/album fills most of its slots with seed-related material
-    // (still inside the strictest filter tier) before the mode quota resumes.
-    if (seedCtx && seedTaken < seedQuota) {
-      const seedPred = (c) => !!c.seedRelated;
-      const hasSeedAtRank = (pred) =>
-        poolList.some((c) => (c.rank || 0) === minRank && pred(c)) ||
-        restList.some((c) => (c.rank || 0) === minRank && pred(c));
-      if (hasSeedAtRank(seedPred)) {
-        if (allowed) {
-          const combined = (c) => seedPred(c) && allowed(c);
-          allowed = hasSeedAtRank(combined) ? combined : seedPred;
-        } else {
-          allowed = seedPred;
+      if (allowed) {
+        const hasEligibleAtRank = (l, pred) => l.some((c) => (c.rank || 0) === minRank && pred(c));
+        if (!hasEligibleAtRank(poolList, allowed) && !hasEligibleAtRank(restList, allowed)) {
+          // The preferred quota bucket is empty in the current strict tier:
+          // relax the mode quota, never the filter tier.
+          allowed = null;
         }
       }
+      // Seed intent outranks the familiar/new quota: a wave started from a
+      // track/artist/album fills most of its slots with seed-related material
+      // (still inside the strictest filter tier) before the mode quota resumes.
+      if (seedCtx && seedTaken < seedQuota) {
+        const seedPred = (c) => !!c.seedRelated;
+        const hasSeedAtRank = (pred) =>
+          poolList.some((c) => (c.rank || 0) === minRank && pred(c)) ||
+          restList.some((c) => (c.rank || 0) === minRank && pred(c));
+        if (hasSeedAtRank(seedPred)) {
+          if (allowed) {
+            const combined = (c) => seedPred(c) && allowed(c);
+            allowed = hasSeedAtRank(combined) ? combined : seedPred;
+          } else {
+            allowed = seedPred;
+          }
+        }
+      }
+      let chosen = chooseFrom(current, allowed, minRank);
+      if (!chosen) {
+        const other = current === poolList ? restList : poolList;
+        // Pool/rest quota picked a list with no strict-tier candidates: take
+        // from the other list at the same rank so fallback tiers never jump in.
+        chosen = chooseFrom(other, allowed, minRank) || chooseFrom(current, null, minRank) || chooseFrom(other, null, minRank);
+      }
+      if (!chosen) break;
+      if (chosen.isNew) newTaken++;
+      if (chosen.seedRelated) seedTaken++;
+      if (chosen.pool) poolTaken++;
+      else restTaken++;
+      registerPick(chosen);
     }
-    let chosen = chooseFrom(list, allowed, minRank);
-    if (!chosen) {
-      const other = list === poolList ? restList : poolList;
-      // Pool/rest quota picked a list with no strict-tier candidates: take
-      // from the other list at the same rank so fallback tiers never jump in.
-      chosen = chooseFrom(other, allowed, minRank) || chooseFrom(list, null, minRank) || chooseFrom(other, null, minRank);
-    }
-    if (!chosen) break;
-    if (chosen.isNew) newTaken++;
-    if (chosen.seedRelated) seedTaken++;
-    if (chosen.pool) poolTaken++;
-    else restTaken++;
-    registerPick(chosen);
+  };
+
+  runPhase(candidates, count);
+  // Second pass: only excluded/rotation tracks remain, oldest-shown first is
+  // handled by the lastWaveAt damping; never repeat a track already picked.
+  if (picked.length < count && fallbackPool.length) {
+    const used = new Set(picked.map((c) => String(c.id)));
+    const extra = fallbackPool.filter((t) => !used.has(String(t.id)));
+    if (extra.length) runPhase(extra, count - picked.length);
   }
   return picked.map((c) => c.id);
 }
@@ -1570,6 +1844,154 @@ export function pickDiscoverySeeds(data, {
     out.push(chosen.track);
   }
   return out;
+}
+
+const GENRE_LABELS_RU = {
+  pop: 'поп', rap: 'хип-хоп', rock: 'рок', electronic: 'электроника', indie: 'инди', metal: 'метал',
+  folk: 'фолк', phonk: 'фонк', jazz: 'джаз', funk: 'фанк', ambient: 'эмбиент', punk: 'панк',
+};
+const MOOD_LABELS_RU = {
+  energetic: 'энергичное', calm: 'спокойное', happy: 'весёлое', sad: 'грустное',
+  romantic: 'романтичное', focus: 'для работы', night: 'ночное',
+};
+
+/**
+ * "Why this track": decomposes the score into named, signed contributions
+ * (favourite, affinity, social layer, embedding match, seed intent, online
+ * model, recent-skips/rotation damping) so the UI can explain a pick.
+ */
+export function explainTrack(track, data, { now = Date.now(), context = null, seed = null } = {}) {
+  const empty = { id: '', score: 0, probability: 0.5, confidence: 0, reasons: [], summary: '' };
+  if (!track || typeof track !== 'object') return empty;
+  const t = { ...track, id: track.id };
+  const nowMs = Number(now) || Date.now();
+  const affinity = buildAffinity(data || {}, nowMs);
+  const seedCtx = buildSeedContext(seed, data || {});
+  const m = t.metrics || {};
+  const st = ((data && data.waveStats) || {})[t.id] || {};
+  const favorites = new Set((data && data.favorites) || []);
+  const disliked = collectDislikes(data);
+  const reasons = [];
+  const add = (key, label, delta, detail = '') => {
+    const n = Math.round(delta * 100) / 100;
+    if (!n || Math.abs(n) < 0.05) return;
+    reasons.push({ key, label, delta: n, detail });
+  };
+
+  if (disliked.has(t.id)) add('dislike', 'Скрыт из волны', -6, 'отметка «Не нравится»');
+  if (favorites.has(t.id)) add('favorite', 'В избранном', WAVE_SIGNAL_WEIGHTS.favorite);
+  if (m.sourceLiked || m.vkLike) add('sourceLike', 'Лайк на источнике', WAVE_SIGNAL_WEIGHTS.sourceLike);
+  if (m.recommended) add('recommended', m.recommended === 'vk-mix' ? 'VK Микс' : 'Рекомендация VK / Яндекс', 2.5);
+  if (((data && data.wavePool) || {})[t.id]) add('pool', 'В рекомендательной ленте', 1);
+  if (m.chartPosition) {
+    const pos = Number(m.chartPosition) || 0;
+    if (pos > 0) add('chart', `Позиция в чарте: ${pos}`, Math.max(0, 3 * (1 - Math.min(pos, 100) / 100)));
+  }
+
+  const a = artistKey(t);
+  const artistAff = affinity.artist.get(a) || 0;
+  if (Math.abs(artistAff) >= 0.05) {
+    add('artist', artistAff > 0 ? `Любимый исполнитель: ${t.artist || a}` : `Исполнитель под вопросом: ${t.artist || a}`, artistAff);
+  }
+  for (const g of genreKeysOf(t)) {
+    const gAff = affinity.genre.get(g) || 0;
+    if (Math.abs(gAff) >= 0.05) add(`genre:${g}`, `Жанр: ${GENRE_LABELS_RU[g] || g}`, gAff);
+  }
+  for (const mood of trackMoods(t)) {
+    const mAff = (affinity.moods && affinity.moods.get(mood)) || 0;
+    if (Math.abs(mAff) >= 0.05) add(`mood:${mood}`, `Настроение: ${MOOD_LABELS_RU[mood] || mood}`, mAff);
+  }
+  const cooc = affinity.cooccurrence.get(t.id) || 0;
+  if (cooc) add('cooccurrence', 'В одном плейлисте с любимыми треками', cooc);
+
+  if (affinity.social) {
+    let socialDelta = 0;
+    const sArtist = (affinity.social.artist.get(a) || 0) * WAVE_SIGNAL_WEIGHTS.socialArtist;
+    const sTrack = (affinity.social.track.get(String(t.id)) || 0) * WAVE_SIGNAL_WEIGHTS.socialTrack;
+    let sGenre = 0;
+    for (const g of genreKeysOf(t)) sGenre += (affinity.social.genre.get(g) || 0) * WAVE_SIGNAL_WEIGHTS.socialGenre;
+    socialDelta = sArtist + sTrack + sGenre;
+    if (socialDelta >= 0.05) add('social', 'Соцсигналы VK: друзья, сообщества, ядро слушателей', socialDelta);
+  }
+
+  let embeddingSim = 0;
+  if (affinity.embedding) {
+    embeddingSim = cosineSimilarity(affinity.embedding, trackEmbedding(t));
+    if (embeddingSim >= 0.05) {
+      add('embedding', 'Похож на вашу вкусовую модель', embeddingSim * WAVE_SIGNAL_WEIGHTS.embedding, `косинус ${Math.round(embeddingSim * 100)}%`);
+    }
+  }
+
+  if (seedCtx) {
+    const seedScore = seedContextScore(t, seedCtx);
+    if (seedScore > 0) {
+      const isSeedTrack = seedCtx.kind === 'track' && String(t.id) === String(seedCtx.trackId);
+      add('seed', isSeedTrack ? 'Трек-семя волны' : 'Совпадение с семенем волны', seedScore * WAVE_SIGNAL_WEIGHTS.seedTrackBoost);
+    }
+  }
+
+  const learned = waveModelContribution(data && data.waveModel, t);
+  if (learned) {
+    const prob = waveModelPredict(data && data.waveModel, t).probability;
+    add('learned', 'Ваша персональная модель предпочтений', learned * WAVE_SIGNAL_WEIGHTS.learned, `вероятность лайка ${Math.round(prob * 100)}%`);
+  }
+
+  const plays = Number(st.plays) || 0;
+  const completions = Number(st.completions) || 0;
+  const skipLoad = Math.max(Number(st.skips) || 0, Number(st.skipWeight) || 0);
+  let statsDelta = 0;
+  if (plays) statsDelta += Math.min(1.5, Math.log2(1 + plays) * 0.35);
+  if (completions) statsDelta += Math.min(2, Math.log2(1 + completions) * 0.7);
+  if (skipLoad) statsDelta -= Math.min(4.5, skipLoad * 1.2);
+  if (Number(st.dislikes) || 0) statsDelta -= Math.min(4, Number(st.dislikes) * 2.5);
+  if (Math.abs(statsDelta) >= 0.05) {
+    add('history', statsDelta > 0 ? 'История прослушиваний: дослушиваете' : 'История прослушиваний: часто пропускаете', statsDelta);
+  }
+
+  const lastWaveAt = Number(st.lastWaveAt) || 0;
+  if (lastWaveAt) {
+    const hours = (nowMs - lastWaveAt) / 3600_000;
+    if (hours >= 0 && hours < 24) add('rotation', 'Недавно уже была в волне', -(hours < 6 ? 3.5 : 1.8), `${Math.round(hours)} ч назад`);
+  }
+  const lastSkippedAt = Number(st.lastSkippedAt) || 0;
+  if (lastSkippedAt) {
+    const hours = (nowMs - lastSkippedAt) / 3600_000;
+    if (hours >= 0 && hours < 24) add('skip', 'Недавний скип', -2.4, Number(st.lastSkipRatio) < 0.25 ? 'скип в начале трека' : 'скип');
+  }
+  const lastUnlikedAt = Number(st.lastUnlikedAt) || 0;
+  if (lastUnlikedAt) {
+    const hours = (nowMs - lastUnlikedAt) / 3600_000;
+    if (hours >= 0 && hours < 168) add('unlike', 'Недавно убрали из избранного', -1.5);
+  }
+  const lastCompletedAt = Number(st.lastCompletedAt) || 0;
+  if (lastCompletedAt) {
+    const hours = (nowMs - lastCompletedAt) / 3600_000;
+    if (hours >= 0 && hours < 48) add('completion', 'Недавно дослушан до конца', 1.2);
+  }
+
+  if (context && typeof context === 'object') {
+    const ctx = normalizeWaveContext(context);
+    const hourMood = moodForHour(ctx.hour);
+    if (hourMood && trackMoods(t).includes(hourMood)) add('daypart', `Подходит к времени суток (${MOOD_LABELS_RU[hourMood] || hourMood})`, 0.6);
+    if (ctx.skipStreak >= 2 && !plays && !favorites.has(t.id) && !m.sourceLiked && !m.vkLike) {
+      add('skipStreak', 'После серии скипов — уклон в знакомое', -1.2);
+    }
+    if (ctx.lastTrackId && String(t.id) === ctx.lastTrackId) add('repeatGuard', 'Только что играл', -2);
+  }
+
+  reasons.sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta) || x.key.localeCompare(y.key));
+  const score = trackWeight(t, data || {}, affinity, nowMs, context, seedCtx);
+  const prediction = waveModelPredict(data && data.waveModel, t);
+  return {
+    id: String(t.id),
+    score: Math.round(score * 100) / 100,
+    probability: Math.round(prediction.probability * 1000) / 1000,
+    confidence: Math.round(clamp(score / 25, 0, 1) * 100) / 100,
+    reasons,
+    summary: reasons.length
+      ? reasons.slice(0, 2).map((r) => r.label.toLowerCase()).join(' · ')
+      : 'Базовые сигналы каталога',
+  };
 }
 
 /**

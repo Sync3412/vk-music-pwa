@@ -1,4 +1,5 @@
 import { normalizeRepeat } from './queue.js';
+import { normalizeWaveModel } from './wave.js';
 
 const KEY = 'vkmu_pwa_v1';
 const HISTORY_MAX = 80;
@@ -15,6 +16,7 @@ const DEFAULTS = {
   wavePool: {}, // trackId -> { source, addedAt } — VK/Yandex recommendations fed into the wave
   waveDisliked: [], // track ids explicitly banned from the wave ("не нравится")
   waveSeed: null, // active seed-wave intent: { kind, trackId, artist, album, title, ... } | null
+  waveModel: { v: 1, weights: {}, bias: 0, updates: 0, updatedAt: 0 }, // online-learned linear taste model over ARGUS features
   history: [], // { id, playedAt, track } newest first; drives Home "continue / recent"
   config: {
     proxy: '',
@@ -118,6 +120,7 @@ export function loadState() {
       wavePool: parsed.wavePool && typeof parsed.wavePool === 'object' ? parsed.wavePool : {},
       waveDisliked: Array.isArray(parsed.waveDisliked) ? parsed.waveDisliked.filter(Boolean).map(String) : [],
       waveSeed: parsed.waveSeed && typeof parsed.waveSeed === 'object' ? parsed.waveSeed : null,
+      waveModel: normalizeWaveModel(parsed.waveModel),
       history: Array.isArray(parsed.history)
         ? parsed.history.filter((e) => e && e.id && e.track && typeof e.track === 'object').slice(0, HISTORY_MAX)
         : [],

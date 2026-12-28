@@ -29,7 +29,7 @@ function rngFor(seed) {
 /* ------------------------------------------------------------------ */
 /*  Signal model identity + context                                    */
 /* ------------------------------------------------------------------ */
-assert.equal(WAVE_ENGINE_VERSION, 'argus-hybrid-2');
+assert.equal(WAVE_ENGINE_VERSION, 'argus-hybrid-3');
 assert.ok(WAVE_SIGNAL_WEIGHTS.seedTrackBoost > 0);
 assert.ok(WAVE_SIGNAL_WEIGHTS.socialArtist > 0);
 
