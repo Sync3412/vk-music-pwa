@@ -1,19 +1,19 @@
-import { Api } from './api.js?v=82';
-import * as Store from './store.js?v=82';
-import { pickBest, artistScore } from './score.js?v=82';
-import { buildAffinity, buildWave, buildEmergencyWave, smoothWaveSequence, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, learnWaveFeedback } from './wave.js?v=82';
-import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js?v=82';
-import * as Account from './account.js?v=82';
-import { buildArtistPlaylists, artistKey } from './artists.js?v=82';
-import { Player } from './player.js?v=82';
-import { APP_VERSION } from './config.js?v=82';
-import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js?v=82';
-import { createWatchdog } from './watchdog.js?v=82';
-import { importSpotifyLinks } from './spotify.js?v=82';
-import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js?v=82';
-import { trackBadges, badgeText, providerLabel } from './source.js?v=82';
-import * as Yandex from './yandex.js?v=82';
-import * as Vk from './vk.js?v=82';
+import { Api } from './api.js?v=83';
+import * as Store from './store.js?v=83';
+import { pickBest, artistScore } from './score.js?v=83';
+import { buildAffinity, buildWave, buildEmergencyWave, smoothWaveSequence, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, learnWaveFeedback } from './wave.js?v=83';
+import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js?v=83';
+import * as Account from './account.js?v=83';
+import { buildArtistPlaylists, artistKey } from './artists.js?v=83';
+import { Player } from './player.js?v=83';
+import { APP_VERSION } from './config.js?v=83';
+import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js?v=83';
+import { createWatchdog } from './watchdog.js?v=83';
+import { importSpotifyLinks } from './spotify.js?v=83';
+import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js?v=83';
+import { trackBadges, badgeText, providerLabel } from './source.js?v=83';
+import * as Yandex from './yandex.js?v=83';
+import * as Vk from './vk.js?v=83';
 import {
   batchSummary,
   buildFilename,
@@ -23,8 +23,8 @@ import {
   parseHlsMediaPlaylist,
   partitionDownloads,
   progressLabel,
-} from './download.js?v=82';
-import * as Offline from './offline.js?v=82';
+} from './download.js?v=83';
+import * as Offline from './offline.js?v=83';
 import {
   normalizeRepeat,
   nextRepeatMode,
@@ -35,7 +35,7 @@ import {
   queueRemoveAt,
   queuePlayNext,
   stepQueueIndex,
-} from './queue.js?v=82';
+} from './queue.js?v=83';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) =>
@@ -97,6 +97,11 @@ const overlayHistory = [];
 let suppressPopstate = 0;
 let swRegistration = null;
 let lastSwCheckAt = 0;
+let swHadController = false;
+let swReloading = false;
+let lastVersionProbeAt = 0;
+let versionProbeInFlight = false;
+const SW_CHECK_MS = 60 * 1000;
 let viewportFullHeight = 0;
 const platformBackEnabled = () => !!(deviceProfile && deviceProfile.platform === 'android');
 
@@ -8314,16 +8319,11 @@ function wireEvents() {
           .catch(() => {});
       }
       if (vkQrFlowId && !vkQrPollBusy) scheduleVkQrPoll(0);
-      // Android PWAs stay resident for days; check for a fresh service worker
-      // on foreground return so a deploy is not pinned behind an old shell.
-      if (swRegistration && Date.now() - lastSwCheckAt > 30 * 60 * 1000) {
-        lastSwCheckAt = Date.now();
-        try {
-          swRegistration.update().catch(() => {});
-        } catch {
-          // ignore
-        }
-      }
+      // iOS/Android PWAs stay resident for days; check for a fresh service
+      // worker on every foreground return so a deploy is not pinned behind an
+      // old shell until the app is force-closed.
+      checkForSwUpdate();
+      probeServerVersion();
       if (accountHasSession()) runAccountSync({ silent: true }).catch(() => {});
     } else {
       if (activeResolveWatchdog) activeResolveWatchdog.pause();
@@ -8345,6 +8345,66 @@ function wireEvents() {
     }
     if (accountHasSession()) runAccountSync({ silent: true }).catch(() => {});
   });
+}
+
+function checkForSwUpdate() {
+  if (!swRegistration) return;
+  if (Date.now() - lastSwCheckAt < SW_CHECK_MS) return;
+  lastSwCheckAt = Date.now();
+  try {
+    swRegistration.update().catch(() => {});
+  } catch {
+    // ignore
+  }
+}
+
+function reloadShellOnce() {
+  if (swReloading) return;
+  swReloading = true;
+  try {
+    const last = Number(sessionStorage.getItem('vkmu_sw_reload_at') || 0);
+    if (Date.now() - last < 800) return;
+    sessionStorage.setItem('vkmu_sw_reload_at', String(Date.now()));
+  } catch {
+    // storage blocked: the in-memory flag still bounds it to one reload
+  }
+  location.reload();
+}
+
+// Installed iOS PWAs rarely navigate and Safari can keep the old shell in
+// memory: compare the running version with the deployed js/config.js and kick
+// the worker (and as a last resort reload once per deployed version).
+function probeServerVersion() {
+  if (versionProbeInFlight || Date.now() - lastVersionProbeAt < SW_CHECK_MS) return;
+  lastVersionProbeAt = Date.now();
+  versionProbeInFlight = true;
+  fetch(`./js/config.js?probe=${Date.now()}`, { cache: 'no-store' })
+    .then((res) => (res && res.ok ? res.text() : ''))
+    .then((text) => {
+      const match = /APP_VERSION\s*=\s*['"]([^'"]+)['"]/.exec(text || '');
+      if (!match || match[1] === APP_VERSION) return;
+      lastSwCheckAt = 0;
+      checkForSwUpdate();
+      setTimeout(() => {
+        let seen = '';
+        try {
+          seen = sessionStorage.getItem('vkmu_reload_for') || '';
+        } catch {
+          // ignore
+        }
+        if (seen === match[1]) return;
+        try {
+          sessionStorage.setItem('vkmu_reload_for', match[1]);
+        } catch {
+          // ignore
+        }
+        reloadShellOnce();
+      }, 2500);
+    })
+    .catch(() => {})
+    .finally(() => {
+      versionProbeInFlight = false;
+    });
 }
 
 function init() {
@@ -8409,12 +8469,36 @@ function init() {
   }
 
   if ('serviceWorker' in navigator) {
+    swHadController = !!navigator.serviceWorker.controller;
+    // A new worker activated behind a resident page (skipWaiting + claim):
+    // refresh so the fresh shell/CSS actually renders instead of staying on
+    // the in-memory old app. First installs have no previous controller.
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      if (!swHadController) return;
+      reloadShellOnce();
+    });
+    window.addEventListener('pageshow', (event) => {
+      if (event.persisted) {
+        checkForSwUpdate();
+        probeServerVersion();
+      }
+    });
     window.addEventListener('load', () => {
       navigator.serviceWorker
         .register('./sw.js', { updateViaCache: 'none' })
         .then((reg) => {
           swRegistration = reg;
           lastSwCheckAt = Date.now();
+          reg.addEventListener('updatefound', () => {
+            const worker = reg.installing;
+            if (!worker) return;
+            worker.addEventListener('statechange', () => {
+              if (worker.state === 'installed' && navigator.serviceWorker.controller) {
+                worker.postMessage({ type: 'skip-waiting' });
+              }
+            });
+          });
+          setTimeout(probeServerVersion, 1500);
         })
         .catch(() => {});
     });

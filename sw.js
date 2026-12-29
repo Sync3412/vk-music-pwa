@@ -4,31 +4,35 @@
 // Strategy is network-first so a deploy is picked up on the next load instead
 // of being pinned behind a stale cache-first shell (that is how old app.js
 // versions kept running for days). The cache is the offline fallback.
-const CACHE = 'vkmu-pwa-v82';
+const CACHE = 'vkmu-pwa-v83';
+// Evaluated while the previous worker is still active, so an update (unlike a
+// first install) can refresh open pages once it takes over. iOS standalone
+// PWAs stay resident for days and never navigate on their own.
+const SW_REPLACED_OLD_WORKER = !!(self.registration && self.registration.active);
 const PRECACHE = [
   './',
   './index.html',
-  './css/styles.css?v=82',
-  './js/account.js?v=82',
-  './js/app.js?v=82',
-  './js/api.js?v=82',
-  './js/artists.js?v=82',
-  './js/config.js?v=82',
-  './js/device.js?v=82',
-  './js/download.js?v=82',
-  './js/log.js?v=82',
-  './js/offline.js?v=82',
-  './js/player.js?v=82',
-  './js/queue.js?v=82',
-  './js/resolver.js?v=82',
-  './js/score.js?v=82',
-  './js/source.js?v=82',
-  './js/spotify.js?v=82',
-  './js/store.js?v=82',
-  './js/wave.js?v=82',
-  './js/yandex.js?v=82',
-  './js/vk.js?v=82',
-  './js/watchdog.js?v=82',
+  './css/styles.css?v=83',
+  './js/account.js?v=83',
+  './js/app.js?v=83',
+  './js/api.js?v=83',
+  './js/artists.js?v=83',
+  './js/config.js?v=83',
+  './js/device.js?v=83',
+  './js/download.js?v=83',
+  './js/log.js?v=83',
+  './js/offline.js?v=83',
+  './js/player.js?v=83',
+  './js/queue.js?v=83',
+  './js/resolver.js?v=83',
+  './js/score.js?v=83',
+  './js/source.js?v=83',
+  './js/spotify.js?v=83',
+  './js/store.js?v=83',
+  './js/wave.js?v=83',
+  './js/yandex.js?v=83',
+  './js/vk.js?v=83',
+  './js/watchdog.js?v=83',
   './vendor/hls.min.js',
   './vendor/qrcode.js',
   './vendor/vkid-sdk.js',
@@ -61,12 +65,44 @@ self.addEventListener('install', (event) => {
   );
 });
 
+function reloadStaleClients() {
+  // After skipWaiting + claim the old shell page is still running in memory.
+  // Navigate every open window onto the fresh shell so a deploy lands without
+  // a manual restart (iOS home-screen apps otherwise keep old JS/CSS alive).
+  // Never await navigation here: a hidden/deferred tab can hold navigate()
+  // pending and block worker activation, freezing every fetch behind it.
+  self.clients
+    .matchAll({ type: 'window', includeUncontrolled: true })
+    .then((list) => {
+      for (const client of list) {
+        try {
+          client.postMessage({ type: 'sw-takeover' });
+        } catch {
+          // postMessage unavailable on this client
+        }
+        if (typeof client.navigate === 'function') {
+          try {
+            client.navigate(client.url).catch(() => null);
+          } catch {
+            // navigation refused for this client
+          }
+        }
+      }
+    })
+    .catch(() => {
+      // clients API unavailable: the app-side controllerchange handler covers it
+    });
+}
+
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches
       .keys()
       .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
       .then(() => self.clients.claim())
+      .then(() => {
+        if (SW_REPLACED_OLD_WORKER) reloadStaleClients();
+      })
   );
 });
 
@@ -76,6 +112,11 @@ self.addEventListener('message', (event) => {
   if (event.data && event.data.type === 'ythls-ping') {
     const port = event.ports && event.ports[0];
     if (port) port.postMessage({ ythls: true });
+  }
+  // A waiting worker can be promoted from the page instead of waiting for
+  // every tab of the old shell to close (never happens in an installed PWA).
+  if (event.data && event.data.type === 'skip-waiting') {
+    self.skipWaiting();
   }
 });
 

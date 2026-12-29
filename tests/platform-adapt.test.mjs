@@ -172,13 +172,13 @@ const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
 {
   const html = read('index.html');
   assert.ok(/interactive-widget=resizes-content/.test(html));
-  assert.ok(html.includes('css/styles.css?v=82'));
-  assert.ok(html.includes('js/app.js?v=82'));
+  assert.ok(html.includes('css/styles.css?v=83'));
+  assert.ok(html.includes('js/app.js?v=83'));
   const sw = read('sw.js');
-  assert.ok(sw.includes("const CACHE = 'vkmu-pwa-v82'"));
-  assert.ok(sw.includes('./js/app.js?v=82'));
-  assert.ok(sw.includes('./css/styles.css?v=82'));
-  assert.ok(read('js/config.js').includes("APP_VERSION = '0.9.21'"));
+  assert.ok(sw.includes("const CACHE = 'vkmu-pwa-v83'"));
+  assert.ok(sw.includes('./js/app.js?v=83'));
+  assert.ok(sw.includes('./css/styles.css?v=83'));
+  assert.ok(read('js/config.js').includes("APP_VERSION = '0.9.22'"));
 }
 
 // App wiring: Android back integration, keyboard chrome hiding, SW update check.
@@ -203,6 +203,19 @@ const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
   assert.ok(css.includes('html[data-device="phone"] .row-acts .icon-btn,'));
   assert.ok(css.includes('html[data-device="phone"][data-platform="android"] .row-acts .icon-btn {'));
   assert.ok(css.includes('html[data-device="phone"] .row-item .t-dur {'));
+  // Resident PWAs (iOS home-screen apps never navigate on their own) refresh
+  // onto a new deploy: controllerchange reload, foreground SW update, version probe.
+  assert.ok(app.includes("navigator.serviceWorker.addEventListener('controllerchange'"));
+  assert.ok(app.includes('function checkForSwUpdate()'));
+  assert.ok(app.includes('function probeServerVersion()'));
+  assert.ok(app.includes('APP_VERSION\\s*='));
+  assert.ok(app.includes("worker.postMessage({ type: 'skip-waiting' })"));
+  assert.ok(app.includes('setTimeout(probeServerVersion, 1500)'));
+  const sw = read('sw.js');
+  assert.ok(sw.includes('SW_REPLACED_OLD_WORKER'));
+  assert.ok(sw.includes('reloadStaleClients'));
+  assert.ok(sw.includes('client.navigate(client.url)'));
+  assert.ok(sw.includes("event.data.type === 'skip-waiting'"));
 }
 
 console.log('platform-adapt.test.mjs: PASS');
