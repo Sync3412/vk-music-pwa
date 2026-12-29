@@ -731,6 +731,32 @@ button.playlist-card {
   padding-right: 2px;
 }
 
+/* Row actions live in one compact group so the title/artist column keeps its
+   width on phones instead of being squeezed between separate 44-48 px circles. */
+.row-acts {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 0;
+  margin-left: 2px;
+}
+
+.row-acts .icon-btn,
+.row-acts .icon-btn.del,
+.row-acts .icon-btn.pl-add,
+.row-acts .icon-btn.dislike,
+.row-acts .icon-btn.wave-seed-btn {
+  width: 34px;
+  height: 34px;
+  min-width: 0;
+  min-height: 0;
+}
+
+.row-acts .icon-btn svg {
+  width: 19px;
+  height: 19px;
+}
+
 .icon-btn {
   flex: none;
   width: 38px;
@@ -2996,6 +3022,15 @@ html[data-pointer="coarse"] .icon-btn {
   min-height: var(--touch-target, 44px);
 }
 
+/* Inside a track row the action group stays compact: a 4-button row of 44 px
+   targets took ~190 px and collapsed the title column to a few pixels. */
+html[data-pointer="coarse"] .row-acts .icon-btn {
+  width: 34px;
+  height: 34px;
+  min-width: 0;
+  min-height: 0;
+}
+
 html[data-pointer="coarse"] .btn {
   min-height: var(--touch-target, 44px);
 }
@@ -3256,6 +3291,43 @@ html[data-device="phone"][data-platform="android"] .btn {
 html[data-device="phone"][data-platform="android"] .row-item {
   padding-top: 10px;
   padding-bottom: 10px;
+}
+
+/* Phone rows: compact grouped actions (Android's 48 px icon rule is overridden
+   for the row group only) and tighter gaps so the title/artist column stays
+   readable next to cover, duration and up to four action buttons. */
+html[data-device="phone"] .row-item {
+  gap: 6px;
+  padding-left: 4px;
+  padding-right: 2px;
+}
+
+html[data-device="phone"] .row-item .cover {
+  width: 44px;
+  height: 44px;
+  border-radius: 10px;
+}
+
+html[data-device="phone"] .row-item .t-dur {
+  font-size: 11px;
+  padding-right: 0;
+}
+
+html[data-device="phone"] .row-acts {
+  margin-left: 0;
+}
+
+html[data-device="phone"] .row-acts .icon-btn,
+html[data-device="phone"][data-platform="android"] .row-acts .icon-btn {
+  width: 32px;
+  height: 32px;
+  min-width: 0;
+  min-height: 0;
+}
+
+html[data-device="phone"] .row-acts .icon-btn svg {
+  width: 18px;
+  height: 18px;
 }
 
 html[data-device="phone"][data-platform="android"] input,

@@ -1,19 +1,19 @@
-import { Api } from './api.js?v=81';
-import * as Store from './store.js?v=81';
-import { pickBest, artistScore } from './score.js?v=81';
-import { buildAffinity, buildWave, buildEmergencyWave, smoothWaveSequence, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, learnWaveFeedback } from './wave.js?v=81';
-import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js?v=81';
-import * as Account from './account.js?v=81';
-import { buildArtistPlaylists, artistKey } from './artists.js?v=81';
-import { Player } from './player.js?v=81';
-import { APP_VERSION } from './config.js?v=81';
-import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js?v=81';
-import { createWatchdog } from './watchdog.js?v=81';
-import { importSpotifyLinks } from './spotify.js?v=81';
-import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js?v=81';
-import { trackBadges, badgeText, providerLabel } from './source.js?v=81';
-import * as Yandex from './yandex.js?v=81';
-import * as Vk from './vk.js?v=81';
+import { Api } from './api.js?v=82';
+import * as Store from './store.js?v=82';
+import { pickBest, artistScore } from './score.js?v=82';
+import { buildAffinity, buildWave, buildEmergencyWave, smoothWaveSequence, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, learnWaveFeedback } from './wave.js?v=82';
+import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js?v=82';
+import * as Account from './account.js?v=82';
+import { buildArtistPlaylists, artistKey } from './artists.js?v=82';
+import { Player } from './player.js?v=82';
+import { APP_VERSION } from './config.js?v=82';
+import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js?v=82';
+import { createWatchdog } from './watchdog.js?v=82';
+import { importSpotifyLinks } from './spotify.js?v=82';
+import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js?v=82';
+import { trackBadges, badgeText, providerLabel } from './source.js?v=82';
+import * as Yandex from './yandex.js?v=82';
+import * as Vk from './vk.js?v=82';
 import {
   batchSummary,
   buildFilename,
@@ -23,8 +23,8 @@ import {
   parseHlsMediaPlaylist,
   partitionDownloads,
   progressLabel,
-} from './download.js?v=81';
-import * as Offline from './offline.js?v=81';
+} from './download.js?v=82';
+import * as Offline from './offline.js?v=82';
 import {
   normalizeRepeat,
   nextRepeatMode,
@@ -35,7 +35,7 @@ import {
   queueRemoveAt,
   queuePlayNext,
   stepQueueIndex,
-} from './queue.js?v=81';
+} from './queue.js?v=82';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) =>
@@ -4850,6 +4850,7 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
   const addplBtn = addpl
     ? `<button class="icon-btn pl-add" data-act="addpl" data-idx="${idx}" aria-label="Добавить в плейлист" title="В плейлист"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h10v2H4zm0 6h10v2H4zm0 6h7v2H4zm13-6h2v3h3v2h-3v3h-2v-3h-3v-2h3z"/></svg></button>`
     : '';
+  const actions = `${exportBtn}${delBtn}${removeBtn}${seedBtn}${dislikeBtn}${addplBtn}<button class="icon-btn${fav ? ' fav' : ''}" data-act="fav" data-idx="${idx}" aria-label="В избранное">${fav ? '\u2665' : '\u2661'}</button>`;
   return `<div class="row-item${current ? ' current' : ''}" data-idx="${idx}" data-track-id="${esc(track.id)}" data-track-source="${esc(track.source || '')}" data-track-online="${isOnlineTrack(track) ? '1' : '0'}">
     ${coverHtml(cover !== null ? cover : track.cover)}
     <div class="meta">
@@ -4857,13 +4858,7 @@ function rowHtml(track, idx, { current = false, durationSec = null, cover = null
       <div class="t-sub"><span class="src-tags">${badgeHtml(rowSourceBadges(track))}</span><span class="t-artist" data-act="artist" data-artist="${esc(track.artist || '')}" title="Найти исполнителя">${esc(track.artist || '')}</span></div>
     </div>
     ${dur > 0 ? `<div class="t-dur">${fmtTime(dur)}</div>` : ''}
-    ${exportBtn}
-    ${delBtn}
-    ${removeBtn}
-    ${seedBtn}
-    ${dislikeBtn}
-    ${addplBtn}
-    <button class="icon-btn${fav ? ' fav' : ''}" data-act="fav" data-idx="${idx}" aria-label="В избранное">${fav ? '\u2665' : '\u2661'}</button>
+    <div class="row-acts">${actions}</div>
   </div>`;
 }
 

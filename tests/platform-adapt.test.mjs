@@ -172,13 +172,13 @@ const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
 {
   const html = read('index.html');
   assert.ok(/interactive-widget=resizes-content/.test(html));
-  assert.ok(html.includes('css/styles.css?v=81'));
-  assert.ok(html.includes('js/app.js?v=81'));
+  assert.ok(html.includes('css/styles.css?v=82'));
+  assert.ok(html.includes('js/app.js?v=82'));
   const sw = read('sw.js');
-  assert.ok(sw.includes("const CACHE = 'vkmu-pwa-v81'"));
-  assert.ok(sw.includes('./js/app.js?v=81'));
-  assert.ok(sw.includes('./css/styles.css?v=81'));
-  assert.ok(read('js/config.js').includes("APP_VERSION = '0.9.20'"));
+  assert.ok(sw.includes("const CACHE = 'vkmu-pwa-v82'"));
+  assert.ok(sw.includes('./js/app.js?v=82'));
+  assert.ok(sw.includes('./css/styles.css?v=82'));
+  assert.ok(read('js/config.js').includes("APP_VERSION = '0.9.21'"));
 }
 
 // App wiring: Android back integration, keyboard chrome hiding, SW update check.
@@ -195,6 +195,14 @@ const read = (file) => fs.readFileSync(path.join(root, file), 'utf8');
   assert.ok(css.includes('html[data-low-end="true"] .np-bg'));
   assert.ok(css.includes('html[data-device="phone"][data-orientation="landscape"] #app'));
   assert.ok(css.includes('overscroll-behavior-y: none;'));
+  // Row actions are grouped and kept compact on touch/phone profiles so the
+  // title/artist column never collapses to a couple of pixels.
+  assert.ok(app.includes('<div class="row-acts">${actions}</div>'));
+  assert.ok(css.includes('.row-acts {'));
+  assert.ok(css.includes('html[data-pointer="coarse"] .row-acts .icon-btn {'));
+  assert.ok(css.includes('html[data-device="phone"] .row-acts .icon-btn,'));
+  assert.ok(css.includes('html[data-device="phone"][data-platform="android"] .row-acts .icon-btn {'));
+  assert.ok(css.includes('html[data-device="phone"] .row-item .t-dur {'));
 }
 
 console.log('platform-adapt.test.mjs: PASS');
