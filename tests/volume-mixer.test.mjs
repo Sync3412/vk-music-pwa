@@ -74,45 +74,13 @@ try {
   desktop.setVolume('not-a-number');
   assert.equal(desktop.volume, 0.6, 'invalid input keeps the previous level');
 
-  // iOS: HTMLAudioElement.volume is read-only there, so the level goes through
-  // a MediaElementSource -> GainNode graph. Unity volume must not build it.
+  // iOS: no Web Audio graph. Routing the element through AudioContext makes
+  // WebKit suspend playback when the screen locks, so the <audio> element
+  // stays native and volume 0 is applied through the muted property.
   const contexts = [];
   class FakeAudioContext {
     constructor() {
-      this.state = 'suspended';
-      this.destination = {};
-      this.resumes = 0;
-      this.sources = 0;
-      this.gains = [];
       contexts.push(this);
-    }
-    createGain() {
-      const gain = {
-        gain: { value: 0 },
-        connected: null,
-        connect(node) {
-          this.connected = node;
-        },
-      };
-      this.gains.push(gain);
-      return gain;
-    }
-    createMediaElementSource(el) {
-      this.sources++;
-      this.media = el;
-      const source = {
-        connected: null,
-        connect(node) {
-          this.connected = node;
-        },
-      };
-      this.source = source;
-      return source;
-    }
-    resume() {
-      this.resumes++;
-      this.state = 'running';
-      return Promise.resolve();
     }
   }
   Object.defineProperty(globalThis, 'window', {
@@ -131,58 +99,28 @@ try {
   const ios = new Player({});
   assert.equal(ios.isIOS, true);
   ios.setVolume(1);
-  assert.equal(contexts.length, 0, 'unity volume leaves the native element untouched');
+  assert.equal(contexts.length, 0, 'iOS never creates an AudioContext');
   assert.equal(ios.audio.volume, 1);
+  assert.equal(ios.audio.muted, false);
 
   ios.setVolume(0.35);
-  assert.equal(contexts.length, 1, 'first non-unity volume builds the graph once');
-  const ctx = contexts[0];
-  assert.equal(ctx.sources, 1);
-  assert.equal(ctx.source.connected, ctx.gains[0], 'source feeds the gain node');
-  assert.equal(ctx.gains[0].connected, ctx.destination, 'gain feeds the output');
-  assert.equal(ctx.gains[0].gain.value, 0.35);
-  assert.equal(ios.audio.volume, 1, 'element stays at unity so the gain is not squared');
-  assert.equal(ctx.resumes, 1, 'graph resumes inside the volume gesture');
+  assert.equal(contexts.length, 0, 'non-unity volume stays on the native element');
+  assert.equal(ios._gain, null);
+  assert.equal(ios.audio.muted, false, 'positive volume is not muted');
+  assert.equal(ios.volume, 0.35);
 
-  ios.setVolume(0.9);
-  assert.equal(contexts.length, 1, 'graph is reused across volume changes');
-  assert.equal(ctx.gains[0].gain.value, 0.9);
   ios.setVolume(0);
-  assert.equal(ctx.gains[0].gain.value, 0);
+  assert.equal(contexts.length, 0);
+  assert.equal(ios.audio.muted, true, 'zero volume mutes the native element');
+  ios.setVolume(0.9);
+  assert.equal(ios.audio.muted, false, 'raising volume unmutes the native element');
 
-  // After a WebKit interruption, a user gesture resumes the graph again.
-  ctx.state = 'suspended';
-  const resumesBeforeUnlock = ctx.resumes;
+  ios._gainUnavailable = false;
   ios.unlock();
-  assert.equal(ctx.resumes, resumesBeforeUnlock + 1, 'unlock resumes a suspended context');
-  ctx.state = 'suspended';
-  const resumesBeforePlay = ctx.resumes;
   ios.play();
-  assert.equal(ctx.resumes, resumesBeforePlay + 1, 'play resumes a suspended context');
-
-  // Web Audio failure falls back to the element setter and never retries.
-  let brokenContexts = 0;
-  class BrokenAudioContext extends FakeAudioContext {
-    constructor() {
-      super();
-      brokenContexts++;
-    }
-    createMediaElementSource() {
-      throw new Error('unsupported');
-    }
-  }
-  Object.defineProperty(globalThis, 'window', {
-    value: { AudioContext: BrokenAudioContext, addEventListener() {} },
-    configurable: true,
-  });
-  const broken = new Player({});
-  broken.setVolume(0.5);
-  assert.equal(broken._gain, null);
-  assert.equal(broken._gainUnavailable, true);
-  assert.equal(broken.audio.volume, 0.5, 'fallback keeps the element setter working');
-  broken.setVolume(0.2);
-  assert.equal(broken.audio.volume, 0.2);
-  assert.equal(brokenContexts, 1, 'failed graph setup is not retried');
+  assert.equal(contexts.length, 0, 'unlock and play never touch Web Audio');
+  assert.equal(ios._audioCtx, null);
+  assert.equal(ios._mediaSource, null);
 } finally {
   Object.defineProperty(globalThis, 'Audio', { value: savedAudio, configurable: true });
   if (savedNavigator) Object.defineProperty(globalThis, 'navigator', savedNavigator);

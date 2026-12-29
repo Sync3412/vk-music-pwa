@@ -80,6 +80,7 @@ await withFetchMock(
               itag: 140,
               mimeType: 'audio/mp4; codecs="mp4a.40.2"',
               bitrate: 128000,
+              contentLength: String(sample.length),
               url: 'https://rr1.googlevideo.com/videoplayback?expire=4102444800&x=hls',
             },
           ],
@@ -118,20 +119,18 @@ await withFetchMock(
     const infLines = lines.filter((l) => l.startsWith('#EXTINF:'));
     assert.equal(infLines.length, 2);
     assert.equal(infLines[0], '#EXTINF:10.000000,');
-    const rangeLines = lines.filter((l) => l.startsWith('#EXT-X-BYTERANGE:'));
+    // Per-segment URLs, no EXT-X-BYTERANGE: one URL per fragment matches the
+    // SoundCloud HLS shape so AVPlayer keeps fetching while iOS is locked.
+    assert.equal(lines.filter((l) => l.startsWith('#EXT-X-BYTERANGE:')).length, 0);
     const firstOffset = initLength + sidx.length;
-    assert.deepEqual(rangeLines, [
-      `#EXT-X-BYTERANGE:1000@${firstOffset}`,
-      `#EXT-X-BYTERANGE:900@${firstOffset + 1000}`,
-    ]);
-    const uris = lines.filter((l) => l.startsWith('https://proxy.test/yt/stream?id='));
+    const uris = lines.filter((l) => l.startsWith('https://proxy.test/yt/seg?id='));
     assert.equal(uris.length, 2);
     const tokenMatch = mapLine.match(/[?&]t=([A-Za-z0-9_.-]+)/);
     assert.ok(tokenMatch, 'playlist URLs carry a signed stream token');
     const token = tokenMatch[1];
-    const streamUri = `https://proxy.test/yt/stream?id=${ID}&t=${token}`;
-    assert.equal(uris[0], streamUri);
-    assert.ok(uris.every((u) => u === streamUri));
+    const seg0 = `https://proxy.test/yt/seg?id=${ID}&n=0&o=${firstOffset}&l=1000&t=${token}`;
+    const seg1 = `https://proxy.test/yt/seg?id=${ID}&n=1&o=${firstOffset + 1000}&l=900&t=${token}`;
+    assert.deepEqual(uris, [seg0, seg1]);
 
     const initRes = await handle(new Request(`https://proxy.test/yt/hls-init?id=${ID}&n=${initLength}`));
     assert.equal(initRes.status, 200);
@@ -148,13 +147,48 @@ await withFetchMock(
     );
     assert.equal(tokenInit.status, 200);
     assert.deepEqual(new Uint8Array(await tokenInit.arrayBuffer()), sample.slice(0, initLength));
-    const tokenSeg = await handle(
-      new Request(streamUri, { headers: { range: `bytes=${firstOffset}-${firstOffset + 999}` } })
-    );
-    assert.equal(tokenSeg.status, 206);
+
+    // A segment URL answers a plain 200 with the whole fragment, no Range
+    // negotiation and no content-range header.
+    const tokenSeg = await handle(new Request(seg0));
+    assert.equal(tokenSeg.status, 200);
     assert.equal(tokenSeg.headers.get('content-type'), 'audio/mp4');
+    assert.equal(tokenSeg.headers.get('content-range'), null);
+    assert.equal(tokenSeg.headers.get('content-length'), '1000');
     assert.deepEqual(
       new Uint8Array(await tokenSeg.arrayBuffer()),
+      sample.slice(firstOffset, firstOffset + 1000)
+    );
+    const tokenSeg1 = await handle(new Request(seg1));
+    assert.equal(tokenSeg1.status, 200);
+    assert.deepEqual(
+      new Uint8Array(await tokenSeg1.arrayBuffer()),
+      sample.slice(firstOffset + 1000, firstOffset + 1900)
+    );
+    // HEAD returns headers only with the same length.
+    const segHead = await handle(new Request(seg0, { method: 'HEAD' }));
+    assert.equal(segHead.status, 200);
+    assert.equal(segHead.headers.get('content-length'), '1000');
+    assert.equal(await segHead.text(), '');
+
+    // A forged token or a range past the signed stream length fails closed.
+    const forgedSeg = await handle(new Request(`https://proxy.test/yt/seg?id=${ID}&n=0&o=0&l=10&t=bad`));
+    assert.equal(forgedSeg.status, 403);
+    const pastEnd = await handle(
+      new Request(`https://proxy.test/yt/seg?id=${ID}&n=0&o=${sample.length - 5}&l=100&t=${token}`)
+    );
+    assert.equal(pastEnd.status, 416);
+    const badSeg = await handle(new Request(`https://proxy.test/yt/seg?id=${ID}&n=0&o=0&l=0&t=${token}`));
+    assert.equal(badSeg.status, 400);
+
+    // The old /yt/stream range endpoint still serves tokenized range requests.
+    const streamUri = `https://proxy.test/yt/stream?id=${ID}&t=${token}`;
+    const tokenSegRange = await handle(
+      new Request(streamUri, { headers: { range: `bytes=${firstOffset}-${firstOffset + 999}` } })
+    );
+    assert.equal(tokenSegRange.status, 206);
+    assert.deepEqual(
+      new Uint8Array(await tokenSegRange.arrayBuffer()),
       sample.slice(firstOffset, firstOffset + 1000)
     );
     const forged = await handle(new Request(`https://proxy.test/yt/stream?id=${ID}&t=bad`));

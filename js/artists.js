@@ -1,7 +1,7 @@
 // Artist playlists for Home: group library tracks by performer and rank each
 // artist with the same signals the wave uses (favorites, likes, completions).
 // Pure functions so the grouping/ranking is testable without the DOM.
-import { buildAffinity, isPreviewTrack, trackWeight } from './wave.js?v=83';
+import { buildAffinity, isPreviewTrack, trackWeight } from './wave.js?v=84';
 
 export function artistKey(name) {
   return String(name || '').replace(/\s+/g, ' ').trim().toLowerCase();

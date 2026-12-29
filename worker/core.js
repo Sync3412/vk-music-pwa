@@ -2268,7 +2268,14 @@ function ytSafeEqual(a, b) {
 }
 
 async function ytMakeStreamToken(videoId, entry) {
-  const expiresAt = Number(entry && entry.expiresAt) || Date.now() + 10 * 60 * 1000;
+  // Keep the signed token valid well past the upstream URL's own expiry: a
+  // locked phone can sit on the same playlist for hours before the next
+  // segment request arrives. When the embedded googlevideo URL has expired,
+  // handleYtStream rotates to a fresh resolve instead of rejecting the token.
+  const expiresAt = Math.max(
+    Number(entry && entry.expiresAt) || 0,
+    Date.now() + 6 * 60 * 60 * 1000
+  );
   const payload = base64UrlEncode(
     JSON.stringify({
       v: 1,
@@ -3386,6 +3393,67 @@ async function ytFetchFirstBytes(id, end, ctx = null, seedEntry = null) {
   throw new Error('YouTube HLS: не удалось открыть аудиопоток');
 }
 
+const YT_SEG_MAX_BYTES = 8 * 1024 * 1024;
+const YT_SEG_MAX_INDEX = 100000;
+
+/**
+ * One complete HLS segment as a standalone 200 response. The playlist carries
+ * offset and size, but both are checked against the signed token's stream
+ * length so a malformed URL cannot ask for an unbounded upstream range.
+ */
+async function handleYtSeg(request, url, ctx = null) {
+  const id = String(url.searchParams.get('id') || '').trim();
+  if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return fail('bad video id', 400);
+  if (request.method !== 'GET' && request.method !== 'HEAD') return fail('GET required', 405);
+  const rawToken = url.searchParams.get('t') || '';
+  if (!rawToken) return fail('YouTube segment: нет токена', 403);
+  const tokenEntry = await ytVerifyStreamToken(rawToken, id);
+  if (!tokenEntry) return fail('YouTube segment: некорректный токен', 403);
+  const n = Number(url.searchParams.get('n'));
+  const offset = Number(url.searchParams.get('o'));
+  const length = Number(url.searchParams.get('l'));
+  if (
+    !Number.isInteger(n) ||
+    n < 0 ||
+    n >= YT_SEG_MAX_INDEX ||
+    !Number.isInteger(offset) ||
+    offset < 0 ||
+    !Number.isInteger(length) ||
+    length <= 0 ||
+    length > YT_SEG_MAX_BYTES
+  ) {
+    return fail('YouTube segment: некорректный диапазон', 400);
+  }
+  const total = Math.max(0, Number(tokenEntry.contentLength) || 0);
+  if (total > 0 && offset + length > total) return ytRange416(total);
+
+  const range = `bytes=${offset}-${offset + length - 1}`;
+  const innerUrl = new URL(url.href);
+  innerUrl.pathname = url.pathname.replace(/\/yt\/seg$/, '/yt/stream');
+  innerUrl.searchParams.delete('n');
+  innerUrl.searchParams.delete('o');
+  innerUrl.searchParams.delete('l');
+  const inner = new Request(innerUrl.href, {
+    method: request.method === 'HEAD' ? 'HEAD' : 'GET',
+    headers: { range },
+  });
+  const res = await handleYtStream(inner, innerUrl, ctx);
+  if (res.status !== 206) return res;
+  if (request.method === 'HEAD') {
+    if (res.body && res.body.cancel) res.body.cancel().catch(() => {});
+    const headers = new Headers(res.headers);
+    headers.delete('content-range');
+    headers.set('content-length', String(length));
+    return new Response(null, { status: 200, headers });
+  }
+  const headers = new Headers(res.headers);
+  // A segment URL is a complete resource with no Range negotiation: hide the
+  // internal byte range and hand AVPlayer a plain 200 fragment.
+  headers.delete('content-range');
+  headers.set('content-length', String(res.headers.get('content-length') || length));
+  return new Response(res.body, { status: 200, headers });
+}
+
 async function handleYtHls(request, url, ctx = null) {
   const id = String(url.searchParams.get('id') || '').trim();
   if (!/^[A-Za-z0-9_-]{11}$/.test(id)) return fail('bad video id', 400);
@@ -3422,7 +3490,6 @@ async function handleYtHls(request, url, ctx = null) {
     ctx && typeof ctx.baseUrl === 'string' && ctx.baseUrl ? ctx.baseUrl : url.origin
   ).replace(/\/+$/, '');
   const token = await ytMakeStreamToken(id, opened.entry);
-  const streamUri = `${origin}/yt/stream?id=${encodeURIComponent(id)}&t=${token}`;
   const initUri = `${origin}/yt/hls-init?id=${encodeURIComponent(id)}&n=${initEnd}&t=${token}`;
   const lines = [
     '#EXTM3U',
@@ -3433,10 +3500,18 @@ async function handleYtHls(request, url, ctx = null) {
     '#EXT-X-INDEPENDENT-SEGMENTS',
     `#EXT-X-MAP:URI="${initUri}"`,
   ];
-  for (const ref of refs) {
+  // Every segment gets its own stable URL that answers 200 with the whole
+  // fragment. The old all-segments-share-one-URL + EXT-X-BYTERANGE playlist
+  // worked in foreground Safari, but once iOS locked the screen and moved
+  // playback to the media daemon, AVPlayer stalled on the repeated URL/range
+  // requests (HTMLAudioElement went to "waiting"). Distinct per-segment URLs
+  // mirror SoundCloud's HLS shape, which keeps playing while locked.
+  for (let index = 0; index < refs.length; index++) {
+    const ref = refs[index];
     lines.push(`#EXTINF:${ref.duration.toFixed(6)},`);
-    lines.push(`#EXT-X-BYTERANGE:${ref.size}@${ref.offset}`);
-    lines.push(streamUri);
+    lines.push(
+      `${origin}/yt/seg?id=${encodeURIComponent(id)}&n=${index}&o=${ref.offset}&l=${ref.size}&t=${token}`
+    );
   }
   lines.push('#EXT-X-ENDLIST');
   const playlist = lines.join('\n') + '\n';
@@ -4978,6 +5053,7 @@ export async function handle(request, env = {}, ctx = null) {
     if (url.pathname === '/yt/resolve') return await handleYtResolve(url, ctx);
     if (url.pathname === '/yt/hls' || url.pathname === '/yt/hls.m3u8') return await handleYtHls(request, url, ctx);
     if (url.pathname === '/yt/hls-init') return await handleYtHlsInit(request, url, ctx);
+    if (url.pathname === '/yt/seg') return await handleYtSeg(request, url, ctx);
     if (url.pathname === '/yt/stream') return await handleYtStream(request, url, ctx);
     if (url.pathname === '/vk-login') return await handleVkIdLogin(env);
     if (url.pathname === '/vk-callback') return await handleVkIdCallback(url, env);

@@ -1,4 +1,4 @@
-import { PROXY_URL, PROXY_URLS, PROXY_FLEET, PROXY_STATS_KEY, PROXY_NET_KEY } from './config.js?v=83';
+import { PROXY_URL, PROXY_URLS, PROXY_FLEET, PROXY_STATS_KEY, PROXY_NET_KEY } from './config.js?v=84';
 
 const PROXY_PROBE_TIMEOUT_MS = 4500;
 const PROXY_DEEP_TIMEOUT_MS = 8000;
@@ -1689,7 +1689,15 @@ export class Api {
     };
     add(this.activeBase);
     for (const base of this.rankedBases()) add(base);
-    return bases.map((base) => ({
+    // The self-hosted VPS is one box on its own release cycle; when it runs an
+    // older relay build it can win the race with the previous byte-range-only
+    // HLS playlist, which stalls on iOS lock screen. Keep Cloudflare origins
+    // first and leave the VPS as a last-resort candidate.
+    const ordered = [
+      ...bases.filter((base) => !/sslip\.io/i.test(base)),
+      ...bases.filter((base) => /sslip\.io/i.test(base)),
+    ];
+    return ordered.map((base) => ({
       url: `${base}/yt/hls.m3u8?id=${encodeURIComponent(id)}`,
       protocol: 'hls',
       mimeType: 'application/vnd.apple.mpegurl',

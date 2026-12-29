@@ -630,10 +630,10 @@ assert.equal(ytKindSkipToken('direct'), 'yt-direct');
 assert.equal(ytKindSkipToken('api'), 'yt-alt');
 assert.equal(ytKindSkipToken('worker'), 'yt-worker');
 
-// Background-safe HLS preference: even when the public companion answers
-// first (after the hedge timer), a Worker /yt/hls response inside the grace
-// window wins, because the companion stream is relayed through a service
-// worker that iOS suspends while the app is hidden.
+// Background-safe HLS preference: the public companion relay is not even
+// launched while the Worker /yt/hls probe can still answer, because iOS
+// suspends the service worker relay when the screen locks while the Worker
+// playlist/segments keep playing in AVPlayer.
 {
   const scCand = { provider: 'soundcloud', providerId: '777', title: 'Song', artist: 'Artist', durationSec: 180 };
   const api = fakeApi({
@@ -659,8 +659,7 @@ assert.equal(ytKindSkipToken('worker'), 'yt-worker');
   };
   const res = await resolveTrackStream(api, track, {
     preferHls: true,
-    // The public fallback starts at 1s and resolves at once; the Worker probe
-    // finishes 120 ms later, still inside the grace window.
+    // Cold Worker extraction takes longer than the old hedge timer; it still wins.
     probe: async (stream) => {
       if (String(stream.url).includes('/yt/hls')) await new Promise((r) => setTimeout(r, 1120));
       return stream;
@@ -669,8 +668,56 @@ assert.equal(ytKindSkipToken('worker'), 'yt-worker');
   assert.equal(res.provider, 'youtube');
   assert.equal(res.stream.ytKind, 'proxy-hls');
   assert.equal(res.stream.url, 'https://proxy.test/yt/hls?id=kJQP7kiw5Fk');
-  assert.ok(api.calls.some((c) => c.fn === 'ytAltHls'), 'public hedge still ran');
+  assert.ok(!api.calls.some((c) => c.fn === 'ytAltHls'), 'public relay never launched');
   assert.ok(!api.calls.some((c) => c.fn === 'scSearch'), 'no SoundCloud fallback needed');
+}
+
+// A slow Worker answer (well past the hedge timer) still wins over the public
+// companion relay: the relay goes through the service worker that iOS stops
+// once the app is hidden, which breaks lock-screen playback of YouTube tracks.
+{
+  const api = fakeApi({
+    ytProxyHls: (id) => {
+      api.calls.push({ fn: 'ytProxyHls', id });
+      return { url: `https://proxy.test/yt/hls?id=${id}`, protocol: 'hls', ytKind: 'proxy-hls' };
+    },
+    ytAltHls: async (id) => {
+      api.calls.push({ fn: 'ytAltHls', id });
+      return { url: 'https://yt.example/hls/audio.m3u8', protocol: 'hls', ytKind: 'alt-hls' };
+    },
+  });
+  const track = {
+    id: 'online:youtube:slowHLS1234',
+    source: 'youtube',
+    sourceKey: 'slowHLS1234',
+    title: 'Song',
+    artist: 'Artist',
+  };
+  const res = await resolveTrackStream(api, track, {
+    preferHls: true,
+    // Worker extraction takes 2.6 s; the public fallback is already resolved.
+    probe: async (stream) => {
+      if (String(stream.url).includes('/yt/hls')) await new Promise((r) => setTimeout(r, 2600));
+      return stream;
+    },
+  });
+  assert.equal(res.provider, 'youtube');
+  assert.equal(res.stream.ytKind, 'proxy-hls');
+  assert.equal(res.stream.url, 'https://proxy.test/yt/hls?id=slowHLS1234');
+}
+
+// The self-hosted VPS stays a last-resort HLS candidate: Cloudflare origins
+// answer the new per-segment playlist first even when the VPS is cached as the
+// fastest active base with an older relay build.
+{
+  const api = new Api(() => 'https://45.87.245.127.sslip.io/api');
+  api.activeBase = 'https://45.87.245.127.sslip.io/api';
+  api.proxyStats = {};
+  const cands = api.ytProxyHlsCandidates('kJQP7kiw5Fk');
+  assert.ok(cands.length >= 4);
+  assert.ok(cands.slice(0, 3).every((s) => !/sslip\.io/i.test(s.url)));
+  assert.match(cands[cands.length - 1].url, /sslip\.io/i);
+  assert.match(cands[cands.length - 1].url, /\/yt\/hls\.m3u8\?id=kJQP7kiw5Fk$/);
 }
 
 console.log('yt-hls.test.mjs: PASS');

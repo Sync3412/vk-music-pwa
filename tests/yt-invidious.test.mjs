@@ -177,12 +177,19 @@ function youtubeFailMock(calls) {
       assert.equal(lines[2], '#EXT-X-TARGETDURATION:10');
       const mapLine = lines.find((l) => l.startsWith('#EXT-X-MAP:'));
       assert.ok(mapLine.includes(`/yt/hls-init?id=${id}&n=${initLength}`));
-      const ranges = lines.filter((l) => l.startsWith('#EXT-X-BYTERANGE:'));
-      assert.deepEqual(ranges, [
-        `#EXT-X-BYTERANGE:30000@${firstOffset}`,
-        `#EXT-X-BYTERANGE:40000@${firstOffset + 30000}`,
-      ]);
-      assert.equal(lines.filter((l) => l.startsWith('https://proxy.test/yt/stream?id=')).length, 2);
+      assert.equal(lines.filter((l) => l.startsWith('#EXT-X-BYTERANGE:')).length, 0);
+      const segUris = lines.filter((l) => l.startsWith(`https://proxy.test/yt/seg?id=${id}&`));
+      assert.equal(segUris.length, 2);
+      assert.match(segUris[0], new RegExp(`&n=0&o=${firstOffset}&l=30000&t=`));
+      assert.match(segUris[1], new RegExp(`&n=1&o=${firstOffset + 30000}&l=40000&t=`));
+      // The first segment URL serves its fragment as a plain 200 response.
+      const segFirst = await handle(new Request(segUris[0]));
+      assert.equal(segFirst.status, 200);
+      assert.equal(segFirst.headers.get('content-length'), '30000');
+      assert.deepEqual(
+        new Uint8Array(await segFirst.arrayBuffer()),
+        sample.slice(firstOffset, firstOffset + 30000)
+      );
 
       const initRes = await handle(new Request(`https://proxy.test/yt/hls-init?id=${id}&n=${initLength}`));
       assert.equal(initRes.status, 200);
@@ -202,13 +209,14 @@ function youtubeFailMock(calls) {
       assert.deepEqual(new Uint8Array(await segRes.arrayBuffer()), sample.slice(start, end + 1));
     }
   );
-  assert.equal(formatUrlCalls, 2, 'probe 403 + probe 206; the range probe retry only');
+  assert.equal(formatUrlCalls, 3, 'probe 403 + probe 206 + one segment range fetch');
   const playerCalls = calls.filter((c) => c.url.includes('/youtubei/v1/player'));
   assert.equal(playerCalls.length, 4, 'InnerTube profiles still raced once');
   const formatProbeCalls = calls.filter((c) => c.url === formatUrl && c.opts.headers && c.opts.headers.range === 'bytes=0-16383');
   assert.equal(formatProbeCalls.length, 2, '403 probe retried once with a 16 KiB range');
   const streamCalls = calls.filter((c) => c.url === formatUrl && c.opts.headers && c.opts.headers.range !== 'bytes=0-16383');
-  assert.equal(streamCalls.length, 0, 'range inside the cached prefix does not refetch upstream');
+  assert.equal(streamCalls.length, 1, 'one segment fetch for the standalone /yt/seg request');
+  assert.equal(streamCalls[0].opts.headers.range, `bytes=${firstOffset}-${firstOffset + 29999}`);
   assert.ok(
     calls.some((c) => c.url.includes('invidious.darkness.services') && c.url.includes(INVIDIOUS_API)),
     'parallel host race attempted the down instance'
@@ -264,7 +272,8 @@ function youtubeFailMock(calls) {
       const res = await handle(new Request(`https://proxy.test/yt/hls?id=${id}`));
       assert.equal(res.status, 200);
       const playlist = await res.text();
-      assert.match(playlist, /#EXT-X-BYTERANGE:30000@96/);
+      assert.match(playlist, /\/yt\/seg\?id=ltstVid0001&n=0&o=96&l=30000&t=/);
+      assert.ok(!playlist.includes('#EXT-X-BYTERANGE'));
       assert.equal(latestCalls, 1);
       assert.equal(
         calls.filter((c) => c.url === latestUrl && c.opts.headers && c.opts.headers.range === 'bytes=0-16383').length,
@@ -654,10 +663,11 @@ function youtubeFailMock(calls) {
 
       const token = (playlist.match(/\/yt\/hls-init\?id=[^"&]+&n=\d+&t=([A-Za-z0-9_.-]+)/) || [])[1];
       assert.ok(token, 'init URL has a stream token');
-      const firstSeg = playlist.match(/#EXT-X-BYTERANGE:(\d+)@(\d+)\n([^\n]+)/);
-      assert.ok(firstSeg);
+      const firstSeg = playlist.match(/(https:\/\/proxy\.test\/yt\/seg\?id=[^&\n]+&n=0&o=(\d+)&l=(\d+)&t=[A-Za-z0-9_.-]+)/);
+      assert.ok(firstSeg, 'playlist lists per-segment URLs');
       const segStart = Number(firstSeg[2]);
-      const segEnd = segStart + Number(firstSeg[1]) - 1;
+      const segLength = Number(firstSeg[3]);
+      const segEnd = segStart + segLength - 1;
 
       // Cold isolate with no memory cache and no edge cache: token URLs must
       // open upstream directly without touching YouTube extraction.
@@ -669,11 +679,9 @@ function youtubeFailMock(calls) {
       );
       assert.equal(initRes.status, 200);
       assert.deepEqual(new Uint8Array(await initRes.arrayBuffer()), sample.slice(0, initLength));
-      const segUri = `https://proxy.test/yt/stream?id=${id}&t=${token}`;
-      const segRes = await handle(
-        new Request(segUri, { headers: { range: `bytes=${segStart}-${segEnd}` } })
-      );
-      assert.equal(segRes.status, 206);
+      const segRes = await handle(new Request(firstSeg[1]));
+      assert.equal(segRes.status, 200);
+      assert.equal(segRes.headers.get('content-length'), String(segLength));
       assert.deepEqual(new Uint8Array(await segRes.arrayBuffer()), sample.slice(segStart, segEnd + 1));
       assert.equal(calls.player, playerBeforeToken, 'tokenized init/segment never re-resolve YouTube');
       assert.ok(firstPlaylist.includes('&t='));

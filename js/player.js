@@ -83,9 +83,10 @@ export class Player {
     this._ytWidget = null;
     this._volume = 1;
     this._muted = false;
-    // iOS ignores HTMLAudioElement.volume, so the level is applied through a
-    // Web Audio gain node there. Built lazily on first use; every stream URL
-    // the resolver hands the element is served by our own CORS-enabled proxy.
+    // Every stream URL the resolver hands the element is served by our own
+    // CORS-enabled proxy. iOS keeps the element on the native AVPlayer path
+    // (no Web Audio graph): a MediaElementSource gets suspended when the
+    // screen locks and killed background playback.
     this._audioCtx = null;
     this._mediaSource = null;
     this._gain = null;
@@ -650,12 +651,6 @@ export class Player {
     // throwaway WAV there can steal audio focus and queue stale media events
     // right as the real stream is being assigned.
     if (this.isAndroid) return;
-    // First real gesture: attach/resume the iOS gain graph before any stream
-    // plays so a persisted volume below 100% is in force from the first note.
-    if (this.isIOS && (this._volume !== 1 || this._gain)) {
-      this._ensureGain();
-      this._resumeGain();
-    }
     if (this._unlocked || this._unlocking || this._unlockSource || this.audio.src || this.hls) return;
     try {
       this._unlocking = true;
@@ -853,10 +848,6 @@ export class Player {
       return;
     }
     this._wantPlay = true;
-    if (this.isIOS && (this._gain || this._volume !== 1)) {
-      this._ensureGain();
-      this._resumeGain();
-    }
     const seq = this._loadSeq;
     try {
       const p = this.audio.play();
@@ -1022,40 +1013,15 @@ export class Player {
   }
 
   /**
-   * iOS WebKit keeps HTMLAudioElement.volume read-only. A MediaElementSource
-   * plus GainNode gives the mixer real level control there. The graph is only
-   * built on iOS and only once; if Web Audio is missing or throws, the
-   * setter in setVolume() stays as the fallback and nothing is retried.
+   * Web Audio is deliberately not used here. On iOS a MediaElementSource
+   * routes the <audio> element through an AudioContext that WebKit suspends
+   * when the app is backgrounded or the screen is locked, which stopped
+   * playback. The element stays native (AVPlayer handles it in the media
+   * daemon); iOS hardware buttons set the level and mute still works via the
+   * element's muted property.
    */
   _ensureGain() {
-    if (!this.isIOS || this._gain || this._gainUnavailable) return !!this._gain;
-    if (typeof window === 'undefined') return false;
-    const Ctor = window.AudioContext || window.webkitAudioContext;
-    if (typeof Ctor !== 'function') {
-      this._gainUnavailable = true;
-      return false;
-    }
-    try {
-      const ctx = new Ctor();
-      const gain = ctx.createGain();
-      gain.gain.value = this._volume;
-      const source = ctx.createMediaElementSource(this.audio);
-      this._audioCtx = ctx;
-      this._gain = gain;
-      source.connect(gain);
-      gain.connect(ctx.destination);
-      this._mediaSource = source;
-      // Keep the element at unity so the gain node is the single trim
-      // instead of squaring the attenuation.
-      this.audio.volume = 1;
-      return true;
-    } catch {
-      this._gainUnavailable = true;
-      this._audioCtx = null;
-      this._mediaSource = null;
-      this._gain = null;
-      return false;
-    }
+    return false;
   }
 
   _resumeGain() {
@@ -1073,10 +1039,6 @@ export class Player {
     const vol = Math.max(0, Math.min(1, Number(v)));
     if (!Number.isFinite(vol)) return;
     this._volume = vol;
-    if (this.isIOS && (vol !== 1 || this._gain)) {
-      this._ensureGain();
-      this._resumeGain();
-    }
     if (this._gain) {
       try {
         this._gain.gain.value = vol;
@@ -1085,7 +1047,12 @@ export class Player {
       }
       this.audio.volume = 1;
     } else {
-      this.audio.volume = vol;
+      try {
+        this.audio.volume = vol;
+      } catch {
+        // iOS exposes volume as read-only
+      }
+      this.audio.muted = vol <= 0;
     }
     if (this._mode === 'youtube') this._ytCommand('setVolume', [Math.round(vol * 100)]);
   }

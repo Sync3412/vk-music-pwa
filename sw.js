@@ -4,7 +4,7 @@
 // Strategy is network-first so a deploy is picked up on the next load instead
 // of being pinned behind a stale cache-first shell (that is how old app.js
 // versions kept running for days). The cache is the offline fallback.
-const CACHE = 'vkmu-pwa-v83';
+const CACHE = 'vkmu-pwa-v84';
 // Evaluated while the previous worker is still active, so an update (unlike a
 // first install) can refresh open pages once it takes over. iOS standalone
 // PWAs stay resident for days and never navigate on their own.
@@ -12,27 +12,27 @@ const SW_REPLACED_OLD_WORKER = !!(self.registration && self.registration.active)
 const PRECACHE = [
   './',
   './index.html',
-  './css/styles.css?v=83',
-  './js/account.js?v=83',
-  './js/app.js?v=83',
-  './js/api.js?v=83',
-  './js/artists.js?v=83',
-  './js/config.js?v=83',
-  './js/device.js?v=83',
-  './js/download.js?v=83',
-  './js/log.js?v=83',
-  './js/offline.js?v=83',
-  './js/player.js?v=83',
-  './js/queue.js?v=83',
-  './js/resolver.js?v=83',
-  './js/score.js?v=83',
-  './js/source.js?v=83',
-  './js/spotify.js?v=83',
-  './js/store.js?v=83',
-  './js/wave.js?v=83',
-  './js/yandex.js?v=83',
-  './js/vk.js?v=83',
-  './js/watchdog.js?v=83',
+  './css/styles.css?v=84',
+  './js/account.js?v=84',
+  './js/app.js?v=84',
+  './js/api.js?v=84',
+  './js/artists.js?v=84',
+  './js/config.js?v=84',
+  './js/device.js?v=84',
+  './js/download.js?v=84',
+  './js/log.js?v=84',
+  './js/offline.js?v=84',
+  './js/player.js?v=84',
+  './js/queue.js?v=84',
+  './js/resolver.js?v=84',
+  './js/score.js?v=84',
+  './js/source.js?v=84',
+  './js/spotify.js?v=84',
+  './js/store.js?v=84',
+  './js/wave.js?v=84',
+  './js/yandex.js?v=84',
+  './js/vk.js?v=84',
+  './js/watchdog.js?v=84',
   './vendor/hls.min.js',
   './vendor/qrcode.js',
   './vendor/vkid-sdk.js',
