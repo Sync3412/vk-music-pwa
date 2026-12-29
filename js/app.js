@@ -1,19 +1,19 @@
-import { Api } from './api.js?v=84';
-import * as Store from './store.js?v=84';
-import { pickBest, artistScore } from './score.js?v=84';
-import { buildAffinity, buildWave, buildEmergencyWave, smoothWaveSequence, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, learnWaveFeedback } from './wave.js?v=84';
-import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js?v=84';
-import * as Account from './account.js?v=84';
-import { buildArtistPlaylists, artistKey } from './artists.js?v=84';
-import { Player } from './player.js?v=84';
-import { APP_VERSION } from './config.js?v=84';
-import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js?v=84';
-import { createWatchdog } from './watchdog.js?v=84';
-import { importSpotifyLinks } from './spotify.js?v=84';
-import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js?v=84';
-import { trackBadges, badgeText, providerLabel } from './source.js?v=84';
-import * as Yandex from './yandex.js?v=84';
-import * as Vk from './vk.js?v=84';
+import { Api } from './api.js?v=85';
+import * as Store from './store.js?v=85';
+import { pickBest, artistScore } from './score.js?v=85';
+import { buildAffinity, buildWave, buildEmergencyWave, smoothWaveSequence, pickDiscoverySeeds, normalizeWaveFilters, matchesWaveFilters, isPreviewTrack, pickWaveFilterTier, moodForHour, trackMoods, MIN_WAVE_DURATION_MS, normalizeWaveSeed, waveSeedLabel, learnWaveFeedback } from './wave.js?v=85';
+import { detectDevice, applyDeviceProfile, watchDeviceProfile, isTextField } from './device.js?v=85';
+import * as Account from './account.js?v=85';
+import { buildArtistPlaylists, artistKey } from './artists.js?v=85';
+import { Player } from './player.js?v=85';
+import { APP_VERSION } from './config.js?v=85';
+import { createInternetSearch, resolveTrackStream, isOnlineTrack, interleaveResults, probeStream, ytKindSkipToken } from './resolver.js?v=85';
+import { createWatchdog } from './watchdog.js?v=85';
+import { importSpotifyLinks } from './spotify.js?v=85';
+import { logEvent, getLogLines, clearLogs, buildDiagnostics, setLogAdmin, isLogAdmin, isErrorLogText, pruneNonErrorLogs, scrubSecrets } from './log.js?v=85';
+import { trackBadges, badgeText, providerLabel } from './source.js?v=85';
+import * as Yandex from './yandex.js?v=85';
+import * as Vk from './vk.js?v=85';
 import {
   batchSummary,
   buildFilename,
@@ -23,8 +23,8 @@ import {
   parseHlsMediaPlaylist,
   partitionDownloads,
   progressLabel,
-} from './download.js?v=84';
-import * as Offline from './offline.js?v=84';
+} from './download.js?v=85';
+import * as Offline from './offline.js?v=85';
 import {
   normalizeRepeat,
   nextRepeatMode,
@@ -35,7 +35,7 @@ import {
   queueRemoveAt,
   queuePlayNext,
   stepQueueIndex,
-} from './queue.js?v=84';
+} from './queue.js?v=85';
 
 const $ = (id) => document.getElementById(id);
 const esc = (s) =>
@@ -3271,8 +3271,11 @@ function prefetchUpcoming() {
   if (queue.index < 0) return [];
   const out = [];
   // One extra row of look-ahead on the wave so the next natural advance is
-  // already warm even when one prefetch is slow.
-  const ahead = queue.kind === 'wave' ? Math.min(5, prefetchAhead + 1) : prefetchAhead;
+  // already warm even when one prefetch is slow. iOS also gets one more row:
+  // a background tab can be frozen between tracks, and a background advance
+  // (or lock-screen next) only starts synchronously from a prefetched stream.
+  const iosExtra = player.isIOS ? 1 : 0;
+  const ahead = queue.kind === 'wave' ? Math.min(5, prefetchAhead + 1) : Math.min(5, prefetchAhead + iosExtra);
   for (let offset = 1; offset <= ahead; offset++) {
     const t = queue.tracks[queue.index + offset];
     if (!t || !t.id) continue;
@@ -8304,6 +8307,9 @@ function wireEvents() {
   });
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible') {
+      // Returning to the foreground: refill the prefetch window that the
+      // frozen background page could not resolve.
+      if (currentTrack) prefetchNext();
       if (activeResolveWatchdog) activeResolveWatchdog.resume();
       // iOS can leave a backgrounded resolve suspended; if the resumed request
       // has not settled promptly, start a fresh resolve for the same track.
@@ -8326,6 +8332,9 @@ function wireEvents() {
       probeServerVersion();
       if (accountHasSession()) runAccountSync({ silent: true }).catch(() => {});
     } else {
+      // Going to the background: make sure the next track is already resolving
+      // (the background page can be suspended once the current audio ends).
+      if (currentTrack) prefetchNext();
       if (activeResolveWatchdog) activeResolveWatchdog.pause();
       if (accountHasSession() && accountSync.session.dirty) {
         runAccountSync({ silent: true }).catch(() => {});

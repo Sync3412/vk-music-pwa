@@ -2,7 +2,7 @@
 // search and playback resolution rules): SoundCloud + YouTube searched in
 // parallel with a 2-minute cache, and catalog tracks resolved through
 // sourceMap -> SoundCloud (0.72) -> YouTube (0.70).
-import { pickBest, scoreCandidate, isBadVersion, durationFits } from './score.js?v=84';
+import { pickBest, scoreCandidate, isBadVersion, durationFits } from './score.js?v=85';
 
 export const SC_THRESHOLD = 0.72;
 export const YT_THRESHOLD = 0.7;

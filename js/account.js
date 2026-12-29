@@ -2,7 +2,7 @@
 // Holds no secrets: the session bearer token lives in localStorage only and
 // is never synced into the library snapshot. Pure helpers accept injected
 // location/storage so the test suite can exercise them outside a browser.
-import { ACCOUNT_URL } from './config.js?v=84';
+import { ACCOUNT_URL } from './config.js?v=85';
 
 export const ACCOUNT_SESSION_KEY = 'vkmu_account_v1';
 export const LOGIN_RE = /^[\p{L}\p{N}][\p{L}\p{N}_.@+-]{2,31}$/u;

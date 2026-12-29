@@ -163,7 +163,12 @@ const jazzCalm = {
   const waveTab = app.slice(app.indexOf("if (name === 'wave') {"), app.indexOf("if (name === 'favorites')"));
   assert.ok(waveTab.includes('prefetchNext()'), 'wave tab opens warm first rows');
   assert.ok(
-    app.includes("const ahead = queue.kind === 'wave' ? Math.min(5, prefetchAhead + 1) : prefetchAhead;"),
+    app.includes("const iosExtra = player.isIOS ? 1 : 0;") &&
+      app.includes("Math.min(5, prefetchAhead + iosExtra)"),
+    'iOS prefetches one extra row ahead for background transitions'
+  );
+  assert.ok(
+    app.includes("const ahead = queue.kind === 'wave' ? Math.min(5, prefetchAhead + 1)"),
     'wave prefetches one extra row ahead'
   );
 

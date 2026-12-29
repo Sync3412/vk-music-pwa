@@ -2,7 +2,7 @@
 // metadata via the Spotify embed page; when an older proxy does not have that
 // route (or Spotify refuses the embed), the client falls back to Spotify's
 // public oEmbed (title + cover) and iTunes Search (artist, album, duration).
-import { titleScore, artistScore } from './score.js?v=84';
+import { titleScore, artistScore } from './score.js?v=85';
 
 const SPOTIFY_ID_RE = /^[A-Za-z0-9]{22}$/;
 const SPOTIFY_URL_RE = /(?:spotify:track:|open\.spotify\.com\/(?:intl-[a-z]{2}\/)?track\/)([A-Za-z0-9]{22})/i;

@@ -85,7 +85,7 @@ async function runActivate(listeners) {
 // Update takeover: old caches purged, clients claimed, every open window
 // navigated onto the fresh shell (iOS home-screen PWAs otherwise stay stale).
 {
-  const w = shimWorker({ update: true, keys: ['vkmu-pwa-v83', 'vkmu-pwa-v84'] });
+  const w = shimWorker({ update: true, keys: ['vkmu-pwa-v83', 'vkmu-pwa-v85'] });
   await import('../sw.js?case=update');
   await runActivate(w.listeners);
   // Client refresh is fire-and-forget: activation must not wait on navigate().
@@ -110,7 +110,7 @@ async function runActivate(listeners) {
 
 // First install: claim the page but never force a reload/navigation.
 {
-  const w = shimWorker({ update: false, keys: ['vkmu-pwa-v84'] });
+  const w = shimWorker({ update: false, keys: ['vkmu-pwa-v85'] });
   await import('../sw.js?case=first-install');
   await runActivate(w.listeners);
   await new Promise((resolve) => setImmediate(resolve));

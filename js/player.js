@@ -73,6 +73,11 @@ export class Player {
     // than a real track; stale media events from the clip are ignored.
     this._unlockSource = false;
     this._endedSeq = -1;
+    // Last observed currentTime for the background loop guard. While the iOS
+    // page is hidden the element is put in loop mode so WebKit never closes
+    // the audio session on a natural end (reopening it from the background is
+    // refused); the player detects the wrap back to 0:00 and advances instead.
+    this._loopPrevTime = 0;
     this._unlockSeq = 0;
     this._unlockTimer = null;
     // Playback mode: 'audio' (HTMLAudioElement/HLS) or 'youtube' (iframe embed
@@ -96,6 +101,7 @@ export class Player {
     }
     if (typeof document !== 'undefined' && typeof document.addEventListener === 'function') {
       document.addEventListener('visibilitychange', () => {
+        this._syncIosLoopGuard();
         if (document.visibilityState !== 'visible') return;
         this.resumeOnVisible();
       });
@@ -153,26 +159,14 @@ export class Player {
     });
     this.audio.addEventListener('timeupdate', () => {
       if (this._unlocking || this._unlockSource) return;
+      if (this._checkLoopEnd()) return;
       emit('onTime', this.audio.currentTime, this.audio.duration);
     });
     this.audio.addEventListener('seeked', () => {
       if (!this._unlocking && !this._unlockSource) this.updatePositionState();
     });
     this.audio.addEventListener('ended', () => {
-      if (this._unlocking || this._unlockSource) return;
-      if (this._mode !== 'audio' || !this._currentUrl) return;
-      // WebKit can queue `ended` from the previous resource (or the unlock
-      // clip) and deliver it after the real stream replaced it. Only accept an
-      // end when the element's current media is actually at its end.
-      const dur = Number(this.audio.duration);
-      const pos = Number(this.audio.currentTime) || 0;
-      const atEnd =
-        this.audio.ended === true ||
-        (Number.isFinite(dur) && dur > 0 && pos > 0 && pos >= dur - 0.25);
-      if (!atEnd) return;
-      if (this._endedSeq === this._loadSeq) return;
-      this._endedSeq = this._loadSeq;
-      emit('onEnded');
+      this._handleNaturalEnd();
     });
     this.audio.addEventListener('error', () => {
       if (this._unlocking || this._unlockSource) return;
@@ -608,6 +602,7 @@ export class Player {
     }
     this._currentUrl = '';
     this._mode = 'youtube';
+    this._syncIosLoopGuard();
     const widget = this._ytWidget || this._createYtWidget(id);
     if (!widget) {
       this._mode = 'audio';
@@ -816,6 +811,61 @@ export class Player {
   }
 
   /**
+   * Keep the iOS audio session alive across a background track boundary.
+   * WebKit closes the session when the element reaches its natural end and
+   * refuses to reopen it while the page is hidden, so the next track's
+   * play() silently fails. While hidden on iOS the real audio element runs
+   * in loop mode instead: it never fires `ended`/closes the session, and
+   * _checkLoopEnd() catches the wrap back to 0:00 and advances the queue.
+   * Foreground playback keeps the normal `ended` path (no loop blip).
+   */
+  _syncIosLoopGuard() {
+    const hidden = typeof document !== 'undefined' && document.visibilityState === 'hidden';
+    const want = !!(this.isIOS && hidden && this._mode === 'audio' && this._currentUrl);
+    if (this.audio.loop !== want) this.audio.loop = want;
+    this._loopPrevTime = 0;
+  }
+
+  /**
+   * Detect a background loop wrap (or the last fraction of a second before
+   * it) and report the track as ended. Returns true when it fired.
+   */
+  _checkLoopEnd() {
+    const cur = Number(this.audio.currentTime) || 0;
+    const dur = Number(this.audio.duration);
+    const prev = this._loopPrevTime;
+    this._loopPrevTime = cur;
+    if (!this.audio.loop) return false;
+    if (!Number.isFinite(dur) || dur <= 1) return false;
+    const nearEnd = cur > 0 && cur >= dur - 0.35;
+    const wrapped = prev >= dur - 2.5 && cur <= 1 && cur < prev;
+    if (!nearEnd && !wrapped) return false;
+    return this._handleNaturalEnd({ force: true });
+  }
+
+  /**
+   * Shared natural-end path for the `ended` event and the background loop
+   * guard. WebKit can queue `ended` from the previous resource (or the unlock
+   * clip) and deliver it after the real stream replaced it; only accept an end
+   * when the element's current media is actually at its end.
+   */
+  _handleNaturalEnd({ force = false } = {}) {
+    if (this._unlocking || this._unlockSource) return false;
+    if (this._mode !== 'audio' || !this._currentUrl) return false;
+    const dur = Number(this.audio.duration);
+    const pos = Number(this.audio.currentTime) || 0;
+    const atEnd =
+      force === true ||
+      this.audio.ended === true ||
+      (Number.isFinite(dur) && dur > 0 && pos > 0 && pos >= dur - 0.25);
+    if (!atEnd) return false;
+    if (this._endedSeq === this._loadSeq) return false;
+    this._endedSeq = this._loadSeq;
+    this._emit('onEnded');
+    return true;
+  }
+
+  /**
    * On foreground return, re-issue playback if the current media was wanted
    * and interruption left it paused. A user-paused track, an ended clip and
    * a media error are left alone. The YouTube embed gets the same treatment
@@ -891,6 +941,8 @@ export class Player {
     const url = String((stream && stream.url) || '');
     this._currentUrl = url;
     this._wantPlay = autoplay;
+    this._loopPrevTime = 0;
+    this._syncIosLoopGuard();
     this.setMediaSession(track, liked);
 
     if (!url) {
@@ -1002,6 +1054,9 @@ export class Player {
     try {
       this.audio.currentTime = target;
       if (this._endedSeq === this._loadSeq) this._endedSeq = -1;
+      // A manual seek (lock-screen scrub) must not look like a loop wrap on
+      // the next timeupdate; reset the last sampled position.
+      if (this.audio.loop) this._loopPrevTime = -1;
       this.updatePositionState();
     } catch {
       // not seekable yet
@@ -1076,6 +1131,7 @@ export class Player {
     this._unlocking = false;
     this._unlockSource = false;
     this._endedSeq = -1;
+    this._loopPrevTime = 0;
     if (this._unlockTimer) {
       clearTimeout(this._unlockTimer);
       this._unlockTimer = null;
@@ -1091,5 +1147,6 @@ export class Player {
       // ignore
     }
     this._currentUrl = '';
+    this._syncIosLoopGuard();
   }
 }
